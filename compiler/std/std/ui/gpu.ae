@@ -1,0 +1,376 @@
+// The part of `std.ui` that talks to SDL and the graphics card. Apps use
+// `std.ui` instead.
+import core.{mem, ptr}
+import std.ui.shaders
+
+// What the graphics card gets for each shape; see shape.vert
+@repr(C)
+export type Shape {
+    export x: f32, export y: f32, export w: f32, export h: f32
+    export color: [f32; 4]
+    export edge: [f32; 4]
+    export radius: f32, export border: f32, export blur: f32, export kind: f32
+} can Copy
+
+extern "c" from "SDL3" {
+    export type Window
+    type Device
+    type Shader
+    type Pipeline
+    type Buffer
+    type Transfer
+    type Texture
+    type Commands
+    type Copying
+    type Drawing
+    type Fence
+    type Surface
+
+    // An event has 128 bytes. What they mean depends on its kind.
+    export type Event {
+        export kind: u32, unused: u32, time: u64, window: u32, which: u32
+        export a: u32, export b: u32, export c: u32, more: [u32; 23]
+    }
+    type ShaderInfo {
+        size: usize, code: *u8, start: *u8, format: u32, stage: i32
+        samplers: u32, textures: u32, buffers: u32, uniforms: u32, props: u32
+    }
+    type BufferLayout { slot: u32, pitch: u32, rate: i32, step: u32 }
+    type Attribute { location: u32, slot: u32, format: i32, offset: u32 }
+    type VertexInput { layouts: *BufferLayout, layout_count: u32, attributes: *Attribute, attribute_count: u32 }
+    type Rasterizer {
+        fill: i32, cull: i32, front: i32, bias: f32, bias_limit: f32, bias_slope: f32, has_bias: bool, depth_clip: bool
+    }
+    type Multisample { count: i32, mask: u32, has_mask: bool, alpha_to_coverage: bool }
+    type StencilSide { fail_op: i32, pass_op: i32, depth_op: i32, compare: i32 }
+    type DepthStencil {
+        compare: i32, back: StencilSide, front: StencilSide, compare_mask: u8, write_mask: u8
+        depth_test: bool, depth_write: bool, stencil_test: bool
+    }
+    type Blend {
+        from: i32, to: i32, op: i32, alpha_from: i32, alpha_to: i32, alpha_op: i32
+        mask: u8, enabled: bool, has_mask: bool, unused: [u8; 2]
+    }
+    type TargetFormat { format: i32, blend: Blend }
+    type Targets { formats: *TargetFormat, count: u32, depth_format: i32, has_depth: bool }
+    type PipelineInfo {
+        vertex: *Shader, fragment: *Shader, input: VertexInput, primitive: i32, rasterizer: Rasterizer
+        multisample: Multisample, depth: DepthStencil, targets: Targets, props: u32
+    }
+    type BufferInfo { usage: u32, size: u32, props: u32 }
+    type TextureInfo {
+        kind: i32, format: i32, usage: u32, width: u32, height: u32, layers: u32, levels: u32, samples: i32, props: u32
+    }
+    type TransferPlace { buffer: *Transfer, offset: u32 }
+    type BufferPart { buffer: *Buffer, offset: u32, size: u32 }
+    type BufferPlace { buffer: *Buffer, offset: u32 }
+    type TexturePart {
+        texture: *Texture, level: u32, layer: u32, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32
+    }
+    type TextureTransfer { buffer: *Transfer, offset: u32, row: u32, rows: u32 }
+    type Target {
+        texture: *Texture, level: u32, layer: u32, clear: [f32; 4], load: i32, store: i32
+        resolve: *Texture, resolve_level: u32, resolve_layer: u32, cycle: bool, cycle_resolve: bool
+    }
+
+    init(what: u32): bool = "SDL_Init"
+    export quit() = "SDL_Quit"
+    get_error(): *u8 = "SDL_GetError"
+    create_window(title: str, width: i32, height: i32, flags: u64): *var Window = "SDL_CreateWindow"
+    destroy_window(window: *var Window) = "SDL_DestroyWindow"
+    get_window_size(window: *var Window, edit width: i32, edit height: i32): bool = "SDL_GetWindowSize"
+    export poll(edit event: Event): bool = "SDL_PollEvent"
+    export push(edit event: Event): bool = "SDL_PushEvent"
+    ticks(): u64 = "SDL_GetTicksNS"
+
+    create_properties(): u32 = "SDL_CreateProperties"
+    set_property(properties: u32, name: str, value: bool): bool = "SDL_SetBooleanProperty"
+    destroy_properties(properties: u32) = "SDL_DestroyProperties"
+    create_device(properties: u32): *var Device = "SDL_CreateGPUDeviceWithProperties"
+    destroy_device(device: *var Device) = "SDL_DestroyGPUDevice"
+    device_properties(device: *var Device): u32 = "SDL_GetGPUDeviceProperties"
+    get_string(properties: u32, name: str, otherwise: *u8): *u8 = "SDL_GetStringProperty"
+    claim_window(device: *var Device, window: *var Window): bool = "SDL_ClaimWindowForGPUDevice"
+    release_window(device: *var Device, window: *var Window) = "SDL_ReleaseWindowFromGPUDevice"
+    window_format(device: *var Device, window: *var Window): i32 = "SDL_GetGPUSwapchainTextureFormat"
+    create_shader(device: *var Device, edit info: ShaderInfo): *var Shader = "SDL_CreateGPUShader"
+    release_shader(device: *var Device, shader: *var Shader) = "SDL_ReleaseGPUShader"
+    create_pipeline(device: *var Device, edit info: PipelineInfo): *var Pipeline = "SDL_CreateGPUGraphicsPipeline"
+    release_pipeline(device: *var Device, pipeline: *var Pipeline) = "SDL_ReleaseGPUGraphicsPipeline"
+    create_buffer(device: *var Device, edit info: BufferInfo): *var Buffer = "SDL_CreateGPUBuffer"
+    release_buffer(device: *var Device, buffer: *var Buffer) = "SDL_ReleaseGPUBuffer"
+    create_transfer(device: *var Device, edit info: BufferInfo): *var Transfer = "SDL_CreateGPUTransferBuffer"
+    release_transfer(device: *var Device, buffer: *var Transfer) = "SDL_ReleaseGPUTransferBuffer"
+    create_texture(device: *var Device, edit info: TextureInfo): *var Texture = "SDL_CreateGPUTexture"
+    release_texture(device: *var Device, texture: *var Texture) = "SDL_ReleaseGPUTexture"
+    map(device: *var Device, buffer: *var Transfer, cycle: bool): *var u8 = "SDL_MapGPUTransferBuffer"
+    unmap(device: *var Device, buffer: *var Transfer) = "SDL_UnmapGPUTransferBuffer"
+    begin_commands(device: *var Device): *var Commands = "SDL_AcquireGPUCommandBuffer"
+    next_texture(
+        commands: *var Commands, window: *var Window, edit texture: *var Texture, edit width: u32, edit height: u32
+    ): bool = "SDL_WaitAndAcquireGPUSwapchainTexture"
+    begin_copy(commands: *var Commands): *var Copying = "SDL_BeginGPUCopyPass"
+    upload(pass: *var Copying, edit from: TransferPlace, edit to: BufferPart, cycle: bool) = "SDL_UploadToGPUBuffer"
+    download(pass: *var Copying, edit from: TexturePart, edit to: TextureTransfer) = "SDL_DownloadFromGPUTexture"
+    end_copy(pass: *var Copying) = "SDL_EndGPUCopyPass"
+    begin_drawing(commands: *var Commands, edit target: Target, count: u32, depth: *u8): *var Drawing = "SDL_BeginGPURenderPass"
+    bind_pipeline(pass: *var Drawing, pipeline: *var Pipeline) = "SDL_BindGPUGraphicsPipeline"
+    bind_buffers(pass: *var Drawing, first: u32, edit place: BufferPlace, count: u32) = "SDL_BindGPUVertexBuffers"
+    set_uniforms(commands: *var Commands, slot: u32, data: [f32], size: u32) = "SDL_PushGPUVertexUniformData"
+    draw_shapes(pass: *var Drawing, vertices: u32, shapes: u32, first_vertex: u32, first_shape: u32) = "SDL_DrawGPUPrimitives"
+    end_drawing(pass: *var Drawing) = "SDL_EndGPURenderPass"
+    submit(commands: *var Commands): bool = "SDL_SubmitGPUCommandBuffer"
+    submit_and_watch(commands: *var Commands): *var Fence = "SDL_SubmitGPUCommandBufferAndAcquireFence"
+    wait_for(device: *var Device, all: bool, edit fence: *var Fence, count: u32): bool = "SDL_WaitForGPUFences"
+    release_fence(device: *var Device, fence: *var Fence) = "SDL_ReleaseGPUFence"
+
+    surface_from(width: i32, height: i32, format: u32, pixels: [u8], row: i32): *var Surface = "SDL_CreateSurfaceFrom"
+    save_png(surface: *var Surface, file: str): bool = "SDL_SavePNG"
+    destroy_surface(surface: *var Surface) = "SDL_DestroySurface"
+}
+
+extern "c" {
+    copy_shapes(to: *var u8, from: [Shape], size: usize): *var u8 = "memcpy"
+    copy_bytes(edit to: [u8], from: *u8, size: usize): *var u8 = "memcpy"
+}
+
+const Video: u32 = 0x20
+const Resizable: u64 = 0x20
+const SharpPixels: u64 = 0x2000
+const SpirV: u32 = 2
+const Rgba8: i32 = 4
+const Rgba8Surface: u32 = 0x16762004
+const Float4: i32 = 12
+
+// A window, or nothing but a picture, and what is needed to draw on it
+export type Screen {
+    device: *var Device
+    export window: *var Window
+    pipeline: *var Pipeline
+    shapes: *var Buffer
+    upload: *var Transfer
+    room: usize
+}
+
+export no_event(): Event = Event(0, 0, 0, 0, 0, 0, 0, 0, [0; 23])
+
+// What SDL says about the last thing that failed
+export problem(): String {
+    trust "the text is copied at once" { ptr.text(get_error()) }
+}
+
+export seconds(): f64 {
+    trust "this only reads the time" { f64(ticks()) / 1000000000.0 }
+}
+
+make_shader(device: *var Device, code: *u8, size: usize, stage: i32, uniforms: u32): *var Shader {
+    var start: [u8; 5] = [109, 97, 105, 110, 0] // "main"
+    trust "SDL copies the code and the name" {
+        var info = ShaderInfo(size, code, ptr.of(edit start).cast[u8](), SpirV, stage, 0, 0, 0, uniforms, 0)
+        create_shader(device, edit info)
+    }
+}
+
+make_pipeline(device: *var Device, format: i32): *var Pipeline {
+    trust "everything that `info` points to lives until the pipeline exists" {
+        var vertex_code = shaders.Vertex
+        var fragment_code = shaders.Fragment
+        let vertex = make_shader(device, ptr.of(edit vertex_code).cast[u8](), vertex_code.len * 4, 0, 1)
+        let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 0)
+        if vertex.is_null() or fragment.is_null() { return null }
+        var layout = BufferLayout(0, u32(mem.size_of[Shape]()), 1, 0)
+        var attributes: [Attribute; 4] = [
+            Attribute(0, 0, Float4, 0), Attribute(1, 0, Float4, 16), Attribute(2, 0, Float4, 32), Attribute(3, 0, Float4, 48)
+        ]
+        // Colors are multiplied by their alpha already: 2 is "one", 8 is "one minus alpha".
+        var target = TargetFormat(format, Blend(2, 8, 1, 2, 8, 1, 0, true, false, [0, 0]))
+        let side = StencilSide(0, 0, 0, 0)
+        var info = PipelineInfo(
+            vertex, fragment,
+            VertexInput(ptr.of(edit layout), 1, ptr.of(edit attributes).cast[Attribute](), 4),
+            1, // a strip of triangles
+            Rasterizer(0, 0, 0, 0.0, 0.0, 0.0, false, false),
+            Multisample(0, 0, false, false),
+            DepthStencil(0, side, side, 0, 0, false, false, false),
+            Targets(ptr.of(edit target), 1, 0, false),
+            0
+        )
+        let pipeline = create_pipeline(device, edit info)
+        release_shader(device, vertex)
+        release_shader(device, fragment)
+        pipeline
+    }
+}
+
+// With `saving`, a laptop with two graphics cards uses the one that needs less
+// power, which is fast enough for an app.
+find_card(saving: bool): *var Device {
+    trust "the properties are only needed for this call" {
+        let wanted = create_properties()
+        set_property(wanted, "SDL.gpu.device.create.shaders.spirv", true)
+        set_property(wanted, "SDL.gpu.device.create.preferlowpower", saving)
+        let device = create_device(wanted)
+        destroy_properties(wanted)
+        device
+    }
+}
+
+// Opens a window, or only a connection to the graphics card if there is no
+// title. Returns nothing if that fails; `problem` says why.
+export open(title: str?, width: i32, height: i32): Screen? {
+    trust "each result is checked before it is used" {
+        if not init(Video) { return None }
+        var device = find_card(true)
+        if device.is_null() { return None }
+        var window: *var Window = null
+        var format = Rgba8
+        if title is Some(title) {
+            window = create_window(title, width, height, Resizable | SharpPixels)
+            if window.is_null() { return None }
+            if not claim_window(device, window) {
+                // This card can't draw on the display.
+                destroy_device(device)
+                device = find_card(false)
+                if device.is_null() or not claim_window(device, window) { return None }
+            }
+            format = window_format(device, window)
+        }
+        let pipeline = make_pipeline(device, format)
+        if pipeline.is_null() { return None }
+        Some(Screen(device, window, pipeline, null, null, 0))
+    }
+}
+
+Screen has {
+    // The name of the graphics card
+    export card(self): String {
+        trust "the text is copied at once" {
+            let name = get_string(device_properties(self.device), "SDL.gpu.device.name", null)
+            if name.is_null() { String.new() } else { ptr.text(name) }
+        }
+    }
+
+    // In the units that the app uses, which may be larger than pixels
+    export size(self): (f32, f32) {
+        var (width, height) = (0, 0)
+        trust "the window exists as long as the screen" { get_window_size(self.window, edit width, edit height) }
+        (f32(width), f32(height))
+    }
+
+    make_room(edit self, count: usize) {
+        if count <= self.room { return }
+        let room = count.max(self.room * 2).max(256)
+        let size = u32(room * mem.size_of[Shape]())
+        trust "SDL frees them when nothing uses them any more" {
+            if self.room > 0 {
+                release_buffer(self.device, self.shapes)
+                release_transfer(self.device, self.upload)
+            }
+            var info = BufferInfo(1, size, 0)
+            self.shapes = create_buffer(self.device, edit info)
+            var upload_info = BufferInfo(0, size, 0)
+            self.upload = create_transfer(self.device, edit upload_info)
+        }
+        self.room = room
+    }
+
+    // Puts all shapes on a texture, the first one at the bottom.
+    paint(
+        edit self, commands: *var Commands, texture: *var Texture, shapes: [Shape], clear: [f32; 4],
+        width: f32, height: f32, scale: f32
+    ) {
+        trust "all of these belong to this screen" {
+            if shapes.len > 0 {
+                self.make_room(shapes.len)
+                let size = shapes.len * mem.size_of[Shape]()
+                copy_shapes(map(self.device, self.upload, true), shapes, size)
+                unmap(self.device, self.upload)
+                let copying = begin_copy(commands)
+                var from = TransferPlace(self.upload, 0)
+                var to = BufferPart(self.shapes, 0, u32(size))
+                upload(copying, edit from, edit to, true)
+                end_copy(copying)
+            }
+            var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
+            let drawing = begin_drawing(commands, edit target, 1, null)
+            if shapes.len > 0 {
+                bind_pipeline(drawing, self.pipeline)
+                var place = BufferPlace(self.shapes, 0)
+                bind_buffers(drawing, 0, edit place, 1)
+                set_uniforms(commands, 0, [width, height, scale, 0.0], 16)
+                draw_shapes(drawing, 4, u32(shapes.len), 0, 0)
+            }
+            end_drawing(drawing)
+        }
+    }
+
+    // Shows a frame in the window. Waits until the display is ready for it.
+    export show(edit self, shapes: [Shape], clear: [f32; 4]): bool {
+        let (width, height) = self.size()
+        trust "the texture is only used until `submit`" {
+            let commands = begin_commands(self.device)
+            var texture: *var Texture = null
+            var (across, down): (u32, u32) = (0, 0)
+            if not next_texture(commands, self.window, edit texture, edit across, edit down) { return false }
+            // There is no texture while the window is minimized.
+            if not texture.is_null() and width > 0.0 {
+                self.paint(commands, texture, shapes, clear, width, height, f32(across) / width)
+            }
+            submit(commands)
+        }
+    }
+
+    // Draws a picture and returns its pixels: red, green, blue and alpha.
+    export picture(edit self, shapes: [Shape], clear: [f32; 4], width: u32, height: u32, scale: f32): Vec[u8]? {
+        let size = width * height * 4
+        trust "the pixels are read after the card has drawn them" {
+            var info = TextureInfo(0, Rgba8, 2, width, height, 1, 1, 0, 0)
+            let texture = create_texture(self.device, edit info)
+            var back_info = BufferInfo(1, size, 0)
+            let back = create_transfer(self.device, edit back_info)
+            if texture.is_null() or back.is_null() { return None }
+            let commands = begin_commands(self.device)
+            self.paint(commands, texture, shapes, clear, f32(width) / scale, f32(height) / scale, scale)
+            let copying = begin_copy(commands)
+            var from = TexturePart(texture, 0, 0, 0, 0, 0, width, height, 1)
+            var to = TextureTransfer(back, 0, 0, 0)
+            download(copying, edit from, edit to)
+            end_copy(copying)
+            var fence = submit_and_watch(commands)
+            if fence.is_null() or not wait_for(self.device, true, edit fence, 1) { return None }
+            release_fence(self.device, fence)
+            var pixels = Vec[u8].filled(0, len: usize(size))
+            copy_bytes(edit pixels, map(self.device, back, false), usize(size))
+            unmap(self.device, back)
+            release_transfer(self.device, back)
+            release_texture(self.device, texture)
+            Some(move pixels)
+        }
+    }
+
+    export close(self) {
+        trust "nothing uses the screen after this" {
+            if self.room > 0 {
+                release_buffer(self.device, self.shapes)
+                release_transfer(self.device, self.upload)
+            }
+            release_pipeline(self.device, self.pipeline)
+            if not self.window.is_null() {
+                release_window(self.device, self.window)
+                destroy_window(self.window)
+            }
+            destroy_device(self.device)
+            quit()
+        }
+    }
+}
+
+export save(pixels: [u8], width: u32, height: u32, file: str): bool {
+    trust "the surface is gone before the pixels are" {
+        let surface = surface_from(i32(width), i32(height), Rgba8Surface, pixels, i32(width * 4))
+        if surface.is_null() { return false }
+        let done = save_png(surface, file)
+        destroy_surface(surface)
+        done
+    }
+}

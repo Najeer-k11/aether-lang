@@ -1,0 +1,57 @@
+// Draws pictures without a window. `tests/native.rs` has the output.
+import std.ui
+import std.ui.{Rect, Point, Color, Input, KeyPress, Picture, rgb}
+
+same(c: Color, wanted: Color): bool {
+    let near = (a: f32, b: f32) => (a - b).abs() < 0.01
+    near(c.r, wanted.r) and near(c.g, wanted.g) and near(c.b, wanted.b)
+}
+
+const Red: Color = Color(1, 0, 0)
+const Blue: Color = Color(0, 0, 1)
+
+shapes(): Picture ! ui.WindowError {
+    let p = try ui.picture(100, 80, [Input()], scale: 2.0) {
+        ui.background(ui.Black)
+        ui.fill(Rect(10, 10, 20, 20), Red)
+        ui.fill(Rect(20, 20, 20, 20), Color(0, 0, 1, 0.5))
+        ui.circle(Point(70, 30), 10, ui.White)
+        ui.outline(Rect(10, 50, 30, 20), Blue, width: 4)
+        ui.line(Point(60, 60), Point(90, 60), Red, width: 6)
+    }
+    p
+}
+
+main() {
+    let p = shapes() catch { e -> { print("no graphics: {e}"); return } }
+    print("size {p.width} {p.height} {p.pixels.len}")
+    print("fill {same(p.at(20, 20), Red)} {same(p.at(60, 21), ui.Black)} {same(p.at(19, 30), ui.Black)} {same(p.at(59, 21), Red)}")
+    print("on top {same(p.at(50, 50), Color(0.5, 0, 0.5))} {same(p.at(70, 70), Color(0, 0, 0.5))}")
+    print("circle {same(p.at(140, 60), ui.White)} {same(p.at(158, 60), ui.White)} {same(p.at(123, 43), ui.Black)}")
+    print("outline {same(p.at(22, 110), Blue)} {same(p.at(50, 120), ui.Black)}")
+    print("line {same(p.at(150, 116), Red)} {same(p.at(150, 112), ui.Black)}")
+
+    // An app with a button: the mouse comes, presses, and leaves.
+    var count = 0
+    let on = Point(20, 20)
+    let inputs = [
+        Input(mouse: on), Input(mouse: on, held: true, pressed: true), Input(mouse: on, released: true),
+        Input(mouse: Point(80, 20), pressed: true), Input(key: Some(KeyPress(ui.Key.Letter('a'), ctrl: true))), Input()
+    ]
+    var keys = 0
+    let last = ui.picture(100, 80, inputs) {
+        let place = Rect(10, 10, 30, 20)
+        ui.fill(place, if count == 1 { Red } else { Blue })
+        if place.contains(ui.mouse()) and ui.input().pressed { count += 1 }
+        if ui.key_pressed(ui.Key.Letter('a')) and ui.input().key is Some(k) and k.ctrl { keys += 1 }
+    } catch { e -> { print(e); return } }
+    print("pressed {count} {keys} {same(last.at(20, 20), Red)} {same(last.at(60, 60), ui.White)}")
+
+    // More shapes than fit at first
+    let many = ui.picture(100, 80, [Input()]) {
+        for i in 0..<5000 { ui.fill(Rect(f32(i % 100), f32(i / 100), 1, 1), if i == 4999 { Red } else { Blue }) }
+    } catch { e -> { print(e); return } }
+    print("many {same(many.at(99, 49), Red)} {same(many.at(98, 49), Blue)} {same(many.at(0, 51), ui.White)}")
+    let c = rgb(0xFF8000)
+    print("{c:?} {ui.White.mix(ui.Black, 0.25).r} {Rect(0, 0, 10, 10).inset(2).contains(Point(1, 5))}")
+}

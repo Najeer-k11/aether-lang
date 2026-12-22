@@ -23,7 +23,7 @@ Phases 4 to 7 overlap. A realistic total is **4 to 6 years to 1.0**. Rust, Swift
 AETHER is also meant for building apps. Linux on the desktop comes first. The steps:
 
 1. Calling C libraries (done).
-2. A window with mouse, keyboard and simple shapes.
+2. A window with mouse, keyboard and simple shapes, drawn by the graphics card (done: [`std.ui`](07-stdlib.md#12a-user-interfaces)).
 3. Text, through existing libraries.
 4. Layout on the CPU; the GPU only draws.
 5. Widgets and state. UI code is plain functions that run for every frame, without callbacks:

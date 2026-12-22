@@ -1,0 +1,322 @@
+// Windows, input and drawing. An app is a function that runs for every frame:
+//
+//     ui.window("Hello", 640, 400) {
+//         ui.fill(ui.Rect(20, 20, 200, 60), ui.rgb(0x3B82F6), radius: 12)
+//     }
+//
+// A frame is only drawn when something happened, unless `ui.animate()` asks
+// for the next one. Needs SDL3 and a graphics card with Vulkan.
+import core.ptr
+import std.time
+import std.ui.gpu
+
+// ---- Points, rectangles and colors
+
+export type Point { export x: f32, export y: f32 } can Eq, Debug, Copy, Default
+
+export type Rect { export x: f32, export y: f32, export w: f32, export h: f32 } can Eq, Debug, Copy, Default
+
+Rect has {
+    export contains(self, p: Point): bool {
+        p.x >= self.x and p.y >= self.y and p.x < self.x + self.w and p.y < self.y + self.h
+    }
+    export center(self): Point = Point(self.x + self.w / 2.0, self.y + self.h / 2.0)
+    // Smaller by this much on every side, or larger if it is negative
+    export inset(self, by: f32): Rect = Rect(self.x + by, self.y + by, self.w - by * 2.0, self.h - by * 2.0)
+    export moved(self, x: f32, y: f32): Rect = Rect(self.x + x, self.y + y, self.w, self.h)
+}
+
+// Each part is between 0 and 1.
+export type Color { export r: f32, export g: f32, export b: f32, export a: f32 = 1.0 } can Eq, Debug, Copy
+
+Color has {
+    export alpha(self, a: f32): Color = Color(self.r, self.g, self.b, a)
+    // `by` is 0 for this color and 1 for the other one.
+    export mix(self, other: Color, by: f32): Color = Color(
+        self.r + (other.r - self.r) * by, self.g + (other.g - self.g) * by,
+        self.b + (other.b - self.b) * by, self.a + (other.a - self.a) * by
+    )
+}
+
+export const White: Color = Color(1.0, 1.0, 1.0)
+export const Black: Color = Color(0.0, 0.0, 0.0)
+
+// `rgb(0xFF8000)` is orange.
+export rgb(hex: u32): Color {
+    let part = (shift: u32) => f32((hex >> shift) & 255) / 255.0
+    Color(part(16), part(8), part(0))
+}
+
+// ---- Input
+
+export type Key =
+    | Escape | Enter | Tab | Space | Backspace | Delete
+    | Left | Right | Up | Down | Home | End | PageUp | PageDown
+    | Letter(char) // also digits and signs, always in lowercase
+    | Unknown(u32)
+Key can Eq, Debug, Copy
+
+// A key that went down, or that repeats because it is held
+export type KeyPress {
+    export key: Key
+    export shift: bool = false, export ctrl: bool = false, export alt: bool = false
+} can Eq, Debug, Copy
+
+// What happened since the last frame
+export type Input {
+    export mouse: Point = Point(-1.0, -1.0)
+    export held: bool = false     // the left button is down
+    export pressed: bool = false  // it went down
+    export released: bool = false // it came up
+    export right_pressed: bool = false
+    export wheel: Point = Point(0.0, 0.0)
+    export key: KeyPress? = None
+} can Debug, Copy
+
+export type WindowError { export message: String } can Debug
+WindowError can Error
+WindowError can Display { fmt(self, edit f: Formatter) { f.write(self.message) } }
+
+type Frame {
+    active: bool, closing: bool
+    again: i32 // how many more frames are needed
+    shapes: Vec[gpu.Shape], background: Color, size: Point, input: Input
+    time: f64, delta: f32
+    card: String
+}
+
+// There is one window, and everything about it happens in one task.
+static var Now: Frame = Frame(
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 0.0, 0.0, String.new()
+)
+
+const Quit: u32 = 0x100
+const CloseWindow: u32 = 0x210
+const MouseLeft: u32 = 0x20D
+const KeyDown: u32 = 0x300
+const MouseMoved: u32 = 0x400
+const ButtonDown: u32 = 0x401
+const ButtonUp: u32 = 0x402
+const Wheel: u32 = 0x403
+
+key_of(code: u32): Key = when code {
+    0x1B -> Escape
+    0x0D | 0x40000058 -> Enter
+    0x09 -> Tab
+    0x20 -> Space
+    0x08 -> Backspace
+    0x7F -> Delete
+    0x4000004A -> Home
+    0x4000004B -> PageUp
+    0x4000004D -> End
+    0x4000004E -> PageDown
+    0x4000004F -> Right
+    0x40000050 -> Left
+    0x40000051 -> Down
+    0x40000052 -> Up
+    0x21..=0x7E | 0xA1..=0xFFFF -> Letter(char(code))
+    else -> Unknown(code)
+}
+
+// ---- The window
+
+float_of(bits: u32): f32 {
+    var bits = bits
+    trust "every pattern of 32 bits is an `f32`" { ptr.of(edit bits).cast[f32]().read() }
+}
+
+// Takes one event. Returns whether the app has to look at it before the next
+// one, because otherwise a click that is over quickly would be missed.
+take(event: gpu.Event): bool {
+    trust "one window, used by one task" {
+        when event.kind {
+            Quit | CloseWindow -> { Now.closing = true; true }
+            MouseMoved -> { Now.input.mouse = Point(float_of(event.b), float_of(event.c)); false }
+            MouseLeft -> { Now.input.mouse = Point(-1.0, -1.0); false }
+            ButtonDown | ButtonUp -> {
+                Now.input.mouse = Point(float_of(event.b), float_of(event.c))
+                let button = event.a % 256
+                let down = event.kind == ButtonDown
+                if button == 1 {
+                    Now.input.held = down
+                    if down { Now.input.pressed = true } else { Now.input.released = true }
+                }
+                if button == 3 and down { Now.input.right_pressed = true }
+                true
+            }
+            Wheel -> {
+                Now.input.wheel.x += float_of(event.a)
+                Now.input.wheel.y += float_of(event.b)
+                false
+            }
+            KeyDown -> {
+                let held = event.c % 65536
+                Now.input.key = Some(KeyPress(key_of(event.b), held & 3 != 0, held & 0xC0 != 0, held & 0x300 != 0))
+                true
+            }
+            else -> false
+        }
+    }
+}
+
+// Forgets what only counts for one frame.
+forget() {
+    trust "one window, used by one task" {
+        let old = Now.input
+        Now.input = Input(mouse: old.mouse, held: old.held)
+    }
+}
+
+// Runs the app once. Its shapes are in `Now` afterwards.
+run_frame(body: () -> ()) {
+    trust "one window, used by one task" {
+        let time = gpu.seconds()
+        // After a pause, an animation goes on as if there had been none.
+        Now.delta = f32((time - Now.time).min(0.1).max(0.0))
+        Now.time = time
+        Now.shapes.clear()
+        Now.background = White
+        body()
+        forget()
+    }
+}
+
+start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
+    trust "one window, used by one task" {
+        if Now.active { fail WindowError(String.from("there can only be one window at a time")) }
+        let Some(screen) = gpu.open(title, width, height) else {
+            fail WindowError(gpu.problem())
+        }
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), gpu.seconds(), 0.0, screen.card())
+        screen
+    }
+}
+
+// Opens a window and runs `body` for every frame, until the window is closed.
+export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError {
+    var screen = try start(Some(title), width, height)
+    trust "one window, used by one task" {
+        var event = gpu.no_event()
+        var failed: String? = None
+        while not Now.closing {
+            var changed = false
+            while gpu.poll(edit event) {
+                changed = true
+                if take(event) { break }
+            }
+            // One frame more, because the start of a frame can depend on what
+            // its end changed.
+            if changed { Now.again = Now.again.max(2) }
+            if Now.closing { break }
+            if Now.again == 0 {
+                time.sleep(4.ms) // other tasks go on meanwhile
+                continue
+            }
+            Now.again -= 1
+            let (across, down) = screen.size()
+            Now.size = Point(across, down)
+            run_frame(body)
+            let b = Now.background
+            if not screen.show(Now.shapes, [b.r, b.g, b.b, 1.0]) {
+                failed = Some(gpu.problem())
+                break
+            }
+            time.sleep(0.ms)
+        }
+        screen.close()
+        Now.active = false
+        if move failed is Some(why) { fail WindowError(move why) }
+    }
+}
+
+// Asks for another frame after this one: call it while something moves.
+export animate() { trust "one window, used by one task" { Now.again = Now.again.max(1) } }
+
+// Draws a new frame, for example because a task has finished.
+export redraw() { trust "one window, used by one task" { Now.again = Now.again.max(2) } }
+
+// Closes the window after this frame.
+export close() { trust "one window, used by one task" { Now.closing = true } }
+
+export size(): Point { trust "one window, used by one task" { Now.size } }
+export input(): Input { trust "one window, used by one task" { Now.input } }
+export mouse(): Point = input().mouse
+// Seconds since an earlier point in time, for animations
+export seconds(): f64 { trust "one window, used by one task" { Now.time } }
+// Seconds since the last frame, at most 0.1
+export delta(): f32 { trust "one window, used by one task" { Now.delta } }
+// The name of the graphics card that draws
+export card(): String { trust "one window, used by one task" { copy Now.card } }
+
+export key_pressed(key: Key): bool {
+    if input().key is Some(press) { press.key == key } else { false }
+}
+
+// ---- Drawing. What is drawn later is on top.
+
+add(place: [f32; 4], color: Color, edge: Color, radius: f32, border: f32, blur: f32, kind: f32) {
+    trust "one window, used by one task" {
+        Now.shapes.push(gpu.Shape(
+            place[0], place[1], place[2], place[3],
+            [color.r, color.g, color.b, color.a], [edge.r, edge.g, edge.b, edge.a], radius, border, blur, kind
+        ))
+    }
+}
+
+export background(color: Color) { trust "one window, used by one task" { Now.background = color } }
+
+export fill(r: Rect, color: Color, radius: f32 = 0.0) { add([r.x, r.y, r.w, r.h], color, color, radius, 0.0, 0.0, 0.0) }
+
+// The border is inside of the rectangle.
+export outline(r: Rect, color: Color, width: f32 = 1.0, radius: f32 = 0.0) {
+    add([r.x, r.y, r.w, r.h], color.alpha(0.0), color, radius, width, 0.0, 0.0)
+}
+
+// A soft shadow. Draw it before the thing that casts it.
+export shadow(r: Rect, color: Color, blur: f32 = 12.0, radius: f32 = 0.0) {
+    add([r.x, r.y, r.w, r.h], color, color, radius, 0.0, blur, 0.0)
+}
+
+export circle(center: Point, radius: f32, color: Color) {
+    fill(Rect(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), color, radius: radius)
+}
+
+// With round ends
+export line(from: Point, to: Point, color: Color, width: f32 = 1.0) {
+    add([from.x, from.y, to.x, to.y], color, color, 0.0, width, 0.0, 1.0)
+}
+
+// ---- Pictures without a window, for tests and for saving
+
+export type Picture { export width: u32, export height: u32, export pixels: Vec[u8] }
+
+Picture has {
+    export at(self, x: u32, y: u32): Color {
+        let i = usize((y * self.width + x) * 4)
+        let part = (n: usize) => f32(self.pixels[i + n]) / 255.0
+        Color(part(0), part(1), part(2), part(3))
+    }
+    export save(self, file: str) ! WindowError {
+        if not gpu.save(self.pixels, self.width, self.height, file) { fail WindowError(gpu.problem()) }
+    }
+}
+
+// Runs one frame for each input and returns the last one.
+export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body: () -> ()): Picture ! WindowError {
+    var screen = try start(None, 0, 0)
+    trust "one window, used by one task" {
+        Now.size = Point(f32(width), f32(height))
+        for i in inputs {
+            Now.input = i
+            run_frame(body)
+        }
+        let (across, down) = (u32(f32(width) * scale), u32(f32(height) * scale))
+        let b = Now.background
+        let pixels = screen.picture(Now.shapes, [b.r, b.g, b.b, 1.0], across, down, scale)
+        let why = gpu.problem()
+        screen.close()
+        Now.active = false
+        let Some(pixels) = move pixels else { fail WindowError(move why) }
+        Picture(across, down, move pixels)
+    }
+}

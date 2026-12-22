@@ -42,6 +42,7 @@
 | `std.os` | std | `posix`, `linux` (raw syscalls, io_uring), `windows` (Win32, IOCP), `macos` (kqueue) |
 | `std.log` | std | leveled logging behind a replaceable sink |
 | `std.env`, `std.process` | std | arguments, environment, child processes, exit |
+| `std.ui` | std | a window, mouse and keyboard, drawing on the graphics card (§12a) |
 | `std.test`, `std.bench` | std | test harness, property testing, benchmarking with statistics |
 
 ## 3. Collections
@@ -149,6 +150,31 @@ let u: User = try json.decode(text)             // zero-copy for str fields when
 - `time.with_timeout(limit) { ... }` can be used wherever the error type has the ability `time.TimeLimit`, which says how that type represents a timeout.
 - `std.os.linux.sys.*` provides typed raw syscalls (`mmap(...): *var u8 ! Errno uses io, trust`), and `std.os.linux.io_uring` provides a safe ring API.
 - `std.os.windows` provides Win32 and IOCP. `std.os.posix` provides the portable POSIX subset.
+
+## 12a. User interfaces
+
+```aether
+import std.ui
+import std.ui.{Rect, rgb, window, fill, input, mouse}
+
+main() ! ui.WindowError {
+    var on = false
+    try window("Switch", 320, 200) {
+        let place = Rect(100, 80, 120, 40)
+        if place.contains(mouse()) and input().pressed { on = not on }
+        fill(place, if on { rgb(0x22C55E) } else { rgb(0x64748B) }, radius: 20)
+    }
+}
+```
+
+- **An app is a block that runs for every frame.** It looks at the input, changes its own variables and draws. There are no callbacks and no widgets that keep state somewhere else.
+- **Frames only happen when needed:** after input, after `ui.redraw()`, and while `ui.animate()` is called in every frame. In between, other tasks run.
+- **No click is lost.** Each press and release gets a frame of its own, however short it is. Mouse movements are combined.
+- **Drawing:** `background`, `fill`, `outline`, `shadow`, `circle`, `line`. What is drawn later is on top. Positions don't depend on the pixels of the display: on a sharp display, everything is drawn with more pixels.
+- **The graphics card draws.** The shapes of a frame are sent to it as one list and drawn with one call. A shader computes for each pixel how far it is from the edge, which gives smooth corners at any size. On a laptop with two cards, the one that needs less power is used.
+- **Tests:** `ui.picture(width, height, inputs) { ... }` runs one frame for each `Input` without a window and returns the pixels.
+
+`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, and hides all `trust`. Limits: one window, Linux with Vulkan, and no text, images, clipping, layout or widgets yet.
 
 ## 13. Package manager and capabilities (tooling-related, but std-adjacent)
 

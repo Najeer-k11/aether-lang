@@ -23,7 +23,7 @@ fn files(dir: &str, extension: &str) -> Vec<(String, String)> {
 #[test]
 fn examples_parse() {
     let examples = files("examples", "ae");
-    assert_eq!(examples.len(), 16);
+    assert_eq!(examples.len(), 17);
     for (name, src) in examples {
         let parsed = parse(&src);
         assert!(parsed.errors.is_empty(), "{name}: {:#?}", parsed.errors);

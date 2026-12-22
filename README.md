@@ -34,7 +34,7 @@ main() {
 cd compiler
 cargo run --release -- run ../examples/04_types.ae   # check a program, then run it
 cargo run --release -- build ../examples/10_threads.ae -o primes && ./primes   # native; needs clang or gcc
-cargo run --release -- run ../examples/16_window.ae   # a window; needs SDL3
+cargo run --release -- run ../examples/17_shapes.ae   # a window; needs SDL3 and Vulkan
 cargo run -- check ../examples/*.ae          # report syntax, type and ownership errors
 cargo run -- types ../examples/02_variables.ae   # show the inferred types
 cargo run -- tree ../examples/01_hello.ae    # print the syntax tree
@@ -51,7 +51,7 @@ cargo test
 | [05 Effects and concurrency](spec/05-effects-concurrency.md) | Effects, tasks, parallelism |
 | [06 Compiler](spec/06-compiler.md) | Pipeline, IRs, optimization, tooling |
 | [07 Standard library](spec/07-stdlib.md) | Modules and packages |
-| [08 Examples](spec/08-examples.md) | 16 complete programs, in [`examples/`](examples/) |
+| [08 Examples](spec/08-examples.md) | 17 complete programs, in [`examples/`](examples/) |
 | [09 Benchmarks](spec/09-benchmarks.md) | Methodology and targets |
 | [10 Roadmap](spec/10-roadmap.md) | Nine phases with exit tests |
 | [11 Innovations](spec/11-innovations.md) | Differences from Rust, with prior art |

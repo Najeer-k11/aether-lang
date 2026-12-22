@@ -1,0 +1,45 @@
+// A small app: drag the orange circle, press the blue button to change its
+// color, press Escape to close. The graphics card draws everything.
+import std.ui.{Rect, Point, Color, Key, rgb, window, input, mouse, background, fill, outline, shadow, circle, line}
+import std.{env, ui}
+
+const Colors: [Color; 3] = [rgb(0xFF8C3C), rgb(0x59C98A), rgb(0xE06C9F)]
+
+type State { ball: Point, held: bool, color: usize, frames: i32 }
+
+// Returns whether it was pressed.
+button(place: Rect): bool {
+    let over = place.contains(mouse())
+    if over { shadow(place.moved(0, 3), Color(0, 0, 0, 0.5), radius: 10) }
+    fill(place, if over and input().held { rgb(0x2563EB) } else if over { rgb(0x5B9BFF) } else { rgb(0x3B82F6) }, radius: 10)
+    over and input().pressed
+}
+
+app(edit s: State) {
+    let area = ui.size()
+    background(rgb(0x16181F))
+    let card = Rect(0, 0, area.x, area.y).inset(24)
+    shadow(card.moved(0, 6), Color(0, 0, 0, 0.6), blur: 20, radius: 16)
+    fill(card, rgb(0x232733), radius: 16)
+    outline(card, rgb(0x3A4052), radius: 16)
+    if button(Rect(48, 48, 120, 40)) { s.color = (s.color + 1) % Colors.len }
+
+    let m = mouse()
+    let near = Rect(s.ball.x - 30.0, s.ball.y - 30.0, 60, 60).contains(m)
+    if near and input().pressed { s.held = true }
+    if input().released { s.held = false }
+    if s.held { s.ball = m }
+    line(card.center(), s.ball, rgb(0x8890A6), width: 3)
+    circle(s.ball, 30, Colors[s.color])
+
+    if ui.key_pressed(Escape) { ui.close() }
+}
+
+main() ! ui.WindowError {
+    var s = State(Point(320, 260), false, 0, 0)
+    try window("AETHER", 640, 400) {
+        s.frames += 1
+        app(edit s)
+    }
+    print("{s.frames} frames, the circle is at {s.ball.x}, {s.ball.y} with color {s.color}, drawn by {ui.card()}")
+}

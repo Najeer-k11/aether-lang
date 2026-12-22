@@ -23,7 +23,10 @@ fn messages(src: &str, a: &Analysis) -> Vec<String> {
 }
 
 fn accept(name: &str, src: &str) -> Analysis {
-    let a = analyze(&[(name.to_string(), src)]);
+    let mut sources = vec![(name.to_string(), src)];
+    let more = aetherc::library_for(&sources);
+    sources.extend(more.iter().map(|(module, _, code)| (module.to_string(), *code)));
+    let a = analyze(&sources);
     assert!(a.errors.is_empty(), "{name}:\n{}", messages(src, &a).join("\n"));
     a
 }

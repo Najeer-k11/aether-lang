@@ -67,10 +67,15 @@ type Sources = Vec<(String, String)>;
 
 /// Module names with their files, and module names with their text.
 fn load(path: &Path) -> std::io::Result<(Files, Sources)> {
-    let files = if path.is_dir() { package(path)? } else { vec![(module_name(path), path.to_path_buf())] };
+    let mut files = if path.is_dir() { package(path)? } else { vec![(module_name(path), path.to_path_buf())] };
     let mut sources = Vec::new();
     for (module, file) in &files {
         sources.push((module.clone(), std::fs::read_to_string(file)?));
+    }
+    let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
+    for (module, file, code) in aetherc::library_for(&borrowed) {
+        files.push((module.into(), file.into()));
+        sources.push((module.into(), code.into()));
     }
     Ok((files, sources))
 }

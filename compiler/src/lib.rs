@@ -103,6 +103,30 @@ pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option
     })
 }
 
+/// Modules of the library that are written in AETHER: path, file, code. They
+/// are compiled together with the programs that import them.
+const WRITTEN: [(&str, &str, &str); 3] = [
+    ("std.ui", "std/ui.ae", include_str!("../std/std/ui.ae")),
+    ("std.ui.gpu", "std/ui/gpu.ae", include_str!("../std/std/ui/gpu.ae")),
+    ("std.ui.shaders", "std/ui/shaders.ae", include_str!("../std/std/ui/shaders.ae")),
+];
+
+/// The modules of the library that have to be added to a program: path, file
+/// and code.
+pub fn library_for(sources: &[(String, &str)]) -> Vec<(&'static str, &'static str, &'static str)> {
+    let used = |src: &str| {
+        let parsed = parse(src);
+        let imports = lower::lower(src, &parsed.tree).imports;
+        imports.iter().any(|i| i.path.len() >= 2 && &*i.path[0].text == "std" && &*i.path[1].text == "ui")
+            || imports.iter().any(|i| {
+                let path = i.path.len() == 1 && &*i.path[0].text == "std";
+                path && i.list.iter().flatten().any(|l| l.first().is_some_and(|n| &*n.text == "ui"))
+            })
+    };
+    let found = with_stack(|| sources.iter().any(|(_, src)| src.contains("ui") && used(src)));
+    if found { WRITTEN.to_vec() } else { Vec::new() }
+}
+
 /// Whether a program calls C functions, which only native code can
 pub fn uses_c(sources: &[(String, &str)]) -> bool {
     let is_extern = |t: &syntax::Tree| (0..t.nodes.len()).any(|n| t.nodes[n].kind == syntax::Kind::ExternDecl);

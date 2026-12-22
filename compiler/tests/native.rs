@@ -41,7 +41,11 @@ fn compile(cc: &str, native: &aetherc::native::Compiled, to: &Path) -> Result<()
 }
 
 fn native_code(src: &str) -> Result<aetherc::native::Compiled, String> {
-    let (analysis, code) = aetherc::native(&[("test".into(), src)], &["test".into()]);
+    let mut sources = vec![("test".to_string(), src)];
+    let more = aetherc::library_for(&sources);
+    sources.extend(more.iter().map(|(module, _, code)| (module.to_string(), *code)));
+    let files: Vec<String> = sources.iter().map(|(module, _)| module.clone()).collect();
+    let (analysis, code) = aetherc::native(&sources, &files);
     let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();
     code.ok_or(format!("no native code: {}", messages.join("\n")))
 }
@@ -193,6 +197,29 @@ fn c_functions() {
 fn window_example() {
     let src = fs::read_to_string(format!("{HERE}/../examples/16_window.ae")).unwrap();
     assert_eq!(native_code(&src).unwrap().libraries, ["SDL3"]);
+}
+
+/// Draws on the graphics card, if there are SDL and a card.
+#[test]
+fn ui() {
+    let Some(cc) = compiler() else { return };
+    let src = fs::read_to_string(format!("{HERE}/tests/programs/ui.ae")).unwrap();
+    let code = native_code(&src).unwrap();
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ui-{}", std::process::id()));
+    if let Err(e) = compile(cc, &code, &to) {
+        assert!(e.contains("SDL3"), "{e}");
+        return eprintln!("skipped: SDL3 isn't installed");
+    }
+    let got = Command::new(&to).env("SDL_VIDEODRIVER", "offscreen").output().unwrap();
+    let _ = fs::remove_file(&to);
+    let (out, err) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
+    if out.starts_with("no graphics") {
+        return eprintln!("skipped: {out}");
+    }
+    let wanted = "size 200 160 128000\nfill true true true true\non top true true\ncircle true true true\noutline true true\n\
+        line true true\npressed 1 1 true true\nmany true true true\n\
+        Color(r: 1.0, g: 0.5019608, b: 0.0, a: 1.0) 0.75 false\n";
+    assert_eq!(out, wanted, "{err}");
 }
 
 /// These need a network, so they are only compiled.
