@@ -1,0 +1,1354 @@
+//// owned items in library functions
+type Loud(i32) can Debug, Eq, Ord
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+make(n: i32): Loud? = if n > 0 { Some(Loud(n)) } else { None }
+main() {
+    let a = make(1).map(l => l.0 + 1)
+    print("{a:?}")
+    let b = make(2).unwrap()
+    print("got {b.0}")
+    let c = make(3).and_then(l => if l.0 == 3 { Some(l.0) } else { None })
+    print("{c:?}")
+    print("vec")
+    var v = Vec[Loud].new()
+    for i in 0..<6 { v.push(Loud(10 + (i * 7) % 5)) }
+    v.sort()
+    print("{v:?}")
+    v.truncate(4)
+    print("cut")
+    v.swap(0, 3)
+    v.reverse()
+    v.insert(1, Loud(99))
+    print("{v:?} {v.len}")
+    print("{v.map(l => l.0).sum()} {v.any(l => l.0 == 99)} {v.count(l => l.0 > 11)}")
+    let big = v.max()
+    if big is Some(l) { print("max {l.0}") }
+    print("{v.contains(Loud(99))}")
+    let last = v.pop()
+    print("popped")
+    var o = Some(Loud(50))
+    let t = o.take()
+    print("{o:?} {t:?}")
+    var s = Set[i32].new()
+    s.insert(3)
+    print("{s:?}")
+    var m = Map[String, Loud].new()
+    m.insert(String.from("x"), Loud(60))
+    m.insert(String.from("y"), Loud(61))
+    let old = m.insert(String.from("x"), Loud(62))
+    print("{old:?}")
+    for (k, l) in m.each() { print("{k} {l.0}") }
+    let gone = m.remove(String.from("y"))
+    print("{gone:?} {m.len} {m:?}")
+    print("end")
+}
+//> drop 1
+//> Some(2)
+//> got 2
+//> drop 3
+//> Some(3)
+//> vec
+//> [Loud(10), Loud(10), Loud(11), Loud(12), Loud(13), Loud(14)]
+//> drop 13
+//> drop 14
+//> cut
+//> [Loud(10), Loud(99), Loud(11), Loud(10), Loud(12)] 5
+//> 142 true 2
+//> max 99
+//> true
+//> drop 99
+//> popped
+//> None Some(Loud(50))
+//> {3}
+//> Some(Loud(60))
+//> x 62
+//> y 61
+//> Some(Loud(61)) 1 {"x": Loud(62)}
+//> end
+//> drop 61
+//> drop 60
+//> drop 62
+//> drop 50
+//> drop 12
+//> drop 10
+//> drop 99
+//> drop 11
+//> drop 10
+//> drop 2
+//// generators and errors
+type Bad = | Text(String) | Code(i32) | Empty can Debug
+type Worse = | Deep(String, i32) can Debug
+type Loud(i32) can Debug
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+f(n: i32): String ! (Bad | Worse) {
+    let l = Loud(n)
+    if n == 0 { fail Text("zero {n}") }
+    if n == 1 { fail Code(1) }
+    if n == 2 { fail Deep(String.from("deep"), 2) }
+    if n == 3 { fail Empty }
+    "fine {n}"
+}
+g(n: i32): Loud ! (Bad | Worse) {
+    let s = try f(n)
+    print("g {s}")
+    Loud(100 + n)
+}
+h(n: i32): usize ! _ { let l = try g(n); print("h {l.0}"); 7 }
+main() {
+    for n in 0..<5 {
+        let r = f(n) catch {
+            Text(s) -> "text {s}"
+            Code(c) -> "code {c}"
+            Deep(s, k) -> "deep {s} {k}"
+            Empty -> String.from("empty")
+        }
+        print(r)
+        let l = g(n) catch { e -> { print("{e:?}"); Loud(7) } }
+        print("l {l.0}")
+        print("{h(n) else 0}")
+    }
+    let k = f(9) else String.from("no")
+    print(k)
+    let nn = f(0) else { return }
+    print("never {nn}")
+}
+//> drop 0
+//> text zero 0
+//> drop 0
+//> Text("zero 0")
+//> l 7
+//> drop 0
+//> 0
+//> drop 7
+//> drop 1
+//> code 1
+//> drop 1
+//> Code(1)
+//> l 7
+//> drop 1
+//> 0
+//> drop 7
+//> drop 2
+//> deep deep 2
+//> drop 2
+//> Deep("deep", 2)
+//> l 7
+//> drop 2
+//> 0
+//> drop 7
+//> drop 3
+//> empty
+//> drop 3
+//> Empty
+//> l 7
+//> drop 3
+//> 0
+//> drop 7
+//> drop 4
+//> fine 4
+//> drop 4
+//> g fine 4
+//> l 104
+//> drop 4
+//> g fine 4
+//> h 104
+//> drop 104
+//> 7
+//> drop 104
+//> drop 9
+//> fine 9
+//> drop 0
+//// text
+main() {
+    let s = "  Hello, wörld! ÇA va\n\tsecond line\nthird  "
+    for l in s.lines() { print("[{l}]") }
+    for w in s.split_whitespace() { print("<{w}>") }
+    for w in "a,b,,c,".split(',') { print("({w})") }
+    for w in "a--b---c".split("--") { print("({w})") }
+    for w in "héy".split("") { print("({w})") }
+    for w in "".split(",") { print("({w})") }
+    for (i, c) in "aé€😀".char_indices() { print("{i} {c} {c:?} {c.len_utf8()}") }
+    print("{s.trim()}|{s.trim_start()}|{s.trim_end()}|")
+    print("{"key=val=x".split_once('='):?} {"none".split_once("=>"):?}")
+    print("{"banana".find("nan"):?} {"banana".find('x'):?} {"banana".contains("ana")} {"banana".starts_with('b')} {"banana".ends_with("na")}")
+    print("{"prefix-x".strip_prefix("prefix-"):?} {"file.ae".strip_suffix(".ae"):?} {"q".strip_suffix("zz"):?}")
+    print("{"StraßE Ünï ŉ".to_uppercase()} {"ÀÉÎ ΟΔΟΣ İ".to_lowercase()}")
+    print("{"ab".repeat(3)} {"".repeat(5)} {"x".repeat(0)}|")
+    print("{"HeLLo".eq_ignore_case("hEllO")} {"a".eq_ignore_case("b")}")
+    print("{'9'.is_digit()} {'x'.is_alphabetic()} {'é'.is_lowercase()} {'É'.is_uppercase()} {' '.is_whitespace()} {'٣'.is_alphanumeric()} {'f'.to_digit(16):?} {'g'.to_digit(16):?} {'7'.to_digit():?}")
+    print("{"tab\t nl\n q\" bs\\ nul\0 é \u{200b} \u{7f}":?}")
+    var t = String.new()
+    t.push('a'); t.push('é'); t.push_str("xyz"); t.write_fmt("{1 + 1}!")
+    print("{t} {t.len} {t.as_str().bytes():?}")
+    t.clear()
+    print("[{t}] {t.is_empty()}")
+    var f = FixedString[8].new()
+    f.push_str("abc"); f.write_fmt("-{5}")
+    print("{f} {f:?} {f.len} {f.as_str().len}")
+    print("{String.from_utf8(Vec.from([104, 105])) else String.from("bad")} {String.from_utf8(Vec.from([255, 105])) else String.from("bad")}")
+    print("{String.from_utf8_lossy([104, 255, 105, 0xE2, 0x82, 65])}")
+    print("{str.from_utf8([104, 105]) else "bad"} {str.from_utf8([0xC0, 0x80]) else "bad"}")
+    print("{"abc" < "abd"} {"abc" == "abc"} {"b" > "abc"} {"é" != "e"}")
+    print("{"12".bytes()[0]} {"xyz"[1..]} {"xyz"[..<2]} {"xyz"[1..=1]}")
+}
+//> [  Hello, wörld! ÇA va]
+//> [	second line]
+//> [third  ]
+//> <Hello,>
+//> <wörld!>
+//> <ÇA>
+//> <va>
+//> <second>
+//> <line>
+//> <third>
+//> (a)
+//> (b)
+//> ()
+//> (c)
+//> ()
+//> (a)
+//> (b)
+//> (-c)
+//> ()
+//> (h)
+//> (é)
+//> (y)
+//> ()
+//> ()
+//> 0 a 'a' 1
+//> 1 é 'é' 2
+//> 3 € '€' 3
+//> 6 😀 '😀' 4
+//> Hello, wörld! ÇA va
+//> 	second line
+//> third|Hello, wörld! ÇA va
+//> 	second line
+//> third  |  Hello, wörld! ÇA va
+//> 	second line
+//> third|
+//> Some(("key", "val=x")) None
+//> Some(2) None true true true
+//> Some("x") Some("file") None
+//> STRASSE ÜNÏ ʼN àéî οδοσ i̇
+//> ababab  |
+//> true false
+//> true true true true true true Some(15) None Some(7)
+//> "tab\t nl\n q\" bs\\ nul\0 é \u{200b} \u{7f}"
+//> aéxyz2! 8 [97, 195, 169, 120, 121, 122, 50, 33]
+//> [] true
+//> abc-5 "abc-5" 5 5
+//> hi bad
+//> h�i�A
+//> hi bad
+//> true true true true
+//> 49 yz xy y
+//// numbers
+main() {
+    for t in ["0", "-0", "+5", "12", "-12", "", " 1", "1_0", "99999999999999999999", "-128", "128", "0x1"] {
+        print("{t}: {parse[i64](t) else -999} {parse[u8](t) else 77} {parse[i8](t) else 66} {parse[f64](t) else -1.5}")
+    }
+    for t in ["1e3", ".5", "5.", "inf", "-inf", "nan", "1e400", "e", "-", "1.2.3", "infinity", "0x1p3"] {
+        print("{t}: {parse[f64](t) else -1.5} {parse[f32](t) else -1.5}")
+    }
+    print("{parse[bool]("true") else false} {parse[bool]("True") else false} {parse[char]("é") else 'n'} {parse[char]("ab") else 'n'}")
+    print("{1.0e10} {1.0e15} {1.0e16} {1.5e300} {1e-5} {1e-7} {123456789.125} {0.1f32} {1.0f32 / 3.0} {-0.0}")
+    print("{1.0e16:?} {1e-7:?} {1e15:?} {100.0:?} {1.0 / 0.0} {-1.0 / 0.0} {0.0 / 0.0}")
+    print("{1e6:e} {123.456:e} {5:e} {0.00012:e}")
+    print("{i128.MAX} {i128.MIN} {i8.MIN} {u16.MAX} {f64.MAX} {f32.MAX}")
+    print("{10i32.pow(9)} {(-3).pow(3)} {2u64.pow(63)}")
+    print("{i32.MAX.checked_add(1):?} {i32.MIN.checked_sub(1):?} {i32.MAX.checked_mul(2):?} {5u8.checked_sub(6):?} {u64.MAX.checked_mul(2):?}")
+    print("{i32.MAX.wrapping_add(1)} {i32.MIN.wrapping_sub(1)} {i32.MAX.wrapping_mul(2)} {5u8.wrapping_sub(6)}")
+    print("{i32.MAX.saturating_add(1)} {i32.MIN.saturating_sub(1)} {5u8.saturating_sub(6)} {250u8.saturating_add(6)}")
+    print("{(-1i32).count_ones()} {(-1i8).leading_zeros()} {0u32.trailing_zeros()} {0u64.leading_zeros()} {1i16.rotate_right(1)} {0x12345678u32.rotate_left(8):x}")
+    print("{64.is_power_of_two()} {65.is_power_of_two()} {0.is_power_of_two()}")
+    print("{300.narrow[u8]() else 1} {200.narrow[u8]() else 1} {(-1).narrow[u64]() else 5}")
+    print("{70000.truncate[i16]()} {(-1).truncate[u32]()} {3000000000u32.wrap[i32]()}")
+    print("{2.5.round()} {-2.5.round()} {2.4.ceil()} {-2.4.floor()} {1.0.exp():.6} {2.0.ln():.6} {2.0.pow(0.5):.6} {1.0.sin():.6} {1.0.cos():.6} {2.0.mul_add(3.0, 1.0)} {(0.0/0.0).is_nan()} {1.0.min(2.0)}")
+    print("{i32(3.99)} {i32(-3.99)} {u8('a')} {char(233)} {f64(3)} {i64(true)}")
+    let a: u3 = 7
+    let b: i5 = -16
+    print("{a} {b} {a.wrapping_add(1)} {b.wrapping_sub(1)} {a & 5} {~a} {~b} {b >> 1}")
+    print("{7 % -3} {-7 % 3} {7.5 % 2.0} {-7.5 % 2.0}")
+    print("{255u8:b} {255u8:o} {255u8:#>10} {-1i8:x} {-1i8:b} {3.0:+} {5:+} {-5:+05}")
+    print("[{1234.5678:10.2}] [{1234.5678:<10.2}] [{1234.5678:^12.1}] [{"é":>3}] [{"abcdef":.3}] [{"abcdef":<8.2}] [{true:6}] [{'x':3}]")
+}
+//> 0: 0 0 0 0
+//> -0: 0 0 0 -0
+//> +5: -999 77 66 -1.5
+//> 12: 12 12 12 12
+//> -12: -12 77 -12 -12
+//> : -999 77 66 -1.5
+//>  1: -999 77 66 -1.5
+//> 1_0: -999 77 66 -1.5
+//> 99999999999999999999: -999 77 66 100000000000000000000
+//> -128: -128 77 -128 -128
+//> 128: 128 128 66 128
+//> 0x1: -999 77 66 -1.5
+//> 1e3: 1000 1000
+//> .5: 0.5 0.5
+//> 5.: 5 5
+//> inf: inf inf
+//> -inf: -inf -inf
+//> nan: NaN NaN
+//> 1e400: inf inf
+//> e: -1.5 -1.5
+//> -: -1.5 -1.5
+//> 1.2.3: -1.5 -1.5
+//> infinity: inf inf
+//> 0x1p3: -1.5 -1.5
+//> true false é n
+//> 10000000000 1000000000000000 10000000000000000 1500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 0.00001 0.0000001 123456789.125 0.1 0.33333334 -0
+//> 1e16 1e-7 1000000000000000.0 100.0 inf -inf NaN
+//> 1e6 1.23456e2 5 1.2e-4
+//> 170141183460469231731687303715884105727 -170141183460469231731687303715884105728 -128 65535 179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 340282350000000000000000000000000000000
+//> 1000000000 -27 9223372036854775808
+//> None None None None None
+//> -2147483648 2147483647 -2 255
+//> 2147483647 -2147483648 0 255
+//> 32 0 32 64 -32768 34567812
+//> true false false
+//> 1 200 5
+//> 4464 4294967295 -1294967296
+//> 3 -3 3 -2 2.718282 0.693147 1.414214 0.841471 0.540302 7 true 1
+//> 3 -3 97 é 3 1
+//> 7 -16 0 15 5 0 15 -8
+//> 1 -1 1.5 -1.5
+//> 11111111 377 #######255 ff 11111111 +3 +5 -0005
+//> [   1234.57] [1234.57   ] [   1234.6   ] [  é] [abc] [ab      ] [true  ] [x  ]
+//// generators
+type Loud(i32) can Debug
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+evens(n: i32): Generator[i32] = (0..<n).filter(x => x % 2 == 0)
+main() {
+    let v = Vec.from([5, 3, 8, 1, 9, 2])
+    print("{v.map(x => x * 2).collect():?} {v.filter(x => x > 2).map(x => x + 1).sum()}")
+    print("{v.each().skip(2).step_by(2).collect():?} {v.each().take(2).rev().collect():?}")
+    print("{v.enumerate().filter(p => p.0 % 2 == 0).map(p => p.1).collect():?}")
+    print("{v.windows(2).map(w => w[0] - w[1]).collect():?} {v.chunks(4).map(c => c.len).collect():?} {v.windows(9).count()}")
+    print("{v.fold(100, (a, b) => a - b)} {v.reduce((a, b) => if a > b { a } else { b }):?} {v.max():?} {v.min():?}")
+    print("{v.any(x => x == 9)} {v.all(x => x > 1)} {v.count(x => x > 4)} {v.find([8, 1]):?} {v.starts_with([5])} {v.binary_search(3):?}")
+    print("{v.first():?} {v.last():?} {v.get(2):?} {v.get(9):?} {v.split_at(2):?} {v.indices():?} {v.is_empty()}")
+    print("{evens(9).collect():?} {evens(9).last():?} {evens(9).nth(2):?} {evens(9).nth(20):?} {evens(0).max():?} {evens(9).count()}")
+    var g = evens(7)
+    print("{g.next():?} {g.next():?}")
+    for x in g { print(x) }
+    for (a, b) in zip([1, 2, 3], ["a", "b"]) { print("{a}{b}") }
+    print((1..=4).rev().take(2).collect().len)
+    print("made")
+    for l in (0..<4).map(i => Loud(i)) { print("have {l.0}") ; if l.0 == 2 { break } }
+    print("collect")
+    let all = (10..<13).map(i => Loud(i)).filter(l => l.0 != 11).collect()
+    print("{all:?}")
+    print("skip")
+    let few = (20..<25).map(i => Loud(i)).skip(1).step_by(2).collect()
+    print("{few:?}")
+    print("last")
+    let l = (30..<33).map(i => Loud(i)).last()
+    print("{l:?}")
+    print("any {(40..<43).map(i => Loud(i)).any(l => l.0 == 41)}")
+    print("rev")
+    var r = (50..<53).map(i => Loud(i)).rev()
+    print("{r.next():?}")
+    print("strings")
+    let names = ["b", "a", "c"].map(s => s.repeat(2)).collect()
+    print("{names:?}")
+    let lens = names.map(s => s.len).sum()
+    print("{lens} {names.max():?}")
+    print("{names.fold(String.new(), (a, b) => "{a}+{b}")}")
+    print("end")
+}
+//> [10, 6, 16, 2, 18, 4] 29
+//> [8, 9] [3, 5]
+//> [5, 8, 9]
+//> [2, -5, 7, -8, 7] [4, 2] 0
+//> 72 Some(9) Some(9) Some(1)
+//> true false 3 Some(2) true None
+//> Some(5) Some(2) Some(8) None ([5, 3], [8, 1, 9, 2]) 0..<6 false
+//> [0, 2, 4, 6, 8] Some(8) Some(4) None None 5
+//> Some(0) Some(2)
+//> 4
+//> 6
+//> 1a
+//> 2b
+//> 2
+//> made
+//> have 0
+//> drop 0
+//> have 1
+//> drop 1
+//> have 2
+//> drop 2
+//> collect
+//> drop 11
+//> [Loud(10), Loud(12)]
+//> skip
+//> drop 20
+//> drop 22
+//> drop 24
+//> [Loud(21), Loud(23)]
+//> last
+//> drop 30
+//> drop 31
+//> Some(Loud(32))
+//> drop 40
+//> drop 41
+//> any true
+//> rev
+//> Some(Loud(52))
+//> drop 52
+//> strings
+//> ["bb", "aa", "cc"]
+//> 6 Some("cc")
+//> +bb+aa+cc
+//> end
+//> drop 51
+//> drop 50
+//> drop 32
+//> drop 21
+//> drop 23
+//> drop 10
+//> drop 12
+//// closures
+type Loud(i32)
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+adder(n: i32): (i32) -> i32 = x => x + n
+twice(f: (i32) -> i32): (i32) -> i32 = x => f(f(x))
+apply[T, U](x: T, f: (T) -> U): U = f(x)
+type Machine { ops: Vec[escaping (i32) -> i32], name: String }
+counter(): () -> i32 { var n = 0; () => { n += 1; n } }
+sq(x: i32): i32 = x * x
+main() {
+    let a = adder(5)
+    print("{a(1)} {twice(a)(1)} {twice(adder(3))(10)}")
+    print("{apply(3, x => "n{x}")} {apply(String.from("abc"), s => s.len)} {apply("q", s => s)}")
+    let m = Machine([adder(1), adder(10), x => x * 2, sq], String.from("m"))
+    for f in m.ops { print(f(7)) }
+    let c = counter()
+    print("{c()} {c()} {c()}")
+    let l = Loud(1)
+    let g = () => l.0
+    print(g())
+    let s = String.from("shared")
+    let show = (n: i32) => "{s} {n}"
+    print(show(1))
+    print(show(2))
+    let fs: Vec[escaping () -> String] = [() => String.from("one"), () => "two {1 + 1}"]
+    for f in fs { print(f()) }
+    print("end")
+}
+//> 6 11 16
+//> n3 3 q
+//> 8
+//> 17
+//> 14
+//> 49
+//> 1 1 1
+//> 1
+//> shared 1
+//> shared 2
+//> one
+//> two 2
+//> end
+//> drop 1
+//// owned values
+type Loud { n: i32, s: String }
+Loud can Drop { drop(move self) { print("drop {self.n} {self.s}") } }
+type Pair { a: Own[Loud], b: Vec[String], c: (String, String) }
+type Tree = Leaf | Node(left: Own[Tree], value: i32, right: Own[Tree])
+Tree has {
+    insert(edit self, v: i32) {
+        when self {
+            Node(edit l, x, edit r) -> { if v < x { l.insert(v) } else { r.insert(v) }; return }
+            Leaf -> {}
+        }
+        self = Node(Own.new(Leaf), v, Own.new(Leaf))
+    }
+    sum(self): i32 = when self { Leaf -> 0, Node(l, x, r) -> l.sum() + x + r.sum() }
+}
+loud(n: i32): Loud = Loud(n, "s{n}")
+pick(move p: Pair, k: i32): Vec[String] {
+    if k == 0 { return p.b }
+    print("no {p.c.1}")
+    Vec.new()
+}
+main() {
+    let p = Pair(Own.new(loud(1)), [String.from("x")], (String.from("l"), String.from("r")))
+    print("{pick(move p, 0):?}")
+    let q = Pair(Own.new(loud(2)), [String.from("y")], (String.from("l"), String.from("r")))
+    print("{pick(move q, 1):?}")
+    var t = Tree.Leaf
+    for v in [5, 2, 8, 1, 9, 3] { t.insert(v) }
+    print(t.sum())
+    var x = loud(3)
+    x = loud(4)
+    x.s = String.from("changed")
+    let y = if x.n == 4 { loud(5) } else { loud(6) }
+    var tup = (loud(7), loud(8))
+    let first = move tup.0
+    print("first {first.n}")
+    tup.0 = loud(9)
+    print("tup {tup.0.n} {tup.1.n}")
+    var o = Some(loud(10))
+    o = None
+    print("none")
+    while true { let z = loud(11); if z.n > 0 { break } }
+    let arr = [loud(12), loud(13)]
+    for l in arr { print("arr {l.n}") }
+    let r = loud(14)
+    let rr = Loud(n: 15, ..move r)
+    print("rr {rr.n} {rr.s}")
+}
+//> drop 1 s1
+//> ["x"]
+//> no r
+//> drop 2 s2
+//> []
+//> 28
+//> drop 3 s3
+//> first 7
+//> tup 9 8
+//> drop 10 s10
+//> none
+//> drop 11 s11
+//> arr 12
+//> arr 13
+//> rr 15 s14
+//> drop 15 s14
+//> drop 12 s12
+//> drop 13 s13
+//> drop 7 s7
+//> drop 9 s9
+//> drop 8 s8
+//> drop 5 s5
+//> drop 4 changed
+//// regions
+type Loud { n: i32, s: String }
+Loud can Drop { drop(move self) { print("drop {self.n} {self.s}") } }
+type Node { value: i32, next: RegionCell[^Node?] }
+type Expr = Num(i32) | Add(^Expr, ^Expr) | Mul(^Expr, ^Expr) | Neg(^Expr)
+eval(e: ^Expr): i32 = when e { Num(n) -> n, Add(a, b) -> eval(a) + eval(b), Mul(a, b) -> eval(a) * eval(b), Neg(a) -> -eval(a) }
+build(n: i32): ^Expr = if n == 0 { ^Num(1) } else { ^Add(build(n - 1), ^Mul(^Num(n), ^Neg(^Num(2)))) }
+list(n: i32): ^Node? {
+    var head: ^Node? = None
+    for i in 0..<n { head = Some(^Node(i, RegionCell.new(head))) }
+    head
+}
+main() {
+    region r {
+        let e = build(5)
+        print(eval(e))
+        var at = list(4)
+        while at is Some(n) { print(n.value); at = n.next.get() }
+        let l = ^Loud(1, String.from("in r"))
+        region inner {
+            let k = ^Loud(2, String.from("in inner"))
+            print("{l.n + k.n}")
+        }
+        print("after inner")
+    }
+    for i in 0..<3 { region r { let l = ^Loud(i, "loop {i}"); if i == 1 { continue }; print("i {l.n}") } }
+    let reg = Region.new()
+    region reg { let l = ^Loud(9, String.from("obj")); print(l.s) }
+    print("end")
+}
+//> -29
+//> 3
+//> 2
+//> 1
+//> 0
+//> 3
+//> drop 2 in inner
+//> after inner
+//> drop 1 in r
+//> i 0
+//> drop 0 loop 0
+//> drop 1 loop 1
+//> i 2
+//> drop 2 loop 2
+//> obj
+//> drop 9 obj
+//> end
+//// values behind any
+ability Shape: Debug { area(self): f64
+    name(self): String = String.from("shape")
+    grow(edit self, by: f64) }
+type Sq { side: f64, tag: String } can Debug
+type Ci { r: f64 } can Debug
+Sq can Shape { area(self) = self.side * self.side
+    name(self) = "sq {self.tag}"
+    grow(edit self, by: f64) { self.side += by; self.tag.push('+') } }
+Ci can Shape { area(self) = 3.0 * self.r * self.r
+    grow(edit self, by: f64) { self.r *= by } }
+Sq can Drop { drop(move self) { print("drop {self.tag}") } }
+i64 can Shape { area(self) = f64(self)
+    grow(edit self, by: f64) { self += i64(by) } }
+describe(s: any Shape): String = "{s.name()} {s.area()}"
+grow(edit s: any Shape) { s.grow(2.0) }
+gen[T: Shape](edit t: T): f64 { t.grow(1.0); t.area() }
+main() {
+    var a = Sq(2.0, String.from("a"))
+    var c = Ci(1.0)
+    print(describe(a)); print(describe(c)); print(describe(5))
+    grow(edit a); grow(edit c)
+    print("{describe(a)} {describe(c)} {gen(edit a)} {gen(edit c)}")
+    var v: Vec[Own[any Shape]] = [Own.new(Sq(1.0, String.from("b"))), Own.new(Ci(2.0)), Own.new(7)]
+    for edit s in v { s.grow(3.0) }
+    for s in v { print("{s.area()} {s:?}") }
+    v.remove(0)
+    print("{v.map(s => s.area()).sum()}")
+    region r { let s: ^any Shape = ^Sq(4.0, String.from("r")); print(s.name()) }
+    print("end")
+}
+//> sq a 4
+//> shape 3
+//> shape 5
+//> sq a+ 16 shape 12 25 12
+//> 16 Sq(side: 4.0, tag: "b+")
+//> 108 Ci(r: 6.0)
+//> 10 10
+//> drop b+
+//> 118
+//> sq r
+//> drop r
+//> end
+//> drop a++
+//// statics, constants and defaults
+static var COUNT: i32 = 10
+static var NAMES: Vec[String] = Vec.new()
+const LIMIT: i32 = 5 * 4
+const TABLE = [1, 2, 3, LIMIT]
+const NAME = "const"
+type P { x: i32, y: i32 } can Debug, Copy, Eq, Default
+static var POINT: P = P(1, 2)
+bump(): i32 { trust "single thread" { COUNT += 1; COUNT } }
+set(out x: i32) { x = 5 }
+type Loud(i32)
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+fill(out l: Loud, n: i32) { print("fill"); l = Loud(n) }
+twice(out a: String, out b: String) { a = String.from("A"); b = String.from("B") }
+add(edit n: i32, by: i32 = LIMIT, times: i32 = 2) { n += by * times }
+type Conf { a: i32 = 3, b: String = String.from("dflt"), c: Vec[i32] = Vec.new() } can Debug
+main() {
+    print("{bump()} {bump()}")
+    trust "t" { COUNT += 100; print(COUNT); POINT.x = 9; POINT.y += 5; print("{POINT:?}")
+        NAMES.push(String.from("n1")); NAMES.push(String.from("n2")); print("{NAMES:?} {NAMES.len}")
+        bumpv(edit COUNT); print(COUNT) }
+    print("{LIMIT} {TABLE:?} {TABLE[3]} {NAME}")
+    var a = 0; set(out a); print(a)
+    var l = Loud(1); fill(out l, 2); print("filled {l.0}")
+    var s = String.new(); var t = String.new()
+    twice(out s, out t); print("{s}{t}")
+    var n = 1; add(edit n); add(edit n, 1); add(edit n, times: 3); print(n)
+    let c = Conf(); let d = Conf(a: 4, c: Vec.from([1])); print("{c:?} {d:?}")
+    let p: P = P.default(); print("{p:?} {p == P(0, 0)}")
+    print("end")
+}
+bumpv(edit x: i32) { x *= 2 }
+//> 11 12
+//> 112
+//> P(x: 9, y: 7)
+//> ["n1", "n2"] 2
+//> 224
+//> 20 [1, 2, 3, 20] 20 const
+//> 5
+//> fill
+//> drop 1
+//> filled 2
+//> AB
+//> 103
+//> Conf(a: 3, b: "dflt", c: []) Conf(a: 4, b: "dflt", c: [1])
+//> P(x: 0, y: 0) true
+//> end
+//> drop 2
+//// views and patterns
+type D { title: String, pages: Vec[String], at: (i32, i32) } can Copy, Debug
+type Msg = Text(String) | Pos(i32, i32) | Many(Vec[i32]) | Nil can Debug, Copy, Eq
+longest(a: str, b: str): str from a, b = if a.len > b.len { a } else { b }
+title(d: D): String from d = d.title
+pick(xs: [String], i: usize): String from xs = xs[i]
+main() {
+    var d = D(String.from("t"), [String.from("p"), String.from("qq")], (1, 2))
+    let v = d.title
+    print("{v} {v.len}")
+    let e = copy d
+    d.title.push('x')
+    d.at.0 = 7
+    print("{d:?} {e:?}")
+    print(longest(d.title, e.pages[1]))
+    print(title(d))
+    let p = pick(d.pages, 1)
+    print(p)
+    let row = d.pages[0..<1]
+    print("{row:?} {row.len}")
+    var x = [1, 2, 3]
+    let y = x
+    x[0] = 100
+    print("{x:?} {y:?}")
+    for m in [Text(String.from("a")), Pos(1, 2), Many(Vec.from([1, 2])), Nil] {
+        let shown = when m { Text(s) -> s.len, Pos(a, b) -> usize(a + b), Many(v) -> v.len * 10, Nil -> 0 }
+        print("{m:?} {shown} {m == Nil} {m == Pos(1, 2)}")
+    }
+    var ms = [Text(String.from("a")), Pos(1, 2)]
+    for edit m in ms { when m { Text(edit s) -> s.push('!'), Pos(edit a, _) -> a += 5, _ -> {} } }
+    print("{ms:?}")
+    ms[0] = Nil
+    print("{ms:?}")
+    var a = 1
+    var b = 2
+    (a, b) = (b, a + b)
+    print("{a} {b}")
+    let nested: Vec[Vec[String]] = [[String.from("a")], [String.from("b"), String.from("c")]]
+    for r in nested { for s in r { print(s) } }
+    let (q, w) = nested.split_at(1)
+    print("{q:?} {w:?}")
+    var total = 0
+    outer: for i in 0..<5 { for j in 0..<5 { if j == 3 { continue outer }; if i == 3 { break outer }; total += i * j } }
+    print(total)
+    let val = if total > 3 { "big" } else { "small" }
+    print(val)
+    var o: String? = Some(String.from("opt"))
+    if o is Some(edit s) { s.push('?') }
+    print("{o:?}")
+    if first(d.pages) is Some(s) and s.len == 1 { print("one {s}") }
+    var k = 0
+    while true { k += 1; if k > 3 { break } }
+    print(k)
+    let r = 2..<5
+    print("{r:?} {(..<3):?} {(2..=5):?} {x[1..].len}")
+}
+first(p: [String]): String? from p = p.first()
+//> t 1
+//> D(title: "tx", pages: ["p", "qq"], at: (7, 2)) D(title: "t", pages: ["p", "qq"], at: (1, 2))
+//> qq
+//> tx
+//> qq
+//> ["p"] 1
+//> [100, 2, 3] [1, 2, 3]
+//> Text("a") 1 false false
+//> Pos(1, 2) 3 false true
+//> Many([1, 2]) 20 false false
+//> Nil 0 true false
+//> [Text("a!"), Pos(6, 2)]
+//> [Nil, Pos(6, 2)]
+//> 1 2
+//> a
+//> b
+//> c
+//> [["a"]] [["b", "c"]]
+//> 9
+//> big
+//> Some("opt?")
+//> one p
+//> 4
+//> 2..<5 ..<3 2..<6 2
+//// lanes and memory
+import core.simd.{f32x4, f64x4}
+import core.mem
+main() {
+    let a = f32x4.load([1, 2, 3, 4])
+    let b = f32x4.splat(2)
+    print("{(a * b + a).reduce_add()} {a:?} {(a < b):?} {(a - b):?} {-a:?}")
+    print("{a.mul_add(b, a):?} {(a < b).select(a, b):?} {(a < b).any()} {(a < b).all()} {f64x4.zero():?}")
+    var out_ = [0f32; 6]
+    (a / b).store(edit out_[1..])
+    print("{out_:?}")
+    print("{mem.size_of[i32]()} {mem.size_of[(u8, i64)]()} {mem.align_of[u16]()} {mem.size_of[[u8; 7]]()} {mem.size_of[f32x4]()}")
+    var x = String.from("x"); var y = String.from("y")
+    mem.swap(edit x, edit y)
+    print("{x}{y}")
+    let old = mem.replace(edit x, String.from("z"))
+    print("{old} {x}")
+    let took = mem.take(edit x)
+    print("{took} [{x}]")
+}
+//> 30 [1.0, 2.0, 3.0, 4.0] [true, false, false, false] [-1.0, 0.0, 1.0, 2.0] [-1.0, -2.0, -3.0, -4.0]
+//> [3.0, 6.0, 9.0, 12.0] [1.0, 2.0, 2.0, 2.0] true false [0.0, 0.0, 0.0, 0.0]
+//> [0.0, 0.5, 1.0, 1.5, 2.0, 0.0]
+//> 4 16 2 7 16
+//> yx
+//> y z
+//> z []
+//// maps, durations and tuples
+import std.time
+type Color = Red | Green | Blue can Debug, Eq, Ord, Hash, Trivial
+type K { a: i32, b: String, c: Color } can Eq, Hash, Debug, Copy
+wide(x: u128): u128 = x * 3
+fact(n: u64): u64 = if n < 2 { 1 } else { n * fact(n - 1) }
+main() {
+    print("{fact(20)} {wide(100000000000000000000)}")
+    var m = Map[K, i32].new()
+    for i in 0..<200 { m.insert(K(i % 50, "k{i % 7}", if i % 2 == 0 { Red } else { Blue }), i) }
+    print("{m.len} {m.values().sum()} {m.keys().map(k => k.a).sum()}")
+    for i in 0..<100 { m.remove(K(i % 50, "k{i % 7}", if i % 2 == 0 { Red } else { Blue })) }
+    print("{m.len} {m.values().max():?}")
+    var c = Map[Color, String].new()
+    c.insert(Green, String.from("g")); c.insert(Red, String.from("r"))
+    print("{c:?} {c[Green]} {Red < Blue} {Color.Green.cmp(Blue):?}")
+    var big = Map[i32, i32].new()
+    for i in 0..<10000 { big.insert(i * 7919 % 10007, i) }
+    var sum = 0
+    for i in 0..<10007 { if big.get(i) is Some(v) { sum += v } }
+    print("{big.len} {sum}")
+    for i in 0..<5000 { big.remove(i) }
+    for i in 0..<100 { big.insert(i, -i) }
+    print("{big.len} {big.keys().take(3).collect():?} {big.keys().last():?}")
+    let d = 1500.ms + 2.s
+    print("{d} {d.as_millis()} {d.as_secs_f64()} {d > 3.s} {d:?} {5.us} {1.ns} {d - 1.s}")
+    var set = Set[String].new()
+    set.insert(String.from("q")); set.insert(String.from("p"))
+    print("{set:?} {set.each().map(s => s.len).sum()}")
+    let e = copy m
+    print(e.len == m.len)
+    print("{(1, "a", 2.5, 'c', true, ()):?}")
+    print("{[Some(1), None]:?} {[(1, 2)]:?}")
+}
+//> 2432902008176640000 300000000000000000000
+//> 200 19900 4900
+//> 100 Some(199)
+//> {Green: "g", Red: "r"} g true Less
+//> 10000 49995000
+//> 5105 [7919, 5831, 9574] Some(99)
+//> 3.5s 3500 3.5 true 3.5s 5us 1ns 2.5s
+//> {"q", "p"} 2
+//> true
+//> (1, "a", 2.5, 'c', true, ())
+//> [Some(1), None] [(1, 2)]
+//// changing items of zip
+main() {
+    var v = Vec.from([1, 2, 3])
+    var w = [5, 6, 7]
+    for (i, edit x) in v.enumerate() { x += 1 }
+    print("{v:?}")
+    for (edit a, edit b) in zip(edit v, edit w) { a += b; b = 0 }
+    print("{v:?} {w:?}")
+    let z = zip(v, edit w)
+    for (a, edit b) in z { b += a }
+    print("{v:?} {w:?}")
+    for (i, (a, edit b)) in zip(v, edit w).enumerate() { b += a * i32(i) }
+    print("{v:?} {w:?}")
+    for (a, edit b) in zip(v, edit w).skip(1).take(1) { b = a }
+    print("{v:?} {w:?}")
+    for edit x in v { x += 1 }
+    print("{v:?} {zip(v, edit w).map(p => p.1).count()}")
+}
+//> [1, 2, 3]
+//> [6, 8, 10] [0, 0, 0]
+//> [6, 8, 10] [6, 8, 10]
+//> [6, 8, 10] [6, 16, 30]
+//> [6, 8, 10] [6, 8, 30]
+//> [7, 9, 11] 3
+//// closures that return views
+type P { name: String, age: i32 } can Debug, Copy
+name(p: P): String from p = p.name
+apply(p: P, f: (P) -> String): String = f(p)
+pick[T](xs: [T], f: (T) -> String): Vec[String] { var o = Vec[String].new(); for x in xs { o.push(f(x)) }; o }
+main() {
+    let people = [P(String.from("ann"), 3), P(String.from("bob"), 5)]
+    let names = people.map(p => copy p.name).collect()
+    print("{names:?}")
+    for n in people.map(p => p.name) { print(n) }
+    for n in people.map(name) { print(n) }
+    let copied = people.map(name).map(n => copy n).collect()
+    print("{copied:?}")
+    print(people.map(p => p.name).map(n => n.len).sum())
+    var kept: Vec[String] = Vec.new()
+    for n in people.map(p => copy p.name) { kept.push(copy n) }
+    print("{kept:?}")
+    print(apply(people[0], p => copy p.name))
+    print("{pick(people, p => copy p.name):?}")
+    let ages = people.map(p => p.age).filter(a => a > 3).collect()
+    print("{ages:?}")
+    let o = Some(P(String.from("opt"), 1))
+    print("{o.map(p => p.name.len):?}")
+    let best = people.reduce((a, b) => if a.age > b.age { a } else { b })
+    print("{best:?}")
+    let words = "a bb ccc".split(" ").map(w => w.len).sum()
+    print(words)
+    let upper = "a bb".split(" ").map(w => w.to_uppercase()).collect()
+    print("{upper:?}")
+    print("{people.any(p => p.name == "bob")} {people.all(p => p.age > 3)}")
+    print("end")
+}
+//> ["ann", "bob"]
+//> ann
+//> bob
+//> ann
+//> bob
+//> ["ann", "bob"]
+//> 6
+//> ["ann", "bob"]
+//> ann
+//> ["ann", "bob"]
+//> [5]
+//> Some(3)
+//> Some(P(name: "bob", age: 5))
+//> 6
+//> ["A", "BB"]
+//> true false
+//> end
+//// parts that are moved and errors
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+type Pair { a: Loud, b: Loud, s: String }
+type Err = Bad(String) | Worse can Debug
+take(move l: Loud) { print("take {l.n}") }
+half(n: i32): i32 ! Err = if n % 2 == 0 { n / 2 } else { fail Bad("odd {n}") }
+quarter(n: i32): i32 ! Err { let h = try half(n)
+    try half(h) }
+maybe(n: i32): String? = if n > 0 { Some("yes {n}") } else { None }
+main() {
+    let p = Pair(Loud(1), Loud(2), String.from("s"))
+    take(move p.a)
+    print("{p.s} {p.b.n}")
+    for n in [8, 6, 5] {
+        let v = quarter(n) catch { Bad(s) -> { print("bad {s}"); -1 }
+            Worse -> -2 }
+        print(v)
+    }
+    let q = quarter(3) catch { _ -> 0 }
+    print(q)
+    let s = maybe(0) else String.from("no")
+    print(s)
+    print("{maybe(2)?.len:?} {maybe(0)?.len:?}")
+    let l = if q == 0 { Loud(5) } else { Loud(6) }
+    print(l.n)
+    var v = [Loud(10), Loud(11), Loud(12)]
+    print(v.len)
+    var w = Vec.from([Loud(20), Loud(21), Loud(22)])
+    let popped = w.pop()
+    print(w.len)
+    w.clear()
+    print("cleared")
+    v[1] = Loud(13)
+    print("end")
+}
+//> take 1
+//> drop 1
+//> s 2
+//> 2
+//> bad odd 3
+//> -1
+//> bad odd 5
+//> -1
+//> 0
+//> no
+//> Some(5) None
+//> 5
+//> 3
+//> 2
+//> drop 20
+//> drop 21
+//> cleared
+//> drop 11
+//> end
+//> drop 22
+//> drop 20
+//> drop 21
+//> drop 22
+//> drop 10
+//> drop 13
+//> drop 12
+//> drop 5
+//> drop 2
+//// generators as arguments
+total(move g: Generator[i32]): i32 = g.sum()
+firsts(edit g: Generator[i32]): i32 { var n = 0
+    if g.next() is Some(a) { n += a }
+    if g.next() is Some(a) { n += a }
+    n }
+main() {
+    let v = Vec.from([1, 2, 3, 4, 5, 6])
+    var g = v.map(x => x * 2)
+    print(firsts(edit g))
+    print(firsts(edit g))
+    print(total(move g))
+    var h = v.map(x => x + 1)
+    if h.next() is Some(a) { print(a) }
+    for x in h.take(2) { print(x) }
+    print(total(v.map(x => x)))
+    print("end")
+}
+//> 6
+//> 14
+//> 22
+//> 2
+//> 3
+//> 4
+//> 21
+//> end
+//// readers and writers of the program
+import std.{fs, io}
+import std.io.{BufReader, BufWriter, Reader, Writer}
+type Slow { left: Vec[u8], by: usize }
+Slow can Reader { read(edit self, edit buf: [u8]): usize {
+    if self.left.is_empty() { return 0 }
+    var n = 0
+    while n < self.by and n < buf.len and n < self.left.len { buf[n] = self.left[n]; n += 1 }
+    let rest = Vec.from(self.left[n..])
+    self.left = rest
+    n } }
+type Loud { all: Vec[u8], calls: i32, limit: usize }
+Loud can Writer {
+    write(edit self, data: [u8]): usize ! io.Error { try self.write_all(data); data.len }
+    write_all(edit self, data: [u8]) ! io.Error { self.calls += 1
+        if self.all.len + data.len > self.limit { fail io.Error.Other(28) }
+        self.all.extend_from(data)
+        print("write {data.len}") }
+    flush(edit self) { print("flush") } }
+Loud can Drop { drop(move self) { print("gone after {self.calls} calls, {self.all.len} bytes") } }
+copy_all[R: Reader, W: Writer](edit r: R, edit w: W): usize ! io.Error {
+    var buf = [0u8; 7]
+    var n = 0
+    while true { let k = try r.read(edit buf)
+        if k == 0 { break }
+        n += k
+        try w.write_all(buf[..<k]) }
+    try w.flush()
+    n
+}
+main() ! io.Error {
+    let text = "first\r\nsecond\n\nfourth without end"
+    var r = BufReader.new(Slow(Vec.from(text.bytes()), 5))
+    for line in r.lines() { let l = try line
+        print("[{l}] {l.len}") }
+    var s = BufReader.new(Slow(Vec.from("abc\ndef\nghi".bytes()), 100))
+    if s.lines().next() is Some(l) { print(try l) }
+    var small = [0u8; 4]
+    print("{try s.read(edit small)} {small:?}")
+    print("{try s.read(edit small)} {small:?}")
+    print("{try s.read(edit small)}")
+    var w = BufWriter.new(Loud(Vec.new(), 0, 100000))
+    var slow = Slow(Vec.from("some bytes for the writer".bytes()), 100)
+    print(try copy_all(edit slow, edit w))
+    try w.write_fmt("{1 + 1} and {"x"}\n")
+    for i in 0..<8000 { w.write_fmt("{i} {i} ") catch { e -> { print("at {i}: {e}"); break } } }
+    { var inner = BufWriter.new(Loud(Vec.new(), 0, 3))
+        try inner.write_fmt("more than three")
+        inner.flush() catch { e -> print("lost: {e} {e:?}") } }
+    var twice = BufWriter.new(BufWriter.new(Loud(Vec.new(), 0, 1000)))
+    try twice.write_fmt("two layers")
+    print("end")
+}
+//> [first] 5
+//> [second] 6
+//> [] 0
+//> [fourth without end] 18
+//> abc
+//> 4 [100, 101, 102, 10]
+//> 3 [103, 104, 105, 10]
+//> 0
+//> write 25
+//> 25
+//> write 65538
+//> lost: system error 28 Other(28)
+//> gone after 1 calls, 0 bytes
+//> end
+//> write 10
+//> gone after 1 calls, 10 bytes
+//> write 12250
+//> gone after 3 calls, 77813 bytes
+//// errors of files
+import std.{env, fs, io}
+import std.io.{BufReader, BufWriter, Reader, Writer}
+main() ! io.Error {
+    let path = env.args().nth(1) else "bytes"
+    print(fs.read_text("nothing here") catch { e -> "{e} {e:?}" })
+    print(fs.read_text("/") catch { e -> "{e} {e:?}" })
+    print(fs.read_text("a\0b") catch { e -> "{e} {e:?}" })
+    fs.remove("nothing here") catch { e -> print("{e == NotFound}") }
+    try fs.write(path, [104, 105, 255, 10, 111])
+    print("{try fs.read(path):?}")
+    print(fs.read_text(path) catch { e -> "{e}" })
+    var r = BufReader.new(try fs.File.open(path, Read))
+    for l in r.lines() { print(try l) }
+    var a = try fs.File.open(path, Append)
+    print(try a.write("more".bytes()))
+    try a.write_all("!".bytes())
+    try a.flush()
+    var b = [0u8; 100]
+    print(a.read(edit b) catch { e -> { print("{e}"); 0 } })
+    var rw = try fs.File.open(path, ReadWrite)
+    print(try rw.read(edit b))
+    print("{b[..<12]:?}")
+    var w = try fs.File.open(path, Write)
+    try w.write_all("new\n".bytes())
+    print(try fs.read_text(path))
+    try fs.write_atomic(path, "atomic".bytes())
+    print("{try fs.read_text(path)} {fs.exists(path)} {fs.exists("bytes2")} {fs.exists("/")}")
+    { var big = BufWriter.new(try fs.File.create(path))
+        for i in 0..<50000 { try big.write_fmt("line {i}\n") } }
+    var n = 0; var bytes = 0
+    var br = BufReader.new(try fs.File.open(path, Read))
+    for l in br.lines() { let t = try l
+        n += 1; bytes += t.len }
+    print("{n} {bytes}")
+    try fs.write(path, "".bytes())
+    print("[{try fs.read_text(path)}] {(try fs.read(path)).len}")
+    try fs.remove(path)
+    let d = try fs.File.open("/", Read)
+    print(try fs.read_text("still nothing"))
+}
+//> not found NotFound
+//> system error 21 Other(21)
+//> system error 0 Other(0)
+//> true
+//> [104, 105, 255, 10, 111]
+//> system error 0
+//> hi�
+//> o
+//> 4
+//> system error 9
+//> 0
+//> 10
+//> [104, 105, 255, 10, 111, 109, 111, 114, 101, 33, 0, 0]
+//> new
+//>
+//> atomic true false true
+//> 50000 488890
+//> [] 0
+//? 1
+//// cancelling reaches the tasks inside
+import std.{task, time}
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+main() {
+    let shared = Loud(100)
+    scope {
+        let t = spawn {
+            let a = Loud(1)
+            scope {
+                spawn { let b = Loud(2)
+                    time.sleep(2.s)
+                    print("never {b.n} {shared.n}") }
+                time.sleep(3.s)
+            }
+            print("never {a.n}")
+        }
+        time.sleep(5.ms)
+        t.cancel()
+        print("cancelled")
+    }
+    print("end {shared.n}")
+}
+//> cancelled
+//> drop 2
+//> drop 1
+//> end 100
+//> drop 100
+//// time limits
+import std.{task, time}
+type Late = | Late can Debug
+Late can time.TimeLimit { timed_out(): Late = Late }
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+deep(n: i32): i32 ! Late { let l = Loud(n)
+    if n == 0 { time.sleep(5.s) }
+    let r = try deep(n - 1)
+    r + l.n }
+kids(): i32 ! Late {
+    let l = Loud(50)
+    scope {
+        spawn { let k = Loud(51)
+            time.sleep(4.s) }
+        spawn { print("quick") }
+    }
+    l.n
+}
+main() {
+    print(time.with_timeout(10.ms) { deep(3) } else -1)
+    print(time.with_timeout(10.ms) { kids() } else -1)
+    let r = time.with_timeout(1.s) { time.with_timeout(10.ms) { deep(1) } else { fail Late } } else -2
+    print(r)
+    print("end")
+}
+//> drop 0
+//> drop 1
+//> drop 2
+//> drop 3
+//> -1
+//> quick
+//> drop 51
+//> drop 50
+//> -1
+//> drop 0
+//> drop 1
+//> -2
+//> end
+//// an error that nobody joined
+import std.{task, time}
+type Odd = | Odd(i32) can Debug
+even(n: i32): i32 ! Odd { if n % 2 == 1 { fail Odd(n) }
+    n * n }
+f(): i32 ! Odd { scope { let t = spawn even(3)
+        print("in scope") }
+    5 }
+main() {
+    print(f() catch { Odd(n) -> n * 100 })
+    print("end")
+}
+//> in scope
+//! a task failed, but nobody joined it: Odd(3)
+//// join_all and leaving a scope
+import std.{task, time}
+type Odd = | Odd(i32) can Debug
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+even(n: i32, wait: time.Duration): Loud ! Odd { let k = Loud(100 + n)
+    time.sleep(wait)
+    if n % 2 == 1 { fail Odd(n) }
+    Loud(n) }
+all(): i32 ! Odd {
+    scope {
+        var v = Vec[task.Task[Loud ! Odd]].new()
+        v.push(spawn even(2, 1.ms))
+        v.push(spawn even(4, 3.s))
+        v.push(spawn even(5, 10.ms))
+        v.push(spawn even(6, 2.s))
+        let done = try task.join_all(move v)
+        i32(done.len)
+    }
+}
+leaves(): i32 ! Odd {
+    scope {
+        spawn { let l = Loud(70)
+            time.sleep(3.s)
+            print("never {l.n}") }
+        let t = spawn even(3, 1.ms)
+        let l = try t.join()
+        l.n
+    }
+}
+main() {
+    print(all() catch { Odd(n) -> n })
+    print(leaves() catch { Odd(n) -> n })
+    scope { spawn Loud(8)
+        let t = spawn Loud(9)
+        print("body") }
+    let r = scope { spawn Loud(10) }
+    print("outside")
+    print(r.join().n)
+    print("end")
+}
+//> drop 102
+//> drop 105
+//> drop 104
+//> drop 106
+//> drop 2
+//> 5
+//> drop 103
+//> drop 70
+//> 3
+//> body
+//> drop 8
+//> drop 9
+//> outside
+//> 10
+//> drop 10
+//> end
+//// pipelines, locks and stopped tasks
+import std.{task, time}
+import std.sync.{Mutex, RwLock}
+import core.sync.{Atomic, SpscRing}
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+type Late = | Late can Debug
+Late can time.TimeLimit { timed_out(): Late = Late }
+fib(n: i32): i32 = if n < 2 { n } else {
+    scope { let a = spawn fib(n - 1)
+        let b = fib(n - 2)
+        a.join() + b } }
+stage(rx: task.Receiver[i32], tx: task.Sender[i32], by: i32) {
+    while rx.recv() is Some(v) { tx.send(v * by) else { break } }
+    tx.close()
+}
+main() {
+    print(fib(15))
+    let (a, b) = task.Channel[i32].bounded(1)
+    let (c, d) = task.Channel[i32].bounded(3)
+    let (e, f) = task.Channel[i32].unbounded()
+    scope {
+        spawn { for i in 0..<10 { a.send(i) else { break } }
+            a.close() }
+        spawn stage(b, c, 10)
+        spawn stage(d, e, 3)
+        while f.recv() is Some(v) { print(v) }
+    }
+    let m = Mutex.new(Map[i32, String].new())
+    scope { for i in 0..<20 { spawn { m.with(edit t => { t.insert(i % 5, "v{i}"); () }); } } }
+    print("{m.with(t => t.len)} {m.with(t => copy t[3])}")
+    let lock = RwLock.new(5)
+    lock.write(edit v => v += 1)
+    print(lock.read(v => v * 2))
+    let n = Atomic.new(0u32)
+    scope { for i in 0..<100 { spawn { n.fetch_add(1, Relaxed); () } } }
+    print(n.load(SeqCst))
+    let ring = SpscRing[String, 4].new()
+    for i in 0..<6 { ring.push_or_drop("s{i}") }
+    ring.pop()
+    ring.push_or_drop(String.from("again"))
+    while ring.pop() is Some(s) { print(s) }
+    // Values left in a channel
+    { let (tx, rx) = task.Channel[Loud].bounded(8)
+        for i in 0..<3 { tx.send(Loud(i)) else { break } }
+        if rx.recv() is Some(l) { print("got {l.n}") }
+        tx.close()
+        tx.send(Loud(99)) else { print("closed") }
+        print("leaving") }
+    // Stopped while it sends, locks or joins
+    let (tx, rx) = task.Channel[Loud].bounded(1)
+    let stuck = Mutex.new(0)
+    let r = time.with_timeout(5.ms) { let l = Loud(200)
+        tx.send(Loud(201)) else { print("no") }
+        tx.send(Loud(202)) else { print("no") }
+        if l.n == 0 { fail Late }
+        1 } else -1
+    print(r)
+    scope {
+        let holder = spawn stuck.with(edit v => { time.sleep(20.ms); v += 1; v })
+        let waiter = spawn { let k = Loud(300)
+            time.sleep(1.ms)
+            stuck.with(edit v => { v += 100; v }) + k.n }
+        time.sleep(5.ms)
+        waiter.cancel()
+        print(holder.join())
+    }
+    print(stuck.with(v => v))
+    let many = scope { let t = Vec[task.Task[i32]].new()
+        spawn 5 }
+    print(many.join())
+    print("end")
+}
+//> 610
+//> 0
+//> 30
+//> 60
+//> 90
+//> 120
+//> 150
+//> 180
+//> 210
+//> 240
+//> 270
+//> 5 v18
+//> 12
+//> 100
+//> s1
+//> s2
+//> s3
+//> again
+//> got 0
+//> drop 0
+//> drop 99
+//> closed
+//> leaving
+//> drop 1
+//> drop 2
+//> drop 202
+//> drop 200
+//> -1
+//> drop 300
+//> 1
+//> 1
+//> 5
+//> end
+//> drop 201

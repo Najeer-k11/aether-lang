@@ -1,0 +1,33 @@
+import std.{env, fs, io}
+import std.io.{BufReader, BufWriter}
+
+type Counts { lines: u64, words: u64, bytes: u64 } can Debug
+
+count(path: str): Counts ! io.Error {
+    let file = try fs.File.open(path, Read)
+    var reader = BufReader.new(move file)
+    var total = Counts(0, 0, 0)
+
+    // Each line is a view into the reader's buffer, so there is no allocation per line.
+    for line in reader.lines() {
+        let text = try line
+        total.lines += 1
+        total.words += u64(text.split_whitespace().count())
+        total.bytes += u64(text.len) + 1
+    }
+    total
+}                                           // the file is closed here
+
+write_report(path: str, counts: Counts) ! io.Error {
+    var writer = BufWriter.new(try fs.File.create(path))
+    try writer.write_fmt("lines,words,bytes\n")
+    try writer.write_fmt("{counts.lines},{counts.words},{counts.bytes}\n")
+    try writer.flush()                      // report write errors instead of losing them on close
+}
+
+main() ! io.Error {
+    let path = env.args().nth(1) else "input.txt"
+    let counts = try count(path)
+    try write_report("report.csv", counts)
+    print("{counts:?}")
+}

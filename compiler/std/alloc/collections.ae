@@ -1,0 +1,66 @@
+// A value on the heap with one owner. `Own[T]` can be used wherever a `T` is read.
+type Own[T]
+[T] Own[T] has { new(move value: T): Own[T] }
+
+type Vec[T] { export len: usize, data: *var T, capacity: usize }
+[T] Vec[T] can Drop, Default
+[T: Copy] Vec[T] can Copy
+[T: Debug] Vec[T] can Debug
+[T: Eq] Vec[T] can Eq
+[T: Hash] Vec[T] can Hash
+[T] Vec[T] has {
+    new(): Vec[T]
+    with_capacity(capacity: usize): Vec[T]
+    push(edit self, move item: T)
+    pop(edit self): T?
+    insert(edit self, index: usize, move item: T)
+    remove(edit self, index: usize): T
+    clear(edit self)
+    truncate(edit self, len: usize)
+    reserve(edit self, additional: usize)
+}
+[T: Copy] Vec[T] has {
+    filled(value: T, len: usize): Vec[T]
+    from(items: [T]): Vec[T]
+    extend_from(edit self, items: [T])
+}
+
+type Map[K, V] { export len: usize, table: *var u8 }
+[K, V] Map[K, V] can Drop, Default
+[K: Copy, V: Copy] Map[K, V] can Copy
+[K: Debug, V: Debug] Map[K, V] can Debug
+[K: Hash + Eq, V] Map[K, V] has {
+    new(): Map[K, V]
+    insert(edit self, move key: K, move value: V): V?
+    get(self, key: K): V? from self
+    remove(edit self, key: K): V?
+    contains(self, key: K): bool
+    keys(self): Generator[K] from self
+    values(self): Generator[V] from self
+    each(self): Generator[(K, V)] from self
+    subscript(key: K): V
+}
+
+type Set[K] { export len: usize, table: *var u8 }
+[K] Set[K] can Drop, Default
+[K: Copy] Set[K] can Copy
+[K: Debug] Set[K] can Debug
+[K: Hash + Eq] Set[K] has {
+    new(): Set[K]
+    insert(edit self, move key: K): bool
+    remove(edit self, key: K): bool
+    contains(self, key: K): bool
+    each(self): Generator[K] from self
+}
+
+type Handle[T] can Eq, Hash, Debug, Trivial
+
+type Pool[T] { export len: usize, slots: *var u8 }
+[T] Pool[T] can Drop
+[T] Pool[T] has {
+    new(): Pool[T]
+    insert(edit self, move value: T): Handle[T]
+    get(self, handle: Handle[T]): T? from self
+    remove(edit self, handle: Handle[T]): T?
+    subscript(handle: Handle[T]): T
+}

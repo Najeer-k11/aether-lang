@@ -1,0 +1,32 @@
+type Document { title: String, pages: Vec[String] } can Copy
+
+page_count(doc: Document): usize = doc.pages.len                       // reads
+rename(edit doc: Document, to title: str) { doc.title = String.from(title) }   // changes
+archive(move doc: Document) { print("archived {doc.title}") }          // takes over, frees at the end
+
+type Node { name: ^str, next: RegionCell[^Node?] }
+
+main() {
+    var doc = Document(title: String.from("Draft"), pages: Vec.new())
+    doc.pages.push(String.from("page one"))
+
+    rename(edit doc, to: "Final")
+    let backup = copy doc                   // a deep copy is always spelled out
+    archive(move doc)
+    // print(doc.title)                     // error E0301: `doc` was moved on the line above
+    print("{backup.title}: {page_count(backup)} page")
+
+    // A cyclic structure, freed in one step with no reference counting.
+    region ring {
+        let a = ^Node(name: ^"a", next: RegionCell.new(None))
+        let b = ^Node(name: ^"b", next: RegionCell.new(Some(a)))
+        a.next.set(Some(b))
+        if a.next.get() is Some(n) { print(n.name) }
+    }
+
+    // Long-lived links that may go stale use handles.
+    var users = Pool[String].new()
+    let ada = users.insert(String.from("Ada"))
+    users.remove(ada)
+    print(users.get(ada) else "gone")       // a stale handle is detected, never followed
+}

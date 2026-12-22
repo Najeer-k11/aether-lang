@@ -1,0 +1,4 @@
+debug(message: Format)
+info(message: Format)
+warn(message: Format)
+error(message: Format)

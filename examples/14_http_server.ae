@@ -1,0 +1,103 @@
+// A keep-alive HTTP/1.1 server for GET requests, written on `std.net` alone.
+// One pinned thread per core, one fixed buffer per connection, no heap use per request.
+import std.{log, net, rt, time}
+
+const MAX_HEAD: usize = 8 * 1024
+const IDLE_LIMIT = 30.s
+
+// A view type: `method` and `path` point into the connection buffer.
+view type Request { method: str, path: str, keep_alive: bool, size: usize }
+
+type BadRequest = | Malformed | TooLarge | BodyNotSupported
+
+// Returns None when more bytes are needed.
+parse_request(buf: [u8]): Request? ! BadRequest {
+    let Some(end) = buf.find(b"\r\n\r\n") else {
+        if buf.len == MAX_HEAD { fail TooLarge }
+        return None
+    }
+    let head = str.from_utf8(buf[..<end]) catch { _ -> fail Malformed }
+    var lines = head.split("\r\n")
+
+    let Some(first) = lines.next() else { fail Malformed }
+    var parts = first.split(' ')
+    let Some(method) = parts.next() else { fail Malformed }
+    let Some(path) = parts.next() else { fail Malformed }
+    if parts.next() != Some("HTTP/1.1") or parts.next() is Some(_) { fail Malformed }
+
+    var keep_alive = true
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { fail Malformed }
+        // Refusing bodies outright means a body can never be misread as the next request.
+        if name.eq_ignore_case("content-length") or name.eq_ignore_case("transfer-encoding") {
+            fail BodyNotSupported
+        }
+        if name.eq_ignore_case("connection") and value.trim().eq_ignore_case("close") { keep_alive = false }
+    }
+    Some(Request(method, path, keep_alive, size: end + 4))
+}
+
+respond(edit stream: net.TcpStream, status: str, body: str, keep_alive: bool) ! net.Error {
+    var head = FixedString[256].new()       // lives on the stack
+    head.write_fmt("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {body.len}\r\n")
+    if not keep_alive { head.push_str("Connection: close\r\n") }
+    head.push_str("\r\n")
+    try stream.write_vectored([head.bytes(), body.bytes()])     // one system call in the common case
+}
+
+route(edit stream: net.TcpStream, req: Request) ! net.Error {
+    let (status, body) = when (req.method, req.path) {
+        ("GET", "/")       -> ("200 OK", "Hello from AETHER\n")
+        ("GET", "/health") -> ("200 OK", "ok\n")
+        ("GET", _)         -> ("404 Not Found", "not found\n")
+        _                  -> ("405 Method Not Allowed", "only GET is supported\n")
+    }
+    try respond(edit stream, status, body, req.keep_alive)
+}
+
+serve_connection(move stream: net.TcpStream) ! net.Error {
+    var buf = [0u8; MAX_HEAD]
+    var filled: usize = 0
+
+    repeat {
+        // Answer every complete request already in the buffer (pipelining).
+        let parsed = parse_request(buf[..<filled]) catch {
+            _ -> {
+                try respond(edit stream, "400 Bad Request", "bad request\n", false)
+                return
+            }
+        }
+        if parsed is Some(req) {
+            try route(edit stream, req)
+            if not req.keep_alive { return }
+            let used = req.size                         // last use of the views into `buf`
+            buf.copy_within(used..<filled, to: 0)
+            filled -= used
+            continue
+        }
+
+        let n = try time.with_timeout(IDLE_LIMIT) { stream.read(edit buf[filled..]) }
+        if n == 0 { return }
+        filled += n
+    }
+}
+
+accept_loop(addr: net.SocketAddr) ! net.Error {
+    var listener = try net.TcpListener.bind(addr, reuse_port: true)    // the kernel balances the cores
+    scope {
+        repeat {
+            let stream = listener.accept() catch {
+                e -> { log.warn("accept failed: {e}"); time.sleep(10.ms); continue }
+            }
+            spawn {
+                serve_connection(move stream) catch { e -> log.debug("connection ended: {e}") }
+            }
+        }
+    }
+}
+
+main() ! _ {
+    let addr = try net.SocketAddr.parse("0.0.0.0:8080")
+    print("listening on {addr}")
+    try rt.ThreadPerCore.run(cores: All) { accept_loop(addr) }
+}

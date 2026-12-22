@@ -1,0 +1,61 @@
+// A bump allocator over memory taken straight from the operating system.
+import core.mem.{align_of, size_of}
+import os = std.os.posix
+
+type OutOfSpace = | OutOfSpace
+
+type Bump { base: *var u8, capacity: usize, used: usize }
+
+Bump has {
+    new(capacity: usize): Bump ! os.Errno {
+        let base = trust "anonymous private mapping; the result is checked by `try`" {
+            try os.mmap(null, capacity, ReadWrite, Private | Anonymous)
+        }
+        Bump(base, capacity, used: 0)
+    }
+
+    // The pointer is valid until `reset` or until the allocator is dropped.
+    alloc[T: Trivial](edit self, value: T): *var T ! OutOfSpace {
+        let align = align_of[T]()
+        let padding = (align - self.used % align) % align
+        // Compared by subtraction, so the sum can't overflow.
+        let free = self.capacity - self.used
+        if padding > free or size_of[T]() > free - padding { fail OutOfSpace }
+
+        let start = self.used + padding
+        self.used = start + size_of[T]()
+        trust "start is aligned, in bounds, and never handed out twice before a reset" {
+            let slot = self.base.offset(start).cast[T]()
+            slot.write(value)
+            slot
+        }
+    }
+
+    // Everything goes at once: one store, whatever the number of objects.
+    // Raw pointers from `alloc` must not be used afterwards.
+    reset(edit self) { self.used = 0 }
+}
+
+Bump can Drop {
+    drop(move self) {
+        trust "base and capacity come from the mmap call in `new`" {
+            os.munmap(self.base, self.capacity) else ()      // nothing useful to do if unmapping fails
+        }
+    }
+}
+
+type Particle { x: f32, y: f32, mass: f32 }
+
+main() ! _ {
+    var bump = try Bump.new(1024 * 1024)
+    let p = try bump.alloc(Particle(1, 2, 0.5))
+    trust "p came from bump, which has not been reset" { print((*p).mass) }
+    bump.reset()
+
+    // Everyday code gets the same speed from a region, checked by the compiler.
+    var backing = [0u8; 4096]
+    region frame = Region.over(edit backing) {
+        let hot = ^Particle(0, 0, 1)
+        print(hot.mass)
+    }                                       // no `trust`, and `hot` can't escape this block
+}

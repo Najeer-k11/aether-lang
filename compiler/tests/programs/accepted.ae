@@ -1,0 +1,129 @@
+// Valid code that the examples don't cover.
+import std.{io, time}
+import core.mem
+
+type Shape = Circle(radius: f64) | Rect(w: f64, h: f64) | Empty can Copy, Eq, Debug
+
+Shape has {
+    const UNIT: Shape = Circle(1.0)
+    area(self): f64 = when self {
+        Circle(r) -> 3.14 * r * r
+        Rect(w, h) -> w * h
+        Empty -> 0
+    }
+    grow(edit self, by k: f64) {
+        self = when self {
+            Circle(r) -> Circle(r * k)
+            Rect(w, h) -> Rect(w * k, h * k)
+            Empty -> Empty
+        }
+    }
+}
+
+type Pair[A, B] { first: A, second: B } can Copy, Eq
+
+[A, B] Pair[A, B] has {
+    swap(move self): Pair[B, A] = Pair(move self.second, move self.first)
+}
+
+type Meters = distinct f64
+
+type Opts { depth: i32 = 3, name: String? = None }
+
+ability Named {
+    name(self): String
+    greet(self): String = "hello {self.name()}"
+}
+
+type Dog { age: u8 }
+Dog can Named { name(self) = String.from("rex") }
+
+largest[T: Ord + Copy](xs: [T]): T? {
+    if xs.len == 0 { return None }
+    var best = copy xs[0]
+    for x in xs[1..] { if x > best { best = copy x } }
+    Some(move best)
+}
+
+apply[T, R](x: T, f: (T) -> R): R = f(x)
+
+compose(n: i32): i32 {
+    let double = x => x * 2
+    let r = apply(n, y => double(y) + 1)
+    r
+}
+
+find(xs: [i32], want: i32): usize? {
+    for i in 0..<xs.len {
+        if xs[i] == want { return Some(i) }
+    }
+    None
+}
+
+twice(x: u8): u16 = u16(x) * 2
+
+loop_value(): i32 {
+    var i = 0
+    let r = repeat {
+        i += 1
+        if i > 10 { break i * 2 }
+    }
+    r
+}
+
+nested(x: i32??): i32 = when x {
+    None -> 0
+    Some(None) -> 1
+    Some(Some(n)) if n > 3 -> n
+    Some(Some(_)) -> 2
+}
+
+grid(): i32 {
+    let g: [[i32; 3]; 2] = [[1, 2, 3], [4, 5, 6]]
+    var sum = 0
+    rows: for row in g {
+        for c in row {
+            if c == 5 { continue rows }
+            sum += c
+        }
+    }
+    sum
+}
+
+is_big(s: Shape): bool = s is Circle(r) and r > 10.0
+
+chars(s: str): usize {
+    var n: usize = 0
+    for c in s.chars() { if c is 'a'..='z' | '_' { n += 1 } }
+    n
+}
+
+defaults() {
+    let o = Opts()
+    let p = Opts(depth: 5)
+    let q = Opts(..move p, depth: 6)
+    print("{o.depth} {q.depth}")
+}
+
+generic_new[T: Default](): T = T.default()
+
+main() {
+    var s = Shape.UNIT
+    s.grow(by: 2.0)
+    print("{s.area()} {s:?}")
+    let p = Pair(1, "two").swap()
+    print("{p.first} {p.second}")
+    let m = Meters(3.0)
+    print("{f64(m)}")
+    print(Dog(3).greet())
+    let v = largest([3, 1, 2]) else 0
+    print(v)
+    let list = Vec.from([1u64, 2, 3])
+    let total = list.len + 1
+    let max = u8.MAX
+    let x = -5
+    let y = x.abs()
+    print("{total} {max} {y} {grid()}")
+    let z: i32 = generic_new()
+    print(z)
+}

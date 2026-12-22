@@ -1,0 +1,30 @@
+import std.io
+import std.time.TimeLimit
+
+type Error = Refused | Reset | TimedOut | Closed | BadAddress | Other(i32) can Debug, Eq
+Error can Display
+Error can core.prelude.Error
+Error can TimeLimit
+
+type SocketAddr can Eq, Hash, Debug, Display, Trivial
+SocketAddr has { parse(text: str): SocketAddr ! Error }
+
+type Half = Read | Write | Both can Eq, Debug, Trivial
+
+type TcpStream
+TcpStream can Drop
+TcpStream has {
+    connect(addr: SocketAddr): TcpStream ! Error uses io, suspend
+    read(edit self, edit buf: [u8]): usize ! Error uses io, suspend
+    write(edit self, data: [u8]): usize ! Error uses io, suspend
+    write_all(edit self, data: [u8]) ! Error uses io, suspend
+    write_vectored(edit self, parts: [[u8]]) ! Error uses io, suspend
+    shutdown(edit self, half: Half) ! Error uses io, suspend
+}
+
+type TcpListener
+TcpListener can Drop
+TcpListener has {
+    bind(addr: SocketAddr, reuse_port: bool = false): TcpListener ! Error uses io
+    accept(edit self): TcpStream ! Error uses io, suspend
+}

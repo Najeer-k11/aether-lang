@@ -1,0 +1,37 @@
+import core.simd.f32x8
+
+// Explicit SIMD: eight lanes at a time, then the remainder.
+dot(a: [f32], b: [f32]): f32 {
+    assert(a.len == b.len)
+    var acc = f32x8.zero()
+    let main_part = a.len - a.len % 8
+
+    for i in (0..<main_part).step_by(8) {
+        let x = f32x8.load(a[i..<i + 8])
+        let y = f32x8.load(b[i..<i + 8])
+        acc = x.mul_add(y, acc)
+    }
+
+    var total = acc.reduce_add()
+    for i in main_part..<a.len { total += a[i] * b[i] }
+    total
+}
+
+// `simd for` must vectorize. If it can't, that is a compile error, not a silent slowdown.
+saxpy(k: f32, xs: [f32], edit ys: [f32]) {
+    simd for (x, edit y) in zip(xs, edit ys) { y += k * x }
+}
+
+// Branch-free selection with a mask.
+clamp_negative(v: f32x8): f32x8 {
+    let mask = v < f32x8.zero()
+    mask.select(f32x8.zero(), v)
+}
+
+main() {
+    let a = Vec[f32].filled(1.5, len: 1003)
+    var b = Vec[f32].filled(2.0, len: 1003)
+    saxpy(0.5, a, edit b)
+    print(dot(a, b))
+    print(clamp_negative(f32x8.splat(-1.0)).reduce_add())
+}

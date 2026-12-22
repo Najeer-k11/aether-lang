@@ -1,0 +1,235 @@
+// Valid uses of moves, views, regions, closures and tasks.
+import std.{sync, task, fs, io}
+import core.mem
+type Doc { title: String, pages: Vec[String], n: i32 } can Copy, Debug
+type Tree { value: i32, left: Own[Tree]?, right: Own[Tree]? }
+type Shape = Named(String, i32) | Plain(i32) | Nothing
+view type Lexer { src: str, pos: usize }
+view type Token = Word(str) | End
+type Grid[T] { cells: Vec[T], w: usize }
+ability Titled { title_of(self): str from self }
+Doc can Titled { title_of(self) = self.title }
+
+[T] Grid[T] has {
+    subscript(x: usize, y: usize): T { yield self.cells[y * self.w + x] }
+    row(self, y: usize): [T] = self.cells[y * self.w..<(y + 1) * self.w]
+    set(edit self, x: usize, move v: T) { self.cells[x] = move v }
+}
+Lexer has {
+    new(src: str): Lexer = Lexer(src, pos: 0)
+    next(edit self): Token {
+        let rest = self.src[self.pos..]
+        let i = rest.find(' ') else rest.len
+        self.pos += i + 1
+        if i == 0 { End } else { Word(rest[..<i]) }
+    }
+}
+lex(text: str): usize {
+    var l = Lexer.new(text)
+    var n: usize = 0
+    var last: str = ""
+    repeat {
+        when l.next() {
+            Word(w) -> { last = w; n += w.len }
+            End -> break
+        }
+    }
+    print(last)
+    n
+}
+insert(edit t: Tree, v: i32) {
+    if v < t.value {
+        if t.left is Some(edit l) { insert(edit l, v) } else { t.left = Some(Own.new(Tree(v, None, None))) }
+    } else {
+        when t.right {
+            Some(edit r) -> insert(edit r, v)
+            None -> { t.right = Some(Own.new(Tree(v, None, None))) }
+        }
+    }
+}
+sum(t: Tree): i32 {
+    var s = t.value
+    if t.left is Some(l) { s += sum(l) }
+    if t.right is Some(r) { s += sum(r) }
+    s
+}
+describe(s: Shape): str = when s { Named(n, _) -> n, Plain(_) -> "plain", Nothing -> "" }
+into_name(move s: Shape): String = when move s { Named(n, _) -> n, _ -> String.new() }
+options(move o: String?): String {
+    let x = o else { return String.new() }
+    x
+}
+longest(xs: [String]): String? {
+    var best: usize = 0
+    for i in xs.indices() { if xs[i].len > xs[best].len { best = i } }
+    xs.get(best)
+}
+count_words(text: str): usize {
+    var m = Map[String, usize].new()
+    for w in text.split(' ') {
+        if m.contains(String.from(w)) { m[String.from(w)] += 1 } else { m.insert(String.from(w), 1) }
+    }
+    for (k, v) in m { print("{k} {v}") }
+    m.len
+}
+edits(edit docs: [Doc]) {
+    for edit d in docs { d.n += 1
+        d.pages.push(String.from("x")) }
+    docs[0].title.push_str("!")
+    let a = docs[0].n
+    docs[1].n = a
+    mem.swap(edit docs[0], edit docs[1])
+}
+closures(xs: [Doc], k: i32): Vec[i32] {
+    var total = 0
+    let add = (x: i32) => { total += x }
+    add(1)
+    add(2)
+    print(total)
+    let big = xs.filter(d => d.n > k).map(d => d.n * k).collect()
+    let names = xs.map(d => copy d.title).collect()
+    print(names.len)
+    big
+}
+sorted(move xs: Vec[Doc]): Vec[Doc] {
+    var v = move xs
+    v.sort_by((a, b) => a.n.cmp(b.n))
+    v
+}
+applys(f: (str) -> str, s: str): str = f(s)
+trimmed(s: str): str = applys(x => x.trim(), s)
+regions(list: [String]): usize {
+    region r {
+        var tmp = Vec[String].new()
+        for s in list { tmp.push(copy s) }
+        let n = tmp.len
+        tmp.clear()
+        n
+    }
+}
+region_out(name: str): String { region r { let s = "hello {name}"
+        shout(s) at heap } }
+objects() { let r = Region.new()
+    let a = String.from("x") at r
+    print(a) }
+tasks(xs: [i32], name: String): i32 {
+    var a = 0
+    var b = 0
+    scope {
+        spawn { a = xs.len.truncate[i32]() }
+        spawn { b = name.len.truncate[i32]() }
+    }
+    let m = sync.Mutex.new(Vec[i32].new())
+    scope { for x in xs { spawn { m.with(edit v => v.push(x)) } } }
+    a + b + m.with(v => v.sum())
+}
+reuse(): i32 {
+    var s = String.from("a")
+    for i in 0..<3 { consume(move s)
+        s = String.from("b") }
+    consume(move s)
+    1
+}
+shout(s: Format): String { let t: String = "{s}!"
+    t }
+consume(move s: String) {}
+early(move d: Doc, c: bool): Doc { if c { return d }
+    var e = d
+    e.n = 2
+    e }
+partial(move d: Doc): String { let t = move d.title
+    d.title = String.from("new")
+    print(d.title)
+    t }
+pair(): (String, String) = (String.from("a"), String.from("b"))
+both(): String { let (a, b) = pair()
+    print(a)
+    b }
+init(out x: i32) { x = 3 }
+use_init(): i32 { var y = 0
+    init(edit y)
+    y }
+split(edit s: [i32]) { let (a, b) = s.split_at(1)
+    print(a.len + b.len)
+    s[0] = 1 }
+fallible(path: str): usize ! io.Error { let text = try fs.read_text(path)
+    var n: usize = 0
+    for l in text.lines() { n += l.trim().len }
+    n }
+boxed(): i32 { let b = Own.new(Doc(String.new(), Vec.new(), 4))
+    let n = b.n
+    var c = b
+    c.n = 5
+    n + c.n }
+main() {
+    print(lex("one two three "))
+    var t = Tree(5, None, None)
+    for v in [3, 8, 1, 4, 9] { insert(edit t, v) }
+    print(sum(t))
+    print(describe(Named(String.from("n"), 1)))
+    print(into_name(Named(String.from("moved"), 1)))
+    print(options(Some(String.from("o"))))
+    print(options(None).len)
+    print(longest([String.from("a"), String.from("ccc"), String.from("bb")]) else "-")
+    print(count_words("a b a c a"))
+    var docs = [Doc(String.from("A"), Vec.new(), 1), Doc(String.from("B"), Vec.new(), 7)]
+    edits(edit docs)
+    print("{docs:?}")
+    print("{closures(docs, 1):?}")
+    let s = sorted([Doc(String.from("z"), Vec.new(), 3), Doc(String.from("y"), Vec.new(), 2)])
+    print("{s[0].title} {s[1].title}")
+    print("[{trimmed("  x ")}]")
+    print(regions([String.from("p"), String.from("q")]))
+    print(region_out("bob"))
+    objects()
+    print(tasks([1, 2, 3], String.from("four")))
+    print(reuse())
+    print(early(Doc(String.new(), Vec.new(), 1), false).n)
+    print(partial(Doc(String.from("old"), Vec.new(), 1)))
+    print(both())
+    print(use_init())
+    var xs = [4, 5, 6]
+    split(edit xs)
+    print("{xs:?}")
+    print(fallible("no such file") else 99)
+    print(boxed())
+    var g = Grid[i32](cells: [1, 2, 3, 4, 5, 6], w: 3)
+    g.set(0, 10)
+    print("{g[0, 0]} {g[2, 1]} {g.row(1):?}")
+    print(docs[0].title_of())
+}
+//> three
+//> 11
+//> 30
+//> n
+//> moved
+//> o
+//> 0
+//> ccc
+//> a 3
+//> b 1
+//> c 1
+//> 3
+//> [Doc(title: "B", pages: ["x"], n: 2), Doc(title: "A!", pages: ["x"], n: 2)]
+//> 3
+//> 2
+//> [2, 2]
+//> y z
+//> [x]
+//> 2
+//> hello bob!
+//> x
+//> 13
+//> 1
+//> 2
+//> new
+//> old
+//> a
+//> b
+//> 3
+//> 3
+//> [1, 5, 6]
+//> 99
+//> 9
+//> 10 6 [4, 5, 6]
+//> B

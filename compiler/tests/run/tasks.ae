@@ -1,0 +1,98 @@
+//// scope and join
+import std.task
+work(n: i32): i32 = n * n
+type Odd = | Odd(i32) can Debug
+even(n: i32): i32 ! Odd { if n % 2 == 1 { fail Odd(n) }
+    n * n }
+squares(xs: [i32]): Vec[i32] ! Odd {
+    scope {
+        let all = xs.map(n => spawn even(n)).collect()
+        try task.join_all(move all)
+    }
+}
+main() {
+    scope {
+        let a = spawn work(3)
+        let b = spawn work(4)
+        print(a.join() + b.join())
+    }
+    var x = 0
+    var y = 0
+    scope {
+        spawn { x = 1 }
+        spawn { y = 2 }
+    }
+    print(x + y)
+    for xs in [[2, 4], [2, 3]] {
+        let r = squares(xs) catch { Odd(n) -> { print("odd {n}"); Vec.new() } }
+        print("{r:?}")
+    }
+}
+//> 25
+//> 3
+//> [4, 16]
+//> odd 3
+//> []
+//// channels
+import std.task
+main() {
+    let (tx, rx) = task.Channel[String].bounded(2)
+    scope {
+        spawn {
+            for i in 0..<5 { tx.send("m{i}") else { break } }
+            tx.close()
+        }
+        while rx.recv() is Some(m) { print(m) }
+    }
+    print(rx.recv().is_none())
+    tx.send(String.from("late")) else { print("closed") }
+}
+//> m0
+//> m1
+//> m2
+//> m3
+//> m4
+//> true
+//> closed
+//// time
+import std.time
+type Late = | Late can Debug
+Late can time.TimeLimit { timed_out(): Late = Late }
+slow(d: time.Duration): i32 ! Late { time.sleep(d)
+    5 }
+main() {
+    let start = time.Instant.now()
+    print(time.with_timeout(500.ms) { slow(5.ms) } else 0)
+    print(time.with_timeout(20.ms) { slow(5.s) } else -1)
+    scope {
+        spawn { time.sleep(30.ms); print("second") }
+        spawn { time.sleep(5.ms); print("first") }
+    }
+    let t = start.elapsed()
+    print(t > 50.ms and t < 1.s)
+}
+//> 5
+//> -1
+//> first
+//> second
+//> true
+//// mutex
+import std.sync.Mutex
+main() {
+    let m = Mutex.new(Vec[i32].new())
+    scope { for i in 0..<4 { spawn { m.with(edit v => v.push(i)) } } }
+    print("{m.with(v => v.len)} {m.with(v => copy v):?}")
+}
+//> 4 [0, 1, 2, 3]
+//// moves into tasks
+type Loud(i32)
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+main() {
+    let a = Loud(1)
+    scope { spawn { let b = move a
+        print("task has {b.0}") } }
+    print("end")
+}
+//> task has 1
+//> drop 1
+//> end

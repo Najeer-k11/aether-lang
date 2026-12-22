@@ -1,0 +1,34 @@
+f32x4 has {
+    zero(): f32x4
+    splat(value: f32): f32x4
+    load(from: [f32]): f32x4
+    store(self, edit into: [f32])
+    mul_add(self, factor: f32x4, addend: f32x4): f32x4
+    reduce_add(self): f32
+}
+f32x8 has {
+    zero(): f32x8
+    splat(value: f32): f32x8
+    load(from: [f32]): f32x8
+    store(self, edit into: [f32])
+    mul_add(self, factor: f32x8, addend: f32x8): f32x8
+    reduce_add(self): f32
+}
+f64x4 has {
+    zero(): f64x4
+    splat(value: f64): f64x4
+    load(from: [f64]): f64x4
+    store(self, edit into: [f64])
+    mul_add(self, factor: f64x4, addend: f64x4): f64x4
+    reduce_add(self): f64
+}
+mask4 has {
+    select[V](self, on: V, off: V): V
+    any(self): bool
+    all(self): bool
+}
+mask8 has {
+    select[V](self, on: V, off: V): V
+    any(self): bool
+    all(self): bool
+}

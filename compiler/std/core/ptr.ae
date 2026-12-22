@@ -1,0 +1,24 @@
+from_address[T](address: usize): *var T uses trust
+
+[T] *var T has {
+    read(self): T uses trust
+    write(self, move value: T) uses trust
+    offset(self, count: usize): *var T uses trust
+    cast[U](self): *var U
+    is_null(self): bool
+    address(self): usize
+}
+[T] *T has {
+    read(self): T uses trust
+    offset(self, count: usize): *T uses trust
+    cast[U](self): *U
+    is_null(self): bool
+    address(self): usize
+}
+
+// A device register.
+type Volatile[T]
+[T: Trivial] Volatile[T] has {
+    read(self): T
+    write(self, value: T)
+}

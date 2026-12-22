@@ -1,0 +1,26 @@
+type String { export len: usize, data: *var u8, capacity: usize }
+String can Drop, Default
+String can Copy, Eq, Ord, Hash, Debug, Display
+String has {
+    new(): String
+    from(text: str): String
+    with_capacity(capacity: usize): String
+    from_utf8(move bytes: Vec[u8]): String ! Utf8Error
+    from_utf8_lossy(bytes: [u8]): String
+    push(edit self, c: char)
+    push_str(edit self, text: str)
+    write_fmt(edit self, text: Format)
+    clear(edit self)
+    as_str(self): str from self
+}
+
+// Text of at most N bytes, stored inline.
+type FixedString[comptime N: usize] { export len: usize, data: [u8; N] }
+[comptime N: usize] FixedString[N] can Display, Debug
+[comptime N: usize] FixedString[N] has {
+    new(): FixedString[N]
+    push_str(edit self, text: str)
+    write_fmt(edit self, text: Format)
+    clear(edit self)
+    as_str(self): str from self
+}

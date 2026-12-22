@@ -1,0 +1,40 @@
+ability Area { area(self): f64 }
+
+type Square(f64)
+type Disc(f64)
+
+Square can Area { area(self): f64 = self.0 * self.0 }
+Disc can Area { area(self): f64 = 3.14159 * self.0 * self.0 }
+
+// Generic: one specialized copy per type.
+larger[T: Area](move a: T, move b: T): T = if a.area() >= b.area() { a } else { b }
+
+// Dynamic: one copy, called through a table.
+total(shapes: [Own[any Area]]): f64 = shapes.map(_.area()).sum()
+
+type Stack[T] { items: Vec[T] }
+
+[T] Stack[T] has {
+    new(): Stack[T] = Stack(items: Vec.new())
+    push(edit self, move item: T) { self.items.push(move item) }
+    pop(edit self): T? = self.items.pop()
+}
+
+// A compile-time size parameter.
+dot[comptime N: usize](a: [f32; N], b: [f32; N]): f32 {
+    var acc: f32 = 0
+    for i in 0..<N { acc += a[i] * b[i] }
+    acc
+}
+
+main() {
+    let big = larger(Square(2), Square(3))
+    let shapes: Vec[Own[any Area]] = [Own.new(Square(2)), Own.new(Disc(1))]
+
+    var stack = Stack[i32].new()
+    stack.push(1)
+    stack.push(2)
+
+    print("{big.area()} {total(shapes)}")
+    print("{stack.pop():?} {dot([1, 2, 3], [4, 5, 6])}")
+}

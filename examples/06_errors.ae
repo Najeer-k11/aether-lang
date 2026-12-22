@@ -1,0 +1,37 @@
+import std.{fs, io}
+
+type ConfigError =
+    | MissingKey(String)
+    | BadPort(String)
+
+type Config { host: String, port: u16 } can Debug
+
+// Returns a view into `text`, so nothing is copied.
+lookup(text: str, key: str): str? {
+    for line in text.lines() {
+        if line.split_once('=') is Some((k, v)) and k.trim() == key { return Some(v.trim()) }
+    }
+    None
+}
+
+parse_config(text: str): Config ! ConfigError {
+    let Some(host) = lookup(text, "host") else { fail MissingKey(String.from("host")) }
+    let raw_port = lookup(text, "port") else "8080"
+    let port = parse[u16](raw_port) catch { _ -> fail BadPort(String.from(raw_port)) }
+    Config(host: String.from(host), port)
+}
+
+// `try` passes either error on. The set of possible errors is part of the type.
+load(path: str): Config ! (io.Error | ConfigError) {
+    let text = try fs.read_text(path)
+    try parse_config(text)
+}
+
+main() {
+    let config = load("app.conf") catch {
+        MissingKey(key) -> { print("missing key: {key}"); return }
+        BadPort(value)  -> { print("not a port: {value}"); return }
+        err             -> { print("cannot read app.conf: {err}"); return }
+    }
+    print("{config:?}")
+}

@@ -1,0 +1,10 @@
+type Errno(i32) can Eq, Debug
+Errno can Display
+Errno can Error
+
+type Protection = NoAccess | Read | ReadWrite | ReadExecute can Eq, Debug, Trivial
+
+type MapFlags = Shared | Private | Anonymous | Fixed can Eq, Debug, BitOr, Trivial
+
+mmap(address: *var u8, len: usize, protection: Protection, flags: MapFlags): *var u8 ! Errno uses io, trust
+munmap(address: *var u8, len: usize) ! Errno uses io, trust

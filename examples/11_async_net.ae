@@ -1,0 +1,37 @@
+import std.{io, net, time}
+
+// Nothing here is marked async. `connect`, `write_all` and `read` can suspend,
+// and the compiler carries that fact through to the callers.
+ask(addr: net.SocketAddr, message: str): String ! net.Error {
+    var stream = try net.TcpStream.connect(addr)
+    try stream.write_all(message.bytes())
+    try stream.shutdown(Write)
+
+    var reply = Vec[u8].new()
+    var chunk = [0u8; 4096]
+    repeat {
+        let n = try stream.read(edit chunk)
+        if n == 0 { break }
+        reply.extend_from(chunk[..<n])
+    }
+    String.from_utf8_lossy(reply)
+}
+
+main() ! net.Error {
+    let servers = [
+        try net.SocketAddr.parse("127.0.0.1:7001"),
+        try net.SocketAddr.parse("127.0.0.1:7002"),
+    ]
+
+    // Both requests run at once. Leaving the scope waits for both.
+    scope {
+        for addr in servers {
+            spawn {
+                let answer = time.with_timeout(2.s) { ask(addr, "ping\n") } catch {
+                    e -> "failed: {e}"
+                }
+                print("{addr}: {answer}")
+            }
+        }
+    }
+}

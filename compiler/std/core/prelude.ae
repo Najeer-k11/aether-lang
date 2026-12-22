@@ -1,0 +1,251 @@
+// Names that every module sees without importing them.
+// These files are interfaces: signatures only, no bodies.
+
+type Option[T] = None | Some(T) can Eq, Ord, Hash, Debug, Copy
+
+// ---- Abilities ----
+
+ability Eq { eq(self, other: Self): bool }
+ability Ord: Eq {
+    cmp(self, other: Self): Ordering
+    max(self, other: Self): Self = self
+    min(self, other: Self): Self = self
+}
+ability Hash
+ability Debug
+ability Display { fmt(self, edit w: Formatter) }
+ability Copy
+ability Trivial: Copy
+ability Drop { drop(move self) }
+ability Default { default(): Self }
+ability Zero { const ZERO: Self }
+ability Error: Display
+
+ability Add { add(self, other: Self): Self }
+ability Sub { sub(self, other: Self): Self }
+ability Mul { mul(self, other: Self): Self }
+ability Div { div(self, other: Self): Self }
+ability Rem { rem(self, other: Self): Self }
+ability Neg { neg(self): Self }
+ability BitAnd { bit_and(self, other: Self): Self }
+ability BitOr { bit_or(self, other: Self): Self }
+ability BitXor { bit_xor(self, other: Self): Self }
+
+// Built in: which types these cover is known to the compiler.
+ability Number: Add + Sub + Mul + Div + Copy
+ability Integer: Number
+ability Float: Number
+ability Parse
+
+ability Iterable {
+    type Item
+    each(self): Generator[Self.Item] from self
+}
+
+type Ordering = Less | Equal | Greater can Eq, Debug, Trivial
+
+// ---- Functions ----
+
+print[T: Display](value: T)
+eprint[T: Display](value: T)
+assert(condition: bool)
+panic(message: Format): never
+drop[T](move value: T)
+
+type ParseError = | ParseError can Debug
+ParseError can Error
+ParseError can Display
+parse[T: Parse](text: str): T ! ParseError
+
+@projects
+zip[A, B](a: [A], b: [B]): Generator[(A, B)] from a, b
+
+// ---- Numbers ----
+
+[T: Integer] T has {
+    truncate[U: Integer](self): U
+    wrap[U: Integer](self): U
+    narrow[U: Integer](self): U ! RangeError
+    abs(self): T
+    pow(self, exponent: u32): T
+    count_ones(self): u32
+    leading_zeros(self): u32
+    trailing_zeros(self): u32
+    rotate_left(self, by: u32): T
+    rotate_right(self, by: u32): T
+    is_power_of_two(self): bool
+    checked_add(self, other: T): T?
+    checked_sub(self, other: T): T?
+    checked_mul(self, other: T): T?
+    wrapping_add(self, other: T): T
+    wrapping_sub(self, other: T): T
+    wrapping_mul(self, other: T): T
+    saturating_add(self, other: T): T
+    saturating_sub(self, other: T): T
+}
+
+type RangeError = | RangeError can Debug
+RangeError can Error
+RangeError can Display
+
+[T: Float] T has {
+    sqrt(self): T
+    abs(self): T
+    floor(self): T
+    ceil(self): T
+    round(self): T
+    sin(self): T
+    cos(self): T
+    exp(self): T
+    ln(self): T
+    pow(self, exponent: T): T
+    mul_add(self, factor: T, addend: T): T
+    is_nan(self): bool
+    max(self, other: T): T
+    min(self, other: T): T
+}
+
+char has {
+    is_digit(self): bool
+    is_alphabetic(self): bool
+    is_alphanumeric(self): bool
+    is_whitespace(self): bool
+    is_uppercase(self): bool
+    is_lowercase(self): bool
+    to_digit(self, radix: u32 = 10): u32?
+    len_utf8(self): usize
+}
+
+// ---- Options ----
+
+[T] Option[T] has {
+    is_some(self): bool
+    is_none(self): bool
+    unwrap(move self): T
+    expect(move self, message: str): T
+    map[U](move self, f: (T) -> U): U?
+    and_then[U](move self, f: (T) -> U?): U?
+    take(edit self): T?
+}
+
+// ---- Text ----
+
+type Utf8Error can Debug
+Utf8Error can Error
+Utf8Error can Display
+
+// What `find` and `split` search for.
+ability Pattern
+str can Pattern
+char can Pattern
+String can Pattern
+
+str has {
+    from_utf8(bytes: [u8]): str from bytes ! Utf8Error
+    is_empty(self): bool
+    bytes(self): [u8] from self
+    chars(self): Generator[char] from self
+    char_indices(self): Generator[(usize, char)] from self
+    lines(self): Generator[str] from self
+    split[P: Pattern](self, pattern: P): Generator[str] from self
+    split_once[P: Pattern](self, pattern: P): (str, str)? from self
+    split_whitespace(self): Generator[str] from self
+    find[P: Pattern](self, pattern: P): usize?
+    contains[P: Pattern](self, pattern: P): bool
+    starts_with[P: Pattern](self, pattern: P): bool
+    ends_with[P: Pattern](self, pattern: P): bool
+    strip_prefix[P: Pattern](self, pattern: P): str? from self
+    strip_suffix[P: Pattern](self, pattern: P): str? from self
+    trim(self): str from self
+    trim_start(self): str from self
+    trim_end(self): str from self
+    eq_ignore_case(self, other: str): bool
+    to_uppercase(self): String
+    to_lowercase(self): String
+    repeat(self, times: usize): String
+}
+
+// An interpolated string that hasn't been written anywhere yet.
+view type Format
+Format can Display
+
+type Formatter
+Formatter has {
+    write(edit self, text: Format)
+}
+
+// ---- Slices ----
+
+[T] [T] has {
+    is_empty(self): bool
+    first(self): T? from self
+    last(self): T? from self
+    get(self, index: usize): T? from self
+    each(self): Generator[T] from self
+    indices(self): Range[usize]
+    enumerate(self): Generator[(usize, T)] from self
+    split_at(self, index: usize): ([T], [T]) from self
+    windows(self, size: usize): Generator[[T]] from self
+    chunks(self, size: usize): Generator[[T]] from self
+    map[U](self, f: (T) -> U): Generator[U] from self
+    filter(self, f: (T) -> bool): Generator[T] from self
+    reduce(self, f: (T, T) -> T): T? from self
+    fold[U](self, move start: U, f: (U, T) -> U): U
+    any(self, f: (T) -> bool): bool
+    all(self, f: (T) -> bool): bool
+    count(self, f: (T) -> bool): usize
+    swap(edit self, a: usize, b: usize)
+    fill(edit self, value: T)
+    reverse(edit self)
+    sort_by(edit self, f: (T, T) -> Ordering)
+    as_slice(self): [T] from self
+}
+[T: Eq] [T] has {
+    contains(self, value: T): bool
+    find(self, part: [T]): usize?
+    starts_with(self, part: [T]): bool
+}
+[T: Ord] [T] has {
+    sort(edit self)
+    binary_search(self, value: T): usize?
+    max(self): T? from self
+    min(self): T? from self
+}
+[T: Add] [T] has { sum(self): T }
+[T: Trivial] [T] has {
+    copy_within(edit self, range: Range[usize], to: usize)
+    copy_from(edit self, source: [T])
+}
+
+// ---- Iteration ----
+
+type Range[T] can Eq, Debug, Trivial
+
+view type Generator[T]
+
+// Like a generator, but each item is only valid until the next one.
+view type Stream[T]
+[T] Stream[T] has { next(edit self): T? from self }
+[T] Generator[T] has {
+    next(edit self): T?
+    nth(edit self, index: usize): T?
+    last(edit self): T?
+    count(edit self): usize
+    map[U](move self, f: (T) -> U): Generator[U]
+    filter(move self, f: (T) -> bool): Generator[T]
+    enumerate(move self): Generator[(usize, T)]
+    take(move self, count: usize): Generator[T]
+    skip(move self, count: usize): Generator[T]
+    step_by(move self, step: usize): Generator[T]
+    rev(move self): Generator[T]
+    fold[U](edit self, move start: U, f: (U, T) -> U): U
+    reduce(edit self, f: (T, T) -> T): T?
+    any(edit self, f: (T) -> bool): bool
+    all(edit self, f: (T) -> bool): bool
+    collect(edit self): Vec[T]
+}
+[T: Add] Generator[T] has { sum(edit self): T }
+[T: Ord] Generator[T] has {
+    max(edit self): T?
+    min(edit self): T?
+}

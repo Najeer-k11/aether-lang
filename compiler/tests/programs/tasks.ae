@@ -1,0 +1,18 @@
+import std.{net, task}
+
+type Json { n: i32 }
+fetch_json(u: str): Json ! net.Error = Json(1)
+fetch_all(urls: [str]): Vec[Json] ! net.Error {
+    scope {
+        let tasks = urls.map(u => spawn fetch_json(u)).collect()
+        try task.join_all(move tasks)
+    }
+}
+sum_halves(xs: [f64]): f64 {
+    let (l, r) = xs.split_at(xs.len / 2)
+    scope {
+        let a = spawn l.sum()
+        let b = spawn r.sum()
+        a.join() + b.join()
+    }
+}

@@ -1,0 +1,175 @@
+# 07: Standard Library
+
+## 1. Principles
+
+1. **Three layers, each usable on its own.**
+   - `core`: no OS, no allocation. Works on bare metal.
+   - `alloc`: adds regions and collections. Needs a `RegionBacking`.
+   - `std`: adds the OS: files, network, threads, time, runtimes.
+2. **Effects are explicit.** Every public function's effects are pinned and documented. Nothing in `core` has `alloc`, `io` or `block`.
+3. **Fallible variants for everything that allocates.** `push` (traps on out-of-memory) has a matching `try_push` (`! AllocError`), so `forbids panic` code is writable.
+4. **Zero-copy interfaces.** Readers fill caller-provided buffers (passed as `edit`). Parsers return views into their input.
+5. **Minimal but sufficient.** Std contains what is (a) needed for portability, (b) a vocabulary type many packages must agree on, or (c) a strong performance default. HTTP, TLS, regex and databases are *not* in std. They live in blessed `aether-ext` packages that version independently.
+6. **Stable forever.** Std follows the edition model. Deprecated items remain, and APIs are never removed within an edition.
+
+## 2. Module map
+
+| Module | Layer | Contents |
+|---|---|---|
+| `core.ops`, `core.cmp`, `core.hash` | core | `Add`, `Eq`, `Ord`, `Hash`, `Hasher`, `Copy`, `Drop`, `Trivial` |
+| `core.mem` | core | `size_of`, `align_of`, `swap`, `replace`, `take`, `MaybeUninit`, `Own` (needs alloc) |
+| `core.num` | core | integer and float methods, checked/wrapping/saturating ops, `fixed`, bit operations |
+| `core.simd` | core | `simd[T, N]`, `f32x8`, masks, shuffles, gathers, reductions |
+| `core.str`, `core.fmt` | core | UTF-8 views, `FixedString[N]`, `Format`, formatting into `out` buffers without allocation |
+| `core.iter` | core | `Generator`, adapters (fused), ranges |
+| `core.opt`, `core.err` | core | `T?`, error unions, `Error` ability |
+| `core.sync` | core | `Atomic`, `Ordering`, `SpinLock`, `SeqLock`, `SpscRing` (no OS) |
+| `core.ptr` | core | raw pointers, `NonNull`, `Volatile[T]` for device registers |
+| `core.arch` | core | per-architecture intrinsics (`x86`, `aarch64`, `riscv`, `wasm`) |
+| `alloc.region` | alloc | `Region`, `RegionBacking`, `FixedBuffer`, `PageBacking`, `RegionCell` |
+| `alloc.collections` | alloc | `Vec`, `Deque`, `Map`, `Set`, `SortedMap`, `Heap`, `Pool`/`Handle`, `SmallVec`, `BitSet` |
+| `alloc.string` | alloc | `String`, `StringBuilder`, interning (`Symbol`) |
+| `alloc.rc` | alloc | `Rc`, `Shared`, `Weak` |
+| `std.fs` | std | files, directories, metadata, memory maps, atomic replace |
+| `std.io` | std | `Reader`/`Writer` abilities, buffering, stdio |
+| `std.net` | std | TCP, UDP, Unix sockets, DNS resolution, `SocketAddr` |
+| `std.task`, `std.rt` | std | `Runtime` ability, `Task`, `scope`, `Channel`, `select`, `WorkStealing`, `ThreadPerCore`, `Local` |
+| `std.thread` | std | OS threads, thread-locals, affinity, `par` support |
+| `std.sync` | std | `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, `AsyncMutex` |
+| `std.time` | std | `Instant` (monotonic), `Duration`, `SystemTime`, timers |
+| `std.ser` | std | `Serialize`/`Deserialize` abilities plus `json` and `wire` (compact binary) formats |
+| `std.math` | std | elementary functions (correctly rounded where feasible), `linalg` small vectors and matrices, random (`nondet`) |
+| `std.os` | std | `posix`, `linux` (raw syscalls, io_uring), `windows` (Win32, IOCP), `macos` (kqueue) |
+| `std.log` | std | leveled logging behind a replaceable sink |
+| `std.env`, `std.process` | std | arguments, environment, child processes, exit |
+| `std.test`, `std.bench` | std | test harness, property testing, benchmarking with statistics |
+
+## 3. Collections
+
+| Type | Notes |
+|---|---|
+| `Vec[T]` | Growth factor 1.5 (reuses memory better than 2), `with_capacity`, `try_push`, `extend_from`, stable `sort` (driftsort-class) and unstable `sort` (pdqsort-class) |
+| `Map[K, V]`, `Set[K]` | **Swiss-table** open addressing, SIMD control-byte probing. The default hasher is **seeded per process** (resists HashDoS); a fixed fast hasher is available for comptime and determinism |
+| `SortedMap[K, V]` | B-tree with node size tuned to the cache line |
+| `Deque[T]` | Ring buffer |
+| `Pool[T]` / `Handle[T]` | Generational arena ([03 §5](03-memory.md)) |
+| `SmallVec[T, N]` | Inline storage up to N elements |
+| `BitSet`, `BitVec` | Word-parallel operations, SIMD where available |
+
+Every collection carries a static region provenance ([03 §4](03-memory.md)) and has no allocator field.
+
+## 4. Strings
+
+- `str` is a UTF-8 view. `String` is owned UTF-8. Both guarantee valid UTF-8.
+- `[u8]` / `Bytes` hold arbitrary binary data. `OsStr` holds platform strings.
+- Indexing is by byte offset with boundary checks (`s[3..<7]` traps when not on a char boundary). `.chars()` and `.graphemes()` (via `aether-ext/unicode`) iterate.
+- Formatting compiles at comptime (`"{x:>8.2}"` is parsed and type-checked when the program compiles), writes into a `Writer`, and doesn't allocate unless the target is a `String`.
+- SIMD-accelerated `find`, `split`, UTF-8 validation and ASCII case operations.
+
+## 5. File I/O
+
+```aether
+export ability Reader { read(edit self, edit buf: [u8]): usize ! io.Error uses io }
+export ability Writer {
+    write(edit self, data: [u8]): usize ! io.Error uses io
+    write_all(edit self, data: [u8]) ! io.Error uses io
+    flush(edit self) ! io.Error uses io
+}
+```
+
+- `fs.read(path): Vec[u8]`, `fs.read_text(path): String`, `fs.write(path, data)`.
+- `fs.write_atomic(path, data)` writes a temporary file, fsyncs it and renames it, so crashes never leave a half-written file.
+- `File.open(path, Read)`, `BufReader`, `BufWriter`, `lines()` (a `Stream` of views into the buffer, with no allocation per line).
+- `fs.map(path): Mmap`: a read-only memory map exposed as `[u8]`.
+- Async variants are not separate APIs. Because of dual lowering ([05 §3](05-effects-concurrency.md)), the same `File.read` suspends under an io_uring runtime and blocks under no runtime.
+
+## 6. Networking
+
+- `TcpListener`, `TcpStream`, `UdpSocket`, `UnixStream`, `net.resolve(host)`.
+- Zero-copy where the OS supports it: `sendfile`, `splice`, io_uring registered buffers (`rt.ThreadPerCore` exposes `BufRing`).
+- Socket options are typed (`stream.set(NoDelay, true)`).
+- **Not in std:** TLS and HTTP (`aether-ext/tls`, `aether-ext/http`). These protocols evolve faster than a 30-year std should.
+
+## 7. Async runtime interface
+
+```aether
+export ability Runtime {
+    spawn[T](edit self, task: escaping () -> T uses suspend): Task[T]
+    block_on[T](edit self, f: () -> T uses suspend): T
+    reactor(edit self): any Reactor            // register fds/handles, timers
+}
+export ability Reactor { ... }                          // readiness or completion (io_uring/IOCP) model
+```
+
+Third-party runtimes implement `Runtime` and `Reactor`, and all std I/O works on top of them.
+
+## 8. SIMD
+
+```aether
+let a = f32x8.load(xs[i..<i+8])
+let b = f32x8.splat(2.0)
+let c = a.mul_add(b, acc)                // fused multiply-add
+let m = c > f32x8.zero()                 // mask8
+let r = m.select(c, -c)                  // branchless abs
+let total = c.reduce_add()               // ordered reduction (deterministic)
+```
+
+- `simd[T, N]` for any lane count N; operations wider than the hardware are split.
+- `simd.native_width[T]` is a comptime constant per target or per multiversioning clone.
+- Shuffles are comptime-checked: `a.shuffle[[3, 2, 1, 0]]()`.
+- Target-specific intrinsics live in `core.arch.*`, and calling them requires the matching feature to be enabled in the clone.
+
+## 9. Threading and synchronization
+
+See [05 §6](05-effects-concurrency.md). `std.thread.spawn` creates raw OS threads; most code should use runtime tasks or `par`. `thread.scope` exists for blocking scoped threads.
+
+## 10. Serialization
+
+```aether
+type User { id: u64, name: String, @ser(skip) cache: Cache } can Serialize, Deserialize
+
+let bytes = wire.encode(user)                   // compact, versioned binary format
+let u: User = try json.decode(text)             // zero-copy for str fields when decoding into a view type
+```
+
+- `derive` is comptime code ([04 §7](04-types.md)), not a proc-macro crate, so serializers are generated and inlined with no runtime reflection.
+- Formats in std: `json` (needed for interoperability everywhere) and `wire` (a schema-evolution-friendly binary format). Others (CBOR, protobuf, msgpack) live in `aether-ext`.
+
+## 11. Mathematics
+
+- `std.math`: elementary functions, correctly rounded for `f32` (the CORE-MATH approach) and faithful for `f64`, with documented ULP bounds.
+- `std.math.linalg`: `Vec2/3/4`, `Mat2/3/4`, `Quat`, SIMD-backed and generic over the scalar type.
+- `std.math.rand`: `nondet` seeding, plus seedable deterministic generators (PCG, xoshiro) for reproducibility.
+- Big numbers and arbitrary precision live in `aether-ext`.
+
+## 12. Time and OS interfaces
+
+- `Instant.now()` (monotonic, `nondet`), `Duration` (u64 nanoseconds), `SystemTime`, `Deadline`.
+- Duration literals: `5.s`, `200.ms`, `10.us`, `50.ns` work on every integer.
+- `time.with_timeout(limit) { ... }` can be used wherever the error type has the ability `time.TimeLimit`, which says how that type represents a timeout.
+- `std.os.linux.sys.*` provides typed raw syscalls (`mmap(...): *var u8 ! Errno uses io, trust`), and `std.os.linux.io_uring` provides a safe ring API.
+- `std.os.windows` provides Win32 and IOCP. `std.os.posix` provides the portable POSIX subset.
+
+## 13. Package manager and capabilities (tooling-related, but std-adjacent)
+
+`aether.toml`:
+
+```toml
+[package]
+name = "edge-proxy"
+version = "0.3.0"
+edition = "2027"
+
+[dependencies]
+http = { pkg = "aether-ext/http", version = "1.2" }
+fastlog = { version = "0.9", capabilities = ["io"] }     # approved effects
+
+[profile.release]
+opt = "speed"        # speed | size | balanced
+lto = "thin"
+panic = "abort"
+pgo = "profiles/prod.profdata"
+```
+
+- **Capability approval.** If a dependency's pinned public effects or trust usage grow beyond the approved `capabilities`, the build fails with a diff. This is supply-chain defense based on effect types.
+- A lockfile with hashes, reproducible builds, a vendoring command (`aether vendor`), and private registries.

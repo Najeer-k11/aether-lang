@@ -1,0 +1,25 @@
+// Constants run at compile time and can call ordinary functions.
+const KIB: usize = 1024
+const BUFFER_SIZE = 64 * KIB
+const SQUARES: [u32; 16] = squares()
+
+static VISITS: Atomic[u64] = Atomic.new(0)
+
+comptime squares(): [u32; 16] {
+    var table = [0u32; 16]
+    for i in 0..<16 { table[i] = u32(i * i) }
+    table
+}
+
+main() {
+    let name = "Ada"            // immutable, inferred as str
+    var score = 10              // mutable, inferred as i64
+    score += 5
+
+    let ratio: f32 = 0.75
+    let (width, height) = (1920, 1080)
+    let small = u8(score)       // checked: traps if `score` doesn't fit
+
+    VISITS.fetch_add(1, Relaxed)
+    print("{name}: {score}, {ratio:.2}, {width}x{height}, {small}, {SQUARES[5]}, {BUFFER_SIZE}")
+}

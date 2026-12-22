@@ -1,0 +1,25 @@
+type Error = NotFound | PermissionDenied | AlreadyExists | Interrupted | UnexpectedEof | Other(i32) can Debug, Eq
+Error can Display
+Error can core.prelude.Error
+
+export ability Reader { read(edit self, edit buf: [u8]): usize ! Error uses io }
+export ability Writer {
+    write(edit self, data: [u8]): usize ! Error uses io
+    write_all(edit self, data: [u8]) ! Error uses io
+    flush(edit self) ! Error uses io
+}
+
+type BufReader[R]
+[R: Reader] BufReader[R] has {
+    new(move inner: R): BufReader[R]
+    // The next line overwrites this one.
+    lines(edit self): Stream[str ! Error] from self
+}
+[R: Reader] BufReader[R] can Reader
+
+type BufWriter[W]
+[W: Writer] BufWriter[W] has {
+    new(move inner: W): BufWriter[W]
+    write_fmt(edit self, text: Format) ! Error uses io
+}
+[W: Writer] BufWriter[W] can Writer

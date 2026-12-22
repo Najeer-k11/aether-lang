@@ -1,0 +1,73 @@
+//// overflow
+add(a: u8, b: u8): u8 = a + b
+main() { print("start"); print(add(250, 10)) }
+//> start
+//! 250 + 10 doesn't fit in `u8`
+//// index
+main() { let xs = [1, 2, 3]
+    var i = 3
+    print(xs[i]) }
+//! index 3 is out of bounds: the length is 3
+//// range
+main() { let xs = [1, 2, 3]
+    let i = 4
+    print(xs[1..<i].len) }
+//! position 4 is out of bounds: the length is 3
+//// division
+half(a: i32, b: i32): i32 = a / b
+main() { print(half(1, 0)) }
+//! 1 / 0 divides by zero
+//// conversion
+main() { var n = 300
+    print(u8(n)) }
+//! 300 doesn't fit in `u8`
+//// unwrap
+main() { let o: i32? = None
+    print(o.unwrap()) }
+//! `unwrap` found `None`
+//// assert
+main() { assert(1 == 2) }
+//! this assertion doesn't hold
+//// panic
+main() { let n = 3
+    panic("gave up after {n}") }
+//! gave up after 3
+//// recursion
+down(n: i64): i64 = down(n + 1) + 1
+main() { print(down(0)) }
+//! the calls are nested too deeply
+//// text cut inside a character
+main() { let s = "é"
+    print(s[..<1]) }
+//! position 1 is inside a character
+//// refined range
+grade(n: u8 in 0..=100): u8 = n
+main() { var x = 90u8
+    x += 20
+    print(grade(x)) }
+//! 110 is outside the range 0..=100
+//// missing key
+main() { let m = Map[str, i32].new()
+    print(m["k"]) }
+//! the map has no key "k"
+//// stale handle
+main() { var p = Pool[i32].new()
+    let h = p.insert(1)
+    p.remove(h)
+    print(p[h]) }
+//! this handle is stale
+//// negate
+main() { let x = i8.MIN
+    print(-x) }
+//! -(-128) doesn't fit in `i8`
+//// shift
+main() { var n = 40u32
+    print(1u32 << n) }
+//! 1 << 40 shifts by more than the 32 bits
+//// deadlock
+import std.task
+main() { let (tx, rx) = task.Channel[i32].bounded(1)
+    print("waiting")
+    print("{rx.recv():?}") }
+//> waiting
+//! every task is waiting for another one

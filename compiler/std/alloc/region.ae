@@ -1,0 +1,14 @@
+type Region
+Region can Drop
+Region has {
+    new(): Region
+    over(edit backing: [u8]): Region
+}
+
+// A slot that can change even when reached through a read-only `^T`.
+type RegionCell[T]
+[T: Trivial] RegionCell[T] has {
+    new(value: T): RegionCell[T]
+    get(self): T
+    set(self, move value: T)
+}

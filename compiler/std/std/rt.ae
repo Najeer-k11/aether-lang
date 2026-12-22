@@ -1,0 +1,10 @@
+type Cores = All | Count(usize) can Debug
+
+type ThreadPerCore
+ThreadPerCore has { run[E](cores: Cores, f: () -> () ! E) ! E }
+
+type WorkStealing
+WorkStealing has { run[E](cores: Cores, f: () -> () ! E) ! E }
+
+type Local
+Local has { run[E](f: () -> () ! E) ! E }

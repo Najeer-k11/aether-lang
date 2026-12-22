@@ -1,0 +1,29 @@
+add(a: i32, b: i32): i32 = a + b
+
+// A default value and an external label.
+repeated(text: str, times n: usize = 2): String {
+    var result = String.with_capacity(text.len * n)
+    for _ in 0..<n { result.push_str(text) }
+    result
+}
+
+// `edit` parameters are changed in place.
+normalize(edit values: [f64]) {
+    let total = values.sum()
+    if total == 0.0 { return }
+    for edit v in values { v /= total }
+}
+
+// Functions are values. This closure can't escape, so it needs no allocation.
+apply_twice(x: i32, f: (i32) -> i32): i32 = f(f(x))
+
+main() {
+    var weights = [1.0, 3.0, 4.0]
+    normalize(edit weights)
+
+    let offset = 7
+    print(add(2, 3))
+    print(repeated("ab", times: 3))
+    print(apply_twice(1, x => x + offset))
+    print("{weights:?}")
+}

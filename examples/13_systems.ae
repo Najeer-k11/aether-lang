@@ -1,0 +1,61 @@
+// Bare-metal UART driver. Uses `core` only: no OS and no heap.
+import core.ptr
+import core.ptr.Volatile
+import core.sync.SpscRing
+
+@repr(C)
+type UartRegisters { data: Volatile[u32], status: Volatile[u32], control: Volatile[u32] }
+
+const RX_READY: u32 = 1 << 0
+const TX_READY: u32 = 1 << 1
+const ENABLE_RX_IRQ: u32 = 1 << 4
+
+static RX_RING: SpscRing[u8, 256] = SpscRing.new()
+
+type Uart { regs: *var UartRegisters }
+
+Uart has {
+    // The caller must pass the address of a real UART.
+    // Here the interrupt handler only receives and `start` only sends, so they never share a register write.
+    at_address(address: usize): Uart uses trust = Uart(regs: ptr.from_address(address))
+
+    enable(edit self) {
+        trust "regs points to device registers, guaranteed by at_address" {
+            self.regs.control.write(ENABLE_RX_IRQ)
+        }
+    }
+
+    send(edit self, byte: u8) {
+        trust "regs points to device registers, guaranteed by at_address" {
+            while self.regs.status.read() & TX_READY == 0 { core.arch.spin_hint() }
+            self.regs.data.write(u32(byte))
+        }
+    }
+
+    receive(edit self): u8? {
+        trust "regs points to device registers, guaranteed by at_address" {
+            if self.regs.status.read() & RX_READY == 0 { return None }
+            Some(self.regs.data.read().truncate[u8]())
+        }
+    }
+}
+
+const UART0_BASE: usize = 0x4000_C000
+
+uart0(): Uart = trust "UART0 base address from the datasheet memory map" { Uart.at_address(UART0_BASE) }
+
+// The compiler rejects this handler if anything it calls could allocate, block or trap.
+@interrupt
+on_uart_rx() forbids alloc, block, suspend, panic {
+    var uart = uart0()
+    while uart.receive() is Some(byte) { RX_RING.push_or_drop(byte) }
+}
+
+@entry
+start(): never {
+    var uart = uart0()
+    uart.enable()
+    repeat {
+        if RX_RING.pop() is Some(byte) { uart.send(byte) } else { core.arch.wait_for_interrupt() }
+    }
+}

@@ -1,0 +1,65 @@
+// Abilities with types, bounded types, recursive data, errors and tasks.
+import std.{sync, task, time}
+
+ability Source {
+    type Item
+    one(self): Item
+    many(self): [Self.Item; 2] = [self.one(), self.one()]
+}
+type Ones { n: i32 }
+Ones can Source {
+    type Item = i32
+    one(self): Item = self.n
+}
+first[S: Source](s: S): S.Item = s.one()
+
+type Sorted[T: Ord] { items: Vec[T] }
+[T: Ord] Sorted[T] has {
+    new(): Sorted[T] = Sorted(Vec.new())
+    add(edit self, move x: T) {
+        self.items.push(move x)
+        self.items.sort()
+    }
+}
+
+type Tree = Leaf | Node(left: Own[Tree], value: i32, right: Own[Tree])
+Tree has {
+    size(self): usize = when self {
+        Leaf -> 0
+        Node(l, _, r) -> l.size() + 1 + r.size()
+    }
+    insert(edit self, x: i32) {
+        when self {
+            Leaf -> { self = Node(Own.new(Leaf), x, Own.new(Leaf)) }
+            Node(edit l, v, edit r) -> { if x < v { l.insert(x) } else { r.insert(x) } }
+        }
+    }
+}
+
+type Fault = | Missing(name: String) | Bad(ParseError) can Debug
+read(s: str?): i32 ! Fault {
+    let Some(text) = s else { fail Missing(String.from("x")) }
+    parse[i32](text) catch { e -> fail Bad(e) }
+}
+inc(edit x: i32) { x += 1 }
+fill(edit buf: [u8]) { for edit b in buf { b = 0 } }
+
+main() {
+    let a: i32 = first(Ones(3))
+    var s = Sorted.new()
+    s.add(3)
+    s.add(a)
+    var n = 5i32
+    inc(edit n)
+    var buf = [1u8; 16]
+    fill(edit buf)
+    let r = read(Some("1")) catch {
+        Missing(name) -> { print(name); 0 }
+        Bad(_) -> 1
+    }
+    let total = Atomic.new(0u64)
+    scope {
+        for i in 0..<4 { spawn { total.fetch_add(1, Relaxed) } }
+    }
+    print("{r} {n}")
+}

@@ -1,0 +1,471 @@
+//// drop order
+type Loud(String)
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+type Both { a: Loud, b: Loud }
+loud(name: str): Loud = Loud(String.from(name))
+inner(early: bool) {
+    let a = loud("a")
+    let b = loud("b")
+    if early { return }
+    print("end of inner")
+}
+take(move l: Loud) { print("taken {l.0}") }
+main() {
+    inner(false)
+    inner(true)
+    let kept = loud("kept")
+    let moved = loud("moved")
+    take(move moved)
+    let both = Both(loud("first"), loud("second"))
+    var changed = loud("old")
+    changed = loud("new")
+    let list = [loud("l1"), loud("l2")]
+    let maybe = if list.len == 2 { Some(loud("some")) } else { None }
+    print("end of main")
+}
+//> end of inner
+//> drop b
+//> drop a
+//> drop b
+//> drop a
+//> taken moved
+//> drop moved
+//> drop old
+//> end of main
+//> drop some
+//> drop l1
+//> drop l2
+//> drop new
+//> drop first
+//> drop second
+//> drop kept
+//// drops in loops, collections and regions
+type Loud(i32)
+Loud can Drop { drop(move self) { print("drop {self.0}") } }
+main() {
+    for i in 0..<3 {
+        let l = Loud(i)
+        if i == 1 { continue }
+        print("step {i}")
+    }
+    var v = Vec[Loud].new()
+    v.push(Loud(10))
+    v.push(Loud(11))
+    v.push(Loud(12))
+    let middle = v.remove(1)
+    print("removed {middle.0}")
+    v.clear()
+    print("cleared")
+    var m = Map[i32, Loud].new()
+    m.insert(1, Loud(20))
+    m.insert(1, Loud(21))
+    print("replaced")
+    m.remove(1)
+    region r {
+        let a = ^Loud(30)
+        let b = ^Loud(31)
+        print("in region {a.0} {b.0}")
+    }
+    drop(Loud(40))
+    let owned = Own.new(Loud(50))
+    print("end")
+}
+//> step 0
+//> drop 0
+//> drop 1
+//> step 2
+//> drop 2
+//> removed 11
+//> drop 10
+//> drop 12
+//> cleared
+//> drop 20
+//> replaced
+//> drop 21
+//> in region 30 31
+//> drop 31
+//> drop 30
+//> drop 40
+//> end
+//> drop 50
+//> drop 11
+
+//// unused results go at the end of the statement
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+make(n: i32): Loud { print("make {n}")
+    Loud(n) }
+size(l: Loud): i32 = l.n
+main() {
+    make(1)
+    print("after 1")
+    print(size(make(2)))
+    print("after 2")
+    var m = Map[i32, Loud].new()
+    m.insert(1, make(3))
+    m.insert(1, make(4))
+    print("replaced")
+    let kept = make(5)
+    let n = size(make(6))
+    print("lets {kept.n} {n}")
+    if n > 0 { make(7) }
+    print("after if")
+    for i in 8..<10 { make(i)
+        print("in loop") }
+    print("end")
+}
+//> make 1
+//> drop 1
+//> after 1
+//> make 2
+//> 2
+//> drop 2
+//> after 2
+//> make 3
+//> make 4
+//> drop 3
+//> replaced
+//> make 5
+//> make 6
+//> lets 5 6
+//> make 7
+//> drop 7
+//> after if
+//> make 8
+//> drop 8
+//> in loop
+//> make 9
+//> drop 9
+//> in loop
+//> end
+//> drop 6
+//> drop 5
+//> drop 4
+
+//// generators
+evens(xs: [i32]): Generator[i32] from xs = xs.filter(x => x % 2 == 0)
+words(text: str): Generator[str] from text = text.split(' ').filter(w => w.len > 0)
+main() {
+    for e in evens([0, 1, 2, 3, 4, 5, 6]) { print(e) }
+    print(evens([2, 3, 4, 5, 6, 8]).take(3).sum())
+    for (i, w) in words("  the quick  fox ").enumerate() { print("{i} {w}") }
+    print("{(1..=10).filter(x => x % 3 == 0).map(x => x * x).collect():?}")
+    print("{(0..<5).rev().collect():?} {(0..<10).step_by(4).collect():?} {(3..).take(2).collect():?}")
+    print([3, 9, 2].each().max() else 0)
+    print((1..=5).fold(1, (a, b) => a * b))
+}
+//> 0
+//> 2
+//> 4
+//> 6
+//> 12
+//> 0 the
+//> 1 quick
+//> 2 fox
+//> [9, 36, 81]
+//> [4, 3, 2, 1, 0] [0, 4, 8] [3, 4]
+//> 9
+//> 120
+//// patterns
+type Msg = Move(x: i32, y: i32) | Write(String) | Quit
+name(m: Msg): String = when m {
+    Move(x, y: 0) -> "x {x}"
+    Move(x, y) if x == y -> "diagonal {x}"
+    Move(..) -> String.from("move")
+    Write(s) if s.len > 3 -> "long {s}"
+    Write(s) -> "short {s}"
+    Quit -> String.from("quit")
+}
+class(c: char): str = when c { 'a'..='z' | '_' -> "low", '0'..='9' -> "digit", _ -> "other" }
+size(n: i64): str = when n { 0 -> "zero", 1 | 2 | 3 -> "few", _ if n < 0 -> "negative", _ -> "many" }
+text(s: str): i32 = when s { "one" -> 1, "two" -> 2, _ -> 0 }
+ends(xs: [i32]): i32 = when xs { [] -> 0, [a] -> a, [a, ..mid, b] -> a + b + i32(mid.len) }
+main() {
+    print(name(Move(3, 0)))
+    print(name(Move(4, 4)))
+    print(name(Move(4, 5)))
+    print(name(Write(String.from("abcd"))))
+    print(name(Write(String.from("ab"))))
+    print(name(Quit))
+    print("{class('q')} {class('_')} {class('7')} {class('!')}")
+    print("{size(0)} {size(2)} {size(-4)} {size(9)}")
+    print("{text("two")} {text("three")} {ends([5])} {ends([1, 2, 3, 4])}")
+    let (a, (b, c)) = (1, (2, 3))
+    print(a + b * c)
+    let Some(n) = Some(4) else { return }
+    print(n)
+}
+//> x 3
+//> diagonal 4
+//> move
+//> long abcd
+//> short ab
+//> quit
+//> low low digit other
+//> zero few negative many
+//> 2 0 5 7
+//> 7
+//> 4
+//// patterns that bind and change
+type Msg = Move(x: i32, y: i32) | Write(String) | Quit
+main() {
+    var m = Msg.Move(1, 2)
+    if m is Move(edit x, _) { x += 10 }
+    when m { Move(x, y) -> print("{x} {y}"), _ -> {} }
+    m = Write(String.from("a"))
+    when m { Write(edit s) -> s.push('b'), _ -> {} }
+    when move m { Write(s) -> print(s), _ -> {} }
+    var o = Some(3)
+    while o is Some(n) { print(n)
+        o = if n > 1 { Some(n - 1) } else { None } }
+    var pair = (1, 2)
+    pair.1 = 5
+    print("{pair:?} {o:?}")
+}
+//> 11 2
+//> ab
+//> 3
+//> 2
+//> 1
+//> (1, 5) None
+//// errors
+type Low = | TooSmall(i32) | Zero can Debug
+type High = | TooBig can Debug
+check(n: i32): i32 ! (Low | High) {
+    if n == 0 { fail Zero }
+    if n < 0 { fail TooSmall(n) }
+    if n > 100 { fail TooBig }
+    n * 2
+}
+sum(xs: [i32]): i32 ! _ {
+    var total = 0
+    for x in xs { total += try check(x) }
+    total
+}
+main() {
+    print(sum([1, 2, 3]) else -1)
+    print(sum([1, 0, 3]) else -1)
+    for n in [5, 0, -3, 500] {
+        let r = check(n) catch {
+            Zero -> 0
+            TooSmall(k) -> k
+            TooBig -> 100
+        }
+        print(r)
+    }
+    let v = check(500) catch { e -> { print("{e:?}"); 7 } }
+    print(v)
+    let bad = parse[i32]("12x") else -5
+    let good = parse[i32]("-12") else -5
+    print("{bad} {good} {parse[u8]("256") else 1} {parse[f64]("2.5") else 0.0}")
+}
+//> 12
+//> -1
+//> 10
+//> 0
+//> -3
+//> 100
+//> TooBig
+//> 7
+//> -5 -12 1 2.5
+//// an error out of main
+type Oops = | Broken(code: i32) can Debug
+main() ! Oops {
+    print("before")
+    fail Broken(7)
+}
+//> before
+//? 1
+//// optional values
+type City { name: String }
+type Home { city: City?, number: i32 }
+type User { home: Home? }
+main() {
+    let a = User(Some(Home(Some(City(String.from("Pune"))), 4)))
+    let b = User(None)
+    let c = User(Some(Home(None, 5)))
+    for u in [a, b, c] {
+        print(u.home?.city?.name else "nowhere")
+        print(u.home?.number else 0)
+    }
+    print("{Some(3).map(x => x + 1):?}")
+    var o = Some(1)
+    let t = o.take()
+    print("{t:?} {o:?} {o.is_none()}")
+    let nested: i32?? = Some(None)
+    print("{nested:?}")
+}
+//> Pune
+//> 4
+//> nowhere
+//> 0
+//> nowhere
+//> 5
+//> Some(4)
+//> Some(1) None true
+//> Some(None)
+//// abilities and generics
+ability Animal {
+    name(self): String
+    legs(self): i32 = 4
+    greet(self): String = "I am {self.name()} with {self.legs()} legs"
+}
+type Dog { age: i32 }
+type Bird { kind: String }
+Dog can Animal { name(self) = String.from("a dog") }
+Bird can Animal { name(self) = "a {self.kind}"
+    legs(self) = 2 }
+type V2 { x: i32, y: i32 } can Eq, Ord, Debug, Copy
+V2 can Add { add(self, other: V2): V2 = V2(self.x + other.x, self.y + other.y) }
+V2 can Neg { neg(self): V2 = V2(-self.x, -self.y) }
+V2 can Display { fmt(self, edit w: Formatter) = w.write("<{self.x},{self.y}>") }
+all(xs: [Own[any Animal]]) { for x in xs { print(x.greet()) } }
+show[T: Display](x: T): String = "[{x}]"
+main() {
+    let animals: Vec[Own[any Animal]] = [Own.new(Dog(3)), Own.new(Bird(String.from("crow")))]
+    all(animals)
+    let s = V2(1, 2) + V2(3, 4)
+    print("{s} {-s} {s:?} {show(s)} {show(3)}")
+    print("{V2(1, 5) < V2(2, 0)} {V2(1, 5) == V2(1, 5)} {V2(1, 5).max(V2(1, 6))}")
+    var vs = [V2(2, 1), V2(1, 9), V2(1, 3)]
+    vs.sort()
+    print("{vs:?}")
+}
+//> I am a dog with 4 legs
+//> I am a crow with 2 legs
+//> <4,6> <-4,-6> V2(x: 4, y: 6) [<4,6>] [3]
+//> true true <1,6>
+//> [V2(x: 1, y: 3), V2(x: 1, y: 9), V2(x: 2, y: 1)]
+//// closures
+type Button { on: escaping (i32) -> i32 }
+make(k: i32): (i32) -> i32 = x => x * k
+each(xs: [i32], f: (i32) -> ()) { for x in xs { f(x) } }
+change(edit x: i32, f: (edit i32) -> ()) { f(edit x) }
+main() {
+    var seen = Vec[i32].new()
+    each([1, 2, 3], x => seen.push(x * 10))
+    print("{seen:?}")
+    let triple = make(3)
+    print(triple(5))
+    let b = Button(x => triple(x) + 1)
+    let f = b.on
+    print(f(2))
+    var n = 1
+    change(edit n, edit x => x += 41)
+    print(n)
+    let name = String.from("captured")
+    let say = () => name.len
+    print(say() + say())
+}
+//> [10, 20, 30]
+//> 15
+//> 7
+//> 42
+//> 16
+//// views and places
+type Grid { cells: Vec[i32], w: usize }
+Grid has {
+    subscript(x: usize, y: usize): i32 { yield self.cells[y * self.w + x] }
+    row(edit self, y: usize): [i32] = self.cells[y * self.w..<(y + 1) * self.w]
+}
+bump(edit xs: [i32]) { for edit x in xs { x += 100 } }
+main() {
+    var g = Grid(Vec.from([1, 2, 3, 4, 5, 6]), 3)
+    g[0, 1] = 40
+    g[2, 0] += 7
+    print("{g.cells:?} {g[1, 1]}")
+    bump(edit g.cells[..<2])
+    print("{g.cells:?}")
+    var nested = [[1, 2], [3, 4]]
+    nested[1][0] = 9
+    for edit row in nested { row[1] = 0 }
+    print("{nested:?}")
+    let copyd = nested
+    nested[0][0] = 5
+    print("{copyd[0][0]} {nested[0][0]}")
+    var s = [1, 2, 3, 4, 5]
+    s.swap(0, 4)
+    s.reverse()
+    s.copy_within(0..<2, to: 3)
+    print("{s:?} {s[1..<3].len} {s.contains(4)}")
+    var t = (String.from("a"), 1)
+    t.0.push('b')
+    print("{t:?}")
+    let text = "héllo"
+    print("{text.len} {text[0..<1]} {text[3..]} {text.chars().count()}")
+}
+//> [1, 2, 10, 40, 5, 6] 5
+//> [101, 102, 10, 40, 5, 6]
+//> [[1, 0], [9, 0]]
+//> 1 5
+//> [1, 4, 3, 1, 4] 2 true
+//> ("ab", 1)
+//> 6 h llo 5
+//// formatting
+main() {
+    let n = 42
+    let f = 3.14159
+    print("[{n:5}] [{n:<5}] [{n:^6}] [{n:05}] [{n:x}] [{n:b}] [{n:*>5}]")
+    print("[{f:.2}] [{f:8.3}] [{f:<8.1}] [{1.0}] [{1.0:?}] [{-2.5:07.2}]")
+    print("[{"ab":4}] [{"ab":>4}] [{"ab":?}] [{'c':?}] [{true}]")
+    print("{{braces}} {1 + 2} {"nested {n}"}")
+    print("{0.1 + 0.2} {1e21} {f64(1) / 3.0} {f32(0.1)}")
+}
+//> [   42] [42   ] [  42  ] [00042] [2a] [101010] [***42]
+//> [3.14] [   3.142] [3.1     ] [1] [1.0] [-002.50]
+//> [ab  ] [  ab] ["ab"] ['c'] [true]
+//> {braces} 3 nested 42
+//> 0.30000000000000004 1000000000000000000000 0.3333333333333333 0.1
+//// numbers
+main() {
+    let a: wrap u8 = 250
+    let b: sat i8 = 100
+    print("{a + 10} {b + 100}")
+    print("{7 / 2} {-7 / 2} {-7 % 3} {7.0 / 2.0}")
+    print("{300.truncate[u8]()} {(-1).wrap[u8]()} {200u8.checked_add(100):?} {200u8.saturating_add(100)}")
+    print("{0xFF & 0x0F} {1 | 6} {5 ^ 1} {1 << 10} {-16 >> 2} {~0u8}")
+    print("{12u8.count_ones()} {1u32.leading_zeros()} {8u16.trailing_zeros()} {0x81u8.rotate_left(1)}")
+    print("{2.pow(10)} {(-5).abs()} {i64.MAX} {u64.MAX}")
+    print("{2.0.sqrt():.3} {2.7.floor()} {(-2.5).abs()} {1.5.max(2.5)}")
+}
+//> 4 127
+//> 3 -3 -1 3.5
+//> 44 255 None 255
+//> 15 7 4 1024 -4 255
+//> 2 31 3 3
+//> 1024 5 9223372036854775807 18446744073709551615
+//> 1.414 2 2.5 2.5
+//// collections
+main() {
+    var m = Map[String, i32].new()
+    for w in ["b", "a", "b", "c", "b"] {
+        let k = String.from(w)
+        if m.contains(k) { m[k] += 1 } else { m.insert(move k, 1) }
+    }
+    print("{m:?} {m.len}")
+    m.remove(String.from("a"))
+    print(m.get(String.from("a")).is_none())
+    var s = Set[i32].new()
+    print("{s.insert(1)} {s.insert(1)} {s.contains(1)} {s.len}")
+    var p = Pool[String].new()
+    let h = p.insert(String.from("one"))
+    let k = p.insert(String.from("two"))
+    p[h].push('!')
+    print("{p[h]} {p.get(k) else "-"}")
+    p.remove(h)
+    let again = p.insert(String.from("three"))
+    print("{p.get(h) else "stale"} {p[again]} {p.len}")
+    var v = Vec[i32].new()
+    v.insert(0, 5)
+    v.insert(0, 4)
+    v.extend_from([1, 2])
+    v.sort_by((a, b) => b.cmp(a))
+    let last = v.pop()
+    print("{v:?} {last:?} {v.first():?} {v.binary_search(99):?}")
+}
+//> {"b": 3, "a": 1, "c": 1} 3
+//> true
+//> true false true 1
+//> one! two
+//> stale three 2
+//> [5, 4, 2] Some(1) Some(5) None

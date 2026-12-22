@@ -1,0 +1,28 @@
+type Task[T]
+[T] Task[T] has {
+    join(move self): T uses suspend
+    cancel(self)
+}
+
+// Waits for all tasks. After the first error the others are cancelled.
+join_all[T, E](move tasks: Vec[Task[T ! E]]): Vec[T] ! E uses suspend
+
+type Closed = | Closed can Debug
+Closed can Error
+Closed can Display
+
+type Sender[T]
+type Receiver[T]
+type Channel[T]
+[T] Channel[T] has {
+    bounded(capacity: usize): (Sender[T], Receiver[T])
+    unbounded(): (Sender[T], Receiver[T])
+}
+[T] Sender[T] has {
+    send(self, move value: T) ! Closed uses suspend
+    close(self)
+}
+[T] Receiver[T] has {
+    recv(self): T? uses suspend
+    try_recv(self): T?
+}

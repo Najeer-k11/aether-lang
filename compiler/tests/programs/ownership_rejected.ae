@@ -1,0 +1,548 @@
+// Programs that break the ownership rules. A line with `// ✗` must be reported.
+// Set UPDATE=1 to rewrite the messages after reviewing them.
+
+//// moves_and_views
+import core.mem
+type Doc { title: String, pages: Vec[String], n: i32 } can Copy
+take(move d: Doc) {}
+look(d: Doc) {}
+change(edit d: Doc) {}
+first_word(s: str): str { let i = s.find(' ') else s.len
+    s[..<i] }
+
+moved_twice(move d: Doc) { take(move d)
+    take(move d) } // ✗
+used(move d: Doc) { take(move d)
+    look(d) } // ✗
+maybe(move d: Doc, c: bool) { if c { take(move d) }
+    look(d) } // ✗
+in_loop(move d: Doc) { for i in 0..<3 { take(move d) } } // ✗
+revive(): Doc { var a = Vec[i32].new()
+    let b = a
+    a = Vec.new()
+    a.push(1)
+    Doc(String.new(), Vec.new(), i32(b.len)) }
+parts(move d: Doc) { let t = move d.title
+    print(d.n)
+    print(d.title) } // ✗
+borrowed(d: Doc) { take(move d) } // ✗
+elem(edit v: Vec[String]) { let s = move v[0] // ✗
+    print(s) }
+live(edit d: Doc) { let t = d.title
+    d.title = String.from("x") // ✗
+    print(t) }
+live_ok(edit d: Doc) { let t = d.title
+    print(t)
+    d.title = String.from("x") }
+grow(edit d: Doc) { let p = d.pages.as_slice()
+    d.pages.push(String.from("x")) // ✗
+    print(p.len) }
+two(edit v: Vec[i32]) { mem.swap(edit v[0], edit v[1]) }   
+two_bad(edit v: Vec[i32], i: usize, j: usize) { mem.swap(edit v[i], edit v[j]) } // ✗
+alias(edit d: Doc) { both(edit d, d) } // ✗
+both(edit a: Doc, b: Doc) {}
+local(): str { let s = String.from("abc")
+    s } // ✗
+local2(): [i32] { let v = Vec.from([1, 2])
+    v[..] } // ✗
+through(): str { let s = String.from("a b")
+    first_word(s) } // ✗
+scope_end() { var r: str = ""
+    { let s = String.from("abc")
+      r = s } // ✗
+    print(r) }
+iterate(edit v: Vec[i32]) { for x in v { v.push(x) } } // ✗
+dangling(): str { let line = String.from("a b")
+    let w = first_word(line)
+    let q = line // ✗
+    print(w)
+    "" }
+keep(edit list: Vec[String], d: Doc) { list.push(d.title) } // ✗
+name_of(d: Doc): String = d.title
+views(d: Doc): String { let t = name_of(d)
+    var u = name_of(d) // ✗
+    copy t }
+mix(d: Doc, c: bool): String { if c { return d.title }
+    String.from("x") } // ✗
+// error 10: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 12: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 14: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 15: `d` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
+// error 23: `d.title` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 24: `d` belongs to someone else, so it can't be moved [write `copy` to take a copy]
+// error 25: `v[0]` can't be moved out of its container [use a method such as `remove`, or write `copy`]
+// error 28: `d.title` is changed while a view of `d.title` is still in use [use the view before this, or `copy` what you still need]
+// error 34: `d.pages` is changed while a view of `d.pages` is still in use [use the view before this, or `copy` what you still need]
+// error 37: `v[j]` would be changed through two paths at once [use one after the other, or a method that does both, such as `swap`]
+// error 38: `d` is read while something else may change it [finish the change first]
+// error 41: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+// error 43: this returns a view of `v`, which ends with the function [return a value of its own, for example with `copy`]
+// error 45: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+// error 48: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 50: `v` is changed while a view of `v` is still in use [use the view before this, or `copy` what you still need]
+// error 53: `line` is moved while a view of `line` is still in use [use the view before this, or `copy` what you still need]
+// error 56: this value belongs to someone else, so it can't be kept here [write `copy d.title` to take a copy]
+// error 59: a `var` needs a value of its own, but this belongs to someone else [write `copy` before the value, or use `let` to only look at it]
+// error 62: this result is a new value, but elsewhere the function returns a view [write `copy` where it returns a part of something else]
+
+//// closures_regions_tasks
+import std.{sync, task}
+import core.mem
+type Doc { title: String, pages: Vec[String], n: i32 } can Copy
+type Node { name: ^str, next: RegionCell[^Node?] }
+type Holder { f: escaping (i32) -> i32 }
+ability Named { name(self): String }
+Doc can Named { name(self) = self.title } // ✗
+take(move d: Doc) {}
+
+region_escape(): i32 { var keep = String.new() // ✗
+    region r { keep = String.from("x") }
+    print(keep)
+    1 }
+region_push() { var list = Vec[String].new()
+    region r { list.push(String.from("x")) } } // ✗
+region_ok() { var list = Vec[String].new()
+    region r { let s = String.from("x")
+        list.push(copy s at heap)
+        list.push(String.from("y") at heap) } }
+region_ptr() { var p: ^str = ^"a" // ✗
+    region r { p = ^"b" }
+    print(p) }
+region_helper(edit list: Vec[String]) { list.push(String.from("x")) }
+region_through() { var list = Vec[String].new()
+    region r { region_helper(edit list) } } // ✗
+region_object() { let r = Region.new()
+    let s = String.from("x") at r
+    drop(move r) // ✗
+    print(s) }
+
+closure_change() { var n = 0
+    let f = () => { n += 1 }
+    print(n) // ✗
+    f() }
+closure_view(xs: [Doc]): Vec[String] = xs.map(d => d.title).collect() // ✗
+closure_ok(xs: [Doc]): Vec[String] = xs.map(d => copy d.title).collect()
+closure_store(k: i32, s: String): Holder = Holder(f: x => x + k + i32(s.len)) // ✗
+closure_dangle(): (i32) -> i32 { let s = String.from("ab")
+    let f = (x: i32) => x + i32(s.len) // ✗
+    f }
+with_leak(m: sync.Mutex[String]): str = m.with(edit s => s.as_str()) // ✗
+
+spawn_change() { var n = 0
+    scope { spawn { n += 1 }
+        n += 1 } } // ✗
+spawn_two() { var n = 0
+    scope { spawn { n += 1 }
+        spawn { n += 2 } } } // ✗
+spawn_loop() { var n = 0
+    scope { for i in 0..<3 { spawn { n += 1 } } } } // ✗
+spawn_local() { scope { for i in 0..<3 { let s = String.from("a")
+            spawn { print(s) } } } } // ✗
+spawn_moved() { scope { for i in 0..<3 { let s = String.from("a")
+            spawn { let t = move s
+                print(t) } } } }
+spawn_free(xs: [i32]) { let t = spawn { xs.len } // ✗
+    print(t.join()) }
+par_bad(xs: [i32]) { var sum = 0
+    par for x in xs { sum += x } } // ✗
+par_bad2(edit xs: [i32]) { par for i in 1..<xs.len { xs[i] = xs[i - 1] } } // ✗
+par_ok(edit xs: [i32]) { par for i in 0..<xs.len { xs[i] = xs[i] * 2 } }
+
+pattern_view(edit o: String?) { if o is Some(s) { o = None // ✗
+        print(s) } }
+pattern_move(d: Doc?): Doc { let Some(x) = d else { return Doc(String.new(), Vec.new(), 0) } // ✗
+    x }
+longest(a: str, b: str): str from a = if a.len > b.len { a } else { b } // ✗
+store(edit list: Vec[str], s: str) { list.push(s) } // ✗
+gen(edit v: Vec[String]) { var it = v.each()
+    v.clear() // ✗
+    print(it.count()) }
+not_send(p: ^i32) { scope { spawn { print(*p) } } } // ✗
+// error 7: this returns a view of `self`, but `Named` promises a value of its own [return a `copy`, or declare the method in `Named` with `from self`]
+// error 10: `keep` still holds data from region `r` after the region ends [write `at heap` where it is created, or `copy x at heap`]
+// error 15: this value lives in region `r`, but the place that takes it over doesn't [write `copy x at heap`, or create it with `at heap`]
+// error 20: `p` still holds data from region `r` after the region ends [write `at heap` where it is created, or `copy x at heap`]
+// error 25: this value lives in region `r`, but the place that takes it over doesn't [write `copy x at heap`, or create it with `at heap`]
+// error 28: `r` is moved while a view of `r` is still in use [use the view before this, or `copy` what you still need]
+// error 33: `n` is read while something else may change it [finish the change first]
+// error 35: these are views of data that belongs to someone else, which a `Vec[String]` can't keep [take copies first, with `.map(x => copy x)`]
+// error 37: a stored closure can only use data that it owns
+// error 39: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+// error 41: this closure returns a view of its parameter, which ends with the call [return a `copy`, or do the work inside the closure]
+// error 45: `n` is in use by a task until the `scope` ends [share it through a `Mutex` or a `Channel`]
+// error 48: `n` is in use by a task until the `scope` ends [share it through a `Mutex` or a `Channel`]
+// error 50: `n` is changed by several tasks at once [share it through a `Mutex` or a `Channel`]
+// error 52: a task may still use `s` after it ends here [`move` it into the task, or declare it before the `scope`]
+// error 56: this task may outlive the data it uses
+// error 59: several rounds of this `par for` may change `sum` at once [use only the element at the loop variable, as in `xs[i]`, or a `Mutex`]
+// error 60: `xs[..]` is read here while other rounds of this `par for` may change it [use only the element at the loop variable, as in `xs[i]`, or a `Mutex`]
+// error 63: `o` is changed while a view of `o` is still in use [use the view before this, or `copy` what you still need]
+// error 65: this result is a new value, but elsewhere the function returns a view [write `copy` where it returns a part of something else]
+// error 67: the result also depends on `b`, which `from` doesn't list
+// error 68: a `Vec[str]` can't keep views of other data [store values that own their data, such as `String`]
+// error 70: `v` is changed while a view of `v` is still in use [use the view before this, or `copy` what you still need]
+// error 72: `p` contains a `^i32`, which can't be used by another task
+
+//// hidden_paths
+import std.{fs, io}
+import std.io.BufReader
+import core.mem
+type Doc { title: String, pages: Vec[String], n: i32 } can Copy
+view type Lexer { src: str, pos: usize }
+take(move d: Doc): bool = true
+change(edit d: Doc) {}
+fill(edit l: Lexer, s: str) { l.src = s }
+name_of(d: Doc): String = d.title
+const LIST: [String; 0] = []
+
+smuggle() { var l = Lexer("", 0)
+    { let s = String.from("a")
+        fill(edit l, s) } // ✗
+    print(l.src) }
+smuggle2() { var l = Lexer("", 0)
+    { let s = String.from("a")
+        l.src = s } // ✗
+    print(l.src) }
+smuggle3(edit l: Lexer) { let s = String.from("a")
+    l.src = s } // ✗
+swap_views() { var a: str = ""
+    { let s = String.from("a")
+        var b: str = s // ✗
+        mem.swap(edit a, edit b) }
+    print(a) }
+lazy(edit v: Vec[i32], k: i32) { var g = v.map(x => x + k)
+    v.push(1) // ✗
+    print(g.count()) }
+stream(path: str) ! io.Error { var r = BufReader.new(try fs.File.open(path, Read))
+    var prev: str = ""
+    for l in r.lines() { prev = try l } // ✗
+    print(prev) }
+closure_moves(move d: Doc) { let f = () => take(move d) // ✗
+    print(f()) }
+closure_moves2(move d: Doc) { let f = () => d.n
+    take(move d) // ✗
+    print(f()) }
+one_arm(move d: Doc, k: i32) { when k { 0 -> { take(move d) }, _ -> {} }
+    print(d.n) } // ✗
+in_condition(move d: Doc) { while take(move d) {} } // ✗
+replaced(edit v: Vec[i32]) { for x in v { v = Vec.new() } } // ✗
+owned_ptr(move b: Own[Doc]) { var c = b
+    let t = c.title
+    c = Own.new(Doc(String.new(), Vec.new(), 1)) // ✗
+    print(t) }
+map_view(edit m: Map[i32, String]) { let t = m[1]
+    m.insert(1, String.new()) // ✗
+    print(t) }
+join_twice() { scope { let a = spawn { 1 }
+        print(a.join())
+        print(a.join()) } } // ✗
+of_block(): usize { let s = { let t = String.from("a")
+        t.as_str() } // ✗
+    s.len }
+edit_binding(edit o: i32?) { if o is Some(edit x) { o = None // ✗
+        x += 1 } }
+fields_ok(edit d: Doc) { mem.swap(edit d.title, edit d.pages[0]) }
+fields_bad(edit d: Doc) { f2(edit d.title, d) } // ✗
+f2(edit a: String, b: Doc) {}
+through_call(edit d: Doc) { let t = name_of(d)
+    change(edit d) // ✗
+    print(t) }
+recurse(d: Doc, k: i32): String { if k == 0 { return d.title }
+    recurse(d, k - 1) }
+recurse_user(move d: Doc) { let t = recurse(d, 3)
+    take(move d) // ✗
+    print(t) }
+take_const() { let x = move LIST } // ✗
+region_view(): usize { let s = region r { let t = String.from("a")
+        t.as_str() } // ✗
+    s.len }
+region_struct(): Doc { region r { Doc(String.from("a"), Vec.new(), 1) } } // ✗
+region_closure() { var list = Vec[String].new()
+    let xs = [1, 2]
+    region r { let f = (x: i32) => list.push(String.from("a")) // ✗
+        f(1) } }
+region_move(xs: [i32]) { region r { let s = String.from("a")
+        scope { spawn { let t = move s // ✗
+                print(t) } } } }
+scope_view(): str { scope { let s = String.from("a")
+        s.as_str() } } // ✗
+temp_view(): str = String.from("a").as_str() // ✗
+option_view(edit xs: Vec[String]) { let o = xs.first()
+    xs.clear() // ✗
+    print(o.is_some()) }
+loop_view(edit xs: Vec[String]) { var last: str = ""
+    for i in 0..<3 { xs.push(String.new()) // ✗
+        print(last)
+        last = xs[i] } }
+tuple_view(move a: String) { let t = (a.as_str(), 1)
+    drop(move a) // ✗
+    print(t.0) }
+array_view(): usize { var arr: [str; 2] = ["", ""]
+    { let s = String.from("x")
+        arr[0] = s } // ✗
+    arr[0].len }
+break_view(): usize { let s: str = repeat { let t = String.from("a")
+        break t.as_str() } // ✗
+    s.len }
+catch_view(edit d: Doc) { let t = find(d) else ""
+    d.title.clear() // ✗
+    print(t) }
+find(d: Doc): str? = Some(d.title)
+both_edit(edit d: Doc) { let f = () => { d.n += 1 }
+    let g = () => { d.n += 2 } // ✗
+    f()
+    g() }
+hof(xs: [str]): Vec[String] { var last: str = ""
+    { let own = [String.from("a")]
+        own.any(s => { last = s // ✗
+            true }) }
+    print(last)
+    Vec.new() }
+own_in_loop() { let d = Doc(String.new(), Vec.new(), 1)
+    let xs = [1, 2]
+    for x in xs { let e = d } } // ✗
+// error 14: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 18: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 21: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 24: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 28: `v` is changed while a view of `v` is still in use [use the view before this, or `copy` what you still need]
+// error 32: this value would be changed through two paths at once [use one after the other, or a method that does both, such as `swap`]
+// error 34: `d` belongs to the function around this closure, which may run more than once [write `copy` to take a copy]
+// error 37: `d` is moved while a view of `d` is still in use [use the view before this, or `copy` what you still need]
+// error 40: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 41: `d` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
+// error 42: `v` is changed while a view of `v` is still in use [use the view before this, or `copy` what you still need]
+// error 45: `c` is changed while a view of `c.title` is still in use [use the view before this, or `copy` what you still need]
+// error 48: `m` is changed while a view of `m[1]` is still in use [use the view before this, or `copy` what you still need]
+// error 52: `a` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 54: `t` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 56: `o` is changed while a view of `o` is still in use [finish the change first]
+// error 59: `d` is read while something else may change it [finish the change first]
+// error 62: `d` is changed while a view of `d` is still in use [use the view before this, or `copy` what you still need]
+// error 67: `d` is moved while a view of `d` is still in use [use the view before this, or `copy` what you still need]
+// error 69: this value belongs to someone else, so it can't be kept here [write `copy` before it to take a copy]
+// error 70: this value lives in region `r`, so it can't leave the region [write `at heap` where it is created, or `copy x at heap`]
+// error 71: `t` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 73: this value lives in region `r`, so it can't leave the region [write `at heap` where it is created, or `copy x at heap`]
+// error 76: this value lives in region `r`, but the place that takes it over doesn't [write `copy x at heap`, or create it with `at heap`]
+// error 79: this value lives in region `r`, so it can't move to another task [write `copy x at heap` to take a copy]
+// error 82: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+// error 83: this returns a view of this value, which ends with the function [return a value of its own, for example with `copy`]
+// error 85: `xs` is changed while a view of `xs` is still in use [use the view before this, or `copy` what you still need]
+// error 88: `xs` is changed while a view of `xs[i]` is still in use [use the view before this, or `copy` what you still need]
+// error 92: `a` is moved while a view of `a` is still in use [use the view before this, or `copy` what you still need]
+// error 96: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 99: `t` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 102: `d.title` is changed while a view of `d` is still in use [use the view before this, or `copy` what you still need]
+// error 106: `d` would be changed through two paths at once [use one after the other, or a method that does both, such as `swap`]
+// error 111: `own` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 117: `d` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
+
+//// promises
+import core.mem
+type Doc { title: String, pages: Vec[String], n: i32 } can Copy
+view type Lexer { src: str, pos: usize }
+view type Last { s: str }
+ability Sink { put(edit self, s: str) }
+Last can Sink { put(edit self, s: str) { self.s = s } } // ✗
+type Temp { name: String }
+Temp can Drop { drop(move self) {} }
+take(move d: Doc): bool = true
+fill2(edit l: Lexer, s: String) { l.src = s.as_str() }
+user(f: (str) -> ()) { let s = String.from("a")
+    f(s) }
+user2(d: Doc, f: (Doc) -> String): String = f(d)
+
+s1() { var l = Lexer("", 0)
+    { let s = String.from("a")
+        fill2(edit l, s) } // ✗
+    print(l.src) }
+s2() { var last: str = ""
+    user(s => { last = s }) // ✗
+    print(last) }
+s3(d: Doc): String = user2(d, x => x.title) // ✗
+s4(d: Doc, e: Doc): String = user2(d, x => e.title) // ✗
+s5(): (Doc) -> String = x => x.title // ✗
+s6(d: Doc) { scope { let t = spawn d.title // ✗
+        print(t.join()) } }
+s7(move d: Doc, k: i32) { when k { 0 if take(move d) -> {}
+        _ -> print(d.n) } } // ✗
+s8(edit v: Vec[i32]) { v.as_slice().sort() } // ✗
+s9(xs: [i32]) { var s = xs[1..]
+    s[0] = 1 } // ✗
+s10(xs: Vec[String]) { var o = 1
+    xs.get(0).take() } // ✗
+s11(move t: Temp): String { let n = t.name
+    let m = move t.name // ✗
+    m }
+s12() { let Temp(name) = Temp(String.new())
+    let x = move name } // ✗
+s13(f: (edit Lexer, str) -> ()) { var l = Lexer("", 0)
+    { let s = String.from("a")
+        f(edit l, s) } // ✗
+    print(l.src) }
+s14(xs: Vec[String]): String? = xs.reduce((a, b) => String.from(a)) // ✗
+s15() { var last: str = ""
+    let add = (x: str) => { last = x }
+    let g = (y: str) => add(y)
+    { let s = String.from("a")
+        g(s) } // ✗
+    print(last) }
+s16() { var f = (d: Doc) => d.title // ✗
+    f(Doc(String.new(), Vec.new(), 1)) }
+s17(xs: [Doc]) { let f = (d: Doc) => d.title
+    let n = xs.map(f).count()
+    let ok = xs[0].n
+    print(n) }
+s18(edit d: Doc) { d.title.as_str().trim()
+    if d.pages.first() is Some(p) { print(p) }
+    d.n = 1 }
+sort_ok(edit v: Vec[i32]) { v[1..].sort()
+    let s = v[..<2]
+    print(s.len) }
+guard_ok(move o: String?): String = when move o { Some(s) if s.len > 3 -> s, Some(s) -> s, None -> String.new() }
+guard_moves(move o: String?): usize = when move o { Some(s) if eat(move s) -> 1, _ -> 0 } // ✗
+eat(move s: String): bool = true
+// error 6: this keeps a view of `s` in `self`, which `Sink` doesn't announce [keep a `copy`, or take the value with `move` in the ability]
+// error 17: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 20: this closure keeps a view of its parameter, which may end with the call [keep a `copy`]
+// error 22: this closure returns a view of its parameter, which ends with the call [return a `copy`, or do the work inside the closure]
+// error 23: this closure returns a view of its parameter, which ends with the call [return a `copy`, or do the work inside the closure]
+// error 24: this closure returns a view of its parameter, which ends with the call [return a `copy`, or do the work inside the closure]
+// error 25: the result of a task must be a value of its own, but this belongs to someone else [return a `copy`]
+// error 28: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 29: this value is reached through a view that is only for reading [change the data through its owner, or pass it on with `edit`]
+// error 31: `s[0]` is reached through a view that is only for reading [change the data through its owner, or pass it on with `edit`]
+// error 33: this value is reached through a view that is only for reading [change the data through its owner, or pass it on with `edit`]
+// error 35: this can't be moved out, because `Temp` cleans up after itself (`Drop`) [write `copy` to take a copy]
+// error 38: `name` belongs to someone else, so it can't be moved [write `copy` to take a copy]
+// error 41: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 43: this closure must return one of its parameters, not a new value [use `fold` to build up a new value]
+// error 48: `s` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 50: this closure returns a view of its parameter, which ends with the call [return a `copy`, or do the work inside the closure]
+// error 63: `s` belongs to someone else, so it can't be moved [write `copy` to take a copy]
+
+//// stored_closures
+type Doc { title: String, n: i32 } can Copy
+type Button { click: escaping () -> i32 }
+esc1(move d: Doc): () -> i32 { print(d.n)
+    () => d.n }
+esc2(move d: Doc): Button { let b = Button(click: () => d.n)
+    print(d.n) // ✗
+    b }
+esc3(d: Doc): Button = Button(click: () => d.n) // ✗
+esc4(d: Doc): () -> i32 = () => d.n
+esc5(): () -> i32 { let d = Doc(String.new(), 1)
+    let f = esc4(d) // ✗
+    f }
+esc6(): () -> i32 { var n = 0
+    () => { n += 1
+        n } }
+esc7(k: i32): (i32) -> (i32) -> i32 = x => y => x + y + k
+esc8(edit d: Doc): Button { let t = copy d.title
+    Button(click: () => i32(t.len.truncate[i32]())) }
+esc9(edit fs: Vec[Doc]) { let g = fs.map(d => copy d).collect()
+    fs.clear()
+    print(g.len) }
+esc10(xs: [Doc]): i32 { let t = xs.map(d => d.n).sum()
+    var ns = xs.each().map(d => d.title.as_str()).filter(s => s.len > 1)
+    t + ns.count().truncate[i32]() }
+// error 6: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 8: a stored closure can only use data that it owns
+// error 11: this returns a view of `d`, which ends with the function [return a value of its own, for example with `copy`]
+
+//// generics_and_control_flow
+import core.mem
+import std.sync.Mutex
+type Doc { title: String, n: i32 } can Copy
+view type Pair2 { a: str, b: str }
+view type Tok = W(str) | E
+ability Store { save(edit self, move s: String); peek(self): str from self }
+type Mem { items: Vec[String] }
+Mem can Store { save(edit self, move s: String) { self.items.push(move s) }
+    peek(self): str = self.items[0] }
+generic[S: Store](edit s: S) { let p = s.peek()
+    s.save(String.new()) // ✗
+    print(p) }
+generic_ok[S: Store](edit s: S) { print(s.peek())
+    s.save(String.new()) }
+hold[T](edit v: Vec[T], move x: T) { v.push(move x) }
+hold_str() { var v = Vec[str].new()
+    { let s = String.from("a")
+        hold(edit v, s) } // ✗
+    print(v.len) }
+same[T](x: T): T = x
+use_same(): str { let s = String.from("a")
+    same(s.as_str()) } // ✗
+use_same2(s: str): str = same(s)
+use_same3(d: Doc): Doc = same(d)
+use_same4(): Doc { let d = Doc(String.new(), 1)
+    same(d) } // ✗
+pair_of(a: str, b: str): Pair2 = Pair2(a, b)
+pairs(): usize { let a = String.from("x")
+    var p = pair_of(a, "")
+    { let b = String.from("y")
+        p = pair_of(a, b) } // ✗
+    p.a.len }
+array_of(edit d: Doc) { let ts = [d.title.as_str(), "x"]
+    d.title.clear() // ✗
+    print(ts[1]) }
+when_view(edit d: Doc, c: bool) { let t = when c { true -> d.title.as_str(), false -> "none" }
+    d.n = 2
+    d.title.clear() // ✗
+    print(t) }
+nested_loop(edit vs: Vec[Vec[i32]]) { for row in vs { for x in row { if x > 1 { vs.clear() } } } } // ✗
+retry(move d: Doc): Doc { var cur = move d
+    repeat { let next = step(move cur)
+        if next.n > 3 { return next }
+        cur = move next } }
+retry_bad(move d: Doc): Doc { var cur = move d
+    repeat { let next = step(move cur) // ✗
+        if next.n > 3 { return next } } }
+step(move d: Doc): Doc = d
+tuple_parts() { let t = (String.from("a"), String.from("b"))
+    let (a, b) = move t
+    print(a)
+    print(t.1) } // ✗
+mutex(m: Mutex[Vec[String]], s: String) { m.with(edit v => v.push(copy s))
+    m.with(edit v => v.push(s)) } // ✗
+raw(p: *var i32) { trust "caller" { *p = 1 } }
+swap_same(edit d: Doc) { mem.swap(edit d.title, edit d.title) } // ✗
+arg_order(edit v: Vec[usize]) { v.push(v.len)
+    v.insert(0, v[v.len - 1]) }
+chain(edit v: Vec[String]) { let n = v.first().unwrap().len
+    v.push(String.new())
+    print(n) }
+chain_bad(edit v: Vec[String]) { let f = v.first().unwrap()
+    v.push(String.new()) // ✗
+    print(f) }
+unset(out x: i32, c: bool) { if c { x = 1 } } // ✗
+unset_read(out x: i32) { print(x) // ✗
+    x = 1 }
+cond_move(move d: Doc, c: bool) { var e = Doc(String.new(), 1)
+    if c { e = move d }
+    print(e.n)
+    print(d.n) } // ✗
+labeled(edit v: Vec[String]) { outer: for i in 0..<3 { let s = String.new()
+        for j in 0..<3 { if j == 1 { v.push(move s)
+                continue outer } } } }
+labeled_bad(edit v: Vec[String]) { let s = String.new()
+    outer: for i in 0..<3 { for j in 0..<3 { if j == 1 { v.push(move s) // ✗
+                continue outer } } } }
+// error 11: `s` is changed while a view of `s` is still in use [use the view before this, or `copy` what you still need]
+// error 18: a `Vec[str]` can't keep views of other data [store values that own their data, such as `String`]
+// error 22: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+// error 26: this returns a view of `d`, which ends with the function [return a value of its own, for example with `copy`]
+// error 31: `b` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 34: `d.title` is changed while a view of `d.title` is still in use [use the view before this, or `copy` what you still need]
+// error 38: `d.title` is changed while a view of `d.title` is still in use [use the view before this, or `copy` what you still need]
+// error 40: `vs` is changed while a view of `vs` is still in use [use the view before this, or `copy` what you still need]
+// error 46: `cur` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
+// error 52: `t` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 54: this value belongs to someone else, so it can't be kept here [write `copy s` to take a copy]
+// error 56: `d.title` would be changed through two paths at once [use one after the other, or a method that does both, such as `swap`]
+// error 63: `v` is changed while a view of `v` is still in use [use the view before this, or `copy` what you still need]
+// error 65: `x` is an `out` parameter, but not every path gives it a value
+// error 66: `x` has no value yet [an `out` parameter must be set first]
+// error 71: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
+// error 76: `s` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]

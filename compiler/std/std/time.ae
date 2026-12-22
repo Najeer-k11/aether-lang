@@ -1,0 +1,18 @@
+// Literals: `5.s`, `200.ms`, `10.us`, `1.ns`.
+type Duration can Eq, Ord, Hash, Debug, Display, Add, Sub, Trivial
+Duration has {
+    as_millis(self): u64
+    as_secs_f64(self): f64
+}
+
+type Instant can Eq, Ord, Debug, Trivial
+Instant has {
+    now(): Instant uses nondet
+    elapsed(self): Duration uses nondet
+}
+
+// Errors that can say "this took too long".
+export ability TimeLimit { timed_out(): Self }
+
+sleep(duration: Duration) uses suspend
+with_timeout[T, E: TimeLimit](limit: Duration, f: () -> T ! E): T ! E uses suspend

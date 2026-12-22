@@ -1,0 +1,774 @@
+// Programs that must be rejected, each with the exact messages.
+// Set UPDATE=1 to rewrite the messages after reviewing them.
+
+//// ability_type
+f(v: Display) { }
+// error 1: `Display` is an ability, not a type [write `any Display`, or a type parameter `[T: Display]`]
+
+//// alias_cycle
+type A = B
+type B = A
+// error 1: `A` is defined in terms of itself
+
+//// arg
+f(x: i32) { }
+main() { f("a") }
+// error 2: expected `i32`, found `str`
+
+//// array_mix
+main() { let a = [1, "b"]
+ print(a.len) }
+// error 1: these values must have the same type: `integer` before, `str` here
+
+//// arrlen
+f(a: [i32; 3]) { }
+main() { f([1, 2]) }
+// error 2: expected `[i32; 3]`, found `[i32; 2]`
+
+//// bound
+type P { x: i32 }
+big[T: Ord](a: T): T = a
+main() { big(P(1)) }
+// error 3: `P` doesn't have the ability `Ord` [add `can Ord` to the declaration of `P`]
+
+//// bound_body
+big[T](a: T, b: T): bool = a < b
+// error 1: `T` doesn't have the ability `Ord` [add the bound: `[T: Ord]`]
+
+//// branches
+main() { let x = if true { 1 } else { "a" }
+ print(x) }
+// error 1: these values must have the same type: `integer` before, `str` here
+
+//// break_out
+main() { break }
+// error 1: `break` isn't inside a loop of this function, closure or task
+
+//// closure_n
+f(g: (i32) -> i32): i32 = g(1)
+main() { print(f((x, y) => x)) }
+// error 2: this closure must take 1 parameter, but it takes 2
+
+//// closure_ty
+f(g: (i32) -> i32): i32 = g(1)
+main() { print(f(x => "a")) }
+// error 2: expected `i32`, found `str`
+
+//// cmp_mixed
+f(a: i32, b: f64): bool = a < b
+// error 1: `<` can't combine `i32` and `f64` [convert one of them, as in `i32(...)`]
+
+//// cond
+main() { if 1 { } }
+// error 1: expected `bool`, found `integer`
+
+//// conform
+type A { a: i32 }
+A can Display { }
+// error 2: `A can Display` is missing `fmt`
+
+//// conform_sig
+type A { a: i32 }
+A can Eq { eq(self, other: i32): bool = true }
+// error 2: the parameter `other` must be `A` here, found `i32`
+
+//// const_cycle
+const A = B
+const B = A
+// error 1: the value of `A` depends on itself
+
+//// derive_bad
+type B { b: i32 }
+type A { a: B } can Eq
+// error 2: `A` can't derive `Eq`, because `B` doesn't have it
+
+//// display
+type P { x: i32 }
+main() { let p = P(1)
+ print("{p}") }
+// error 3: `P` doesn't have the ability `Display` [write `P can Display { ... }`, or print it with `{x:?}` if it can Debug]
+
+//// dup_def
+f() { }
+f() { }
+// error 2: `f` is defined twice in this module
+
+//// dup_impl
+type A { a: i32 } can Eq
+A can Eq { eq(self, other: A): bool = true }
+// error 2: `A` already has the ability `Eq`
+
+//// edit_extra
+f(x: i32) { }
+main() { var a = 1i32
+ f(edit a) }
+// error 3: `x` isn't changed by this call [remove `edit`]
+
+//// edit_missing
+f(edit x: i32) { x = 1 }
+main() { var a = 1i32
+ f(a) }
+// error 3: `x` is changed by this call [write `edit` before the argument]
+
+//// extra_arg
+f(x: i32) { }
+main() { f(1, 2) }
+// error 2: `f` takes 1 argument, found 2
+
+//// extra_member
+type A { a: i32 }
+A can Display { fmt(self, edit w: Formatter) = w.write("a")
+ foo(self) { } }
+// error 3: the ability `Display` has no function `foo` [put it in `A has { ... }`]
+
+//// for_int
+main() { for i in 10 { print(i) } }
+// error 1: `for` can't go through a value of type `integer` [write a range, as in `0..<n`]
+
+//// generic_args
+f(v: Vec) { }
+// error 1: `Vec` takes 1 type argument, found 0
+
+//// idx_neg
+f(xs: [i32]): i32 = xs[-1]
+// error 1: `-1` doesn't fit in `usize`, which holds 0..=18446744073709551615
+
+//// import
+import std.foo
+main() { }
+// error 1: `std` has no public item named `foo`
+
+//// index
+f(xs: [i32], i: i64): i32 = xs[i]
+// error 1: an index must be a `usize`, found `i64` [convert it with `usize(...)`]
+
+//// infer
+main() { let v = Vec.new() }
+// error 1: the type of this can't be inferred [write the type, as in `Vec[u8].new()` or `let x: T = ...`]
+
+//// label
+f(x: i32, by k: i32) { }
+main() { f(1, 2) }
+// error 2: this argument needs its label [write `by: ...`]
+
+//// lambda_break
+main() { repeat { let f = () => { break }
+ f() } }
+// error 1: `break` isn't inside a loop of this function, closure or task
+
+//// let_else
+main() { let Some(x) = Some(1) else { print("a") }
+ print(x) }
+// error 1: this `else` block must leave the function or loop [end it with `return`, `fail`, `break` or `continue`]
+
+//// lit_neg
+main() { let x: u8 = -1
+ print(x) }
+// error 1: `-1` doesn't fit in `u8`, which holds 0..=255
+
+//// lit_range
+main() { let x: u8 = 300
+ print(x) }
+// error 1: `300` doesn't fit in `u8`, which holds 0..=255
+
+//// mismatch
+f(): i32 = "a"
+// error 1: expected `i32`, found `str`
+
+//// missing_arg
+f(x: i32, y: i32) { }
+main() { f(1) }
+// error 2: `f` also needs a value for `y`
+
+//// mixed
+f(a: i32, b: u32): i32 = a + b
+// error 1: `+` can't combine `i32` and `u32` [convert one of them, as in `i32(...)`]
+
+//// move_missing
+f(move s: String) { }
+main() { let s = String.new()
+ f(s) }
+// error 3: this takes over `s` [write `move s`, or `copy s` to keep it]
+
+//// mut
+main() { let x = 1
+ x = 2 }
+// error 2: `x` can't be changed [declare it with `var` to change it]
+
+//// mut_method
+main() { let v = Vec[i32].new()
+ v.push(1) }
+// error 2: `v` can't be changed [declare it with `var` to change it]
+
+//// narrow
+f(x: i64): i32 = x
+// error 1: expected `i32`, found `i64` [convert it with `i32(...)`, which traps if the value doesn't fit]
+
+//// neg_unsigned
+f(x: u32): u32 = -x
+// error 1: `u32` has no negative values
+
+//// no_field
+type P { width: i32 }
+f(p: P): i32 = p.widht
+// error 2: `P` has no field `widht` [did you mean `width`?]
+
+//// no_method
+main() { "a".trimm() }
+// error 1: `str` has no method `trimm` [did you mean `trim`?]
+
+//// no_value
+f(): i32 { let x = 1 }
+// error 1: this body must end with a value of type `i32` [the last expression of a block is its value]
+
+//// nonexh
+type S = A | B | C
+f(s: S): i32 = when s { A -> 1
+ B -> 2 }
+// error 2: this `when` doesn't cover every case: `C` is missing [add an arm `C -> ...`, or `else -> ...` for everything else]
+
+//// nonexh_int
+f(x: u8): i32 = when x { 0..=100 -> 1
+ 102..=255 -> 2 }
+// error 1: this `when` doesn't cover every case: `101` is missing [add an arm `101 -> ...`, or `else -> ...` for everything else]
+
+//// nonexh_nested
+type S = A(bool) | B(i32?)
+f(s: S): i32 = when s { A(true) -> 1
+ B(Some(_)) -> 2
+ A(false) -> 1 }
+// error 2: this `when` doesn't cover every case: `B(None)` is missing [add an arm `B(None) -> ...`, or `else -> ...` for everything else]
+
+//// nonexh_slice
+f(x: [i32]): i32 = when x { [] -> 1
+ [a, b, ..] -> a }
+// error 1: this `when` doesn't cover every case: `[_]` is missing [add an arm `[_] -> ...`, or `else -> ...` for everything else]
+
+//// nonexh_str
+f(x: str): i32 = when x { "a" -> 1 }
+// error 1: this `when` doesn't cover every case: `_` is missing [add an arm `_ -> ...`, or `else -> ...` for everything else]
+
+//// opt
+f(x: i32?): i32 = x + 1
+// error 1: `+` can't combine `i32?` and `integer` [the value may be `None`; take it out first, as in `value else 0`]
+
+//// opt_field
+type P { a: i32 }
+f(p: P?): i32 = p.a
+// error 2: `P?` has no field `a` [the value may be `None`; use `?.a` or take the `P` out first]
+
+//// opt_ret
+f(x: i32): i32? = x
+// error 1: expected `i32?`, found `i32` [wrap the value in `Some(...)`]
+
+//// or_names
+type S = A(i32) | B(i32) | C
+f(s: S): i32 = when s { A(x) | C -> 1
+ B(y) -> y }
+// error 2: every alternative of a pattern must bind the same names
+
+//// param_ro
+f(x: i32) { x = 1 }
+// error 1: `x` can't be changed [declare the parameter with `edit` to change it]
+
+//// pat_count
+type S = A(i32, i32) | B
+f(s: S): i32 = when s { A(x) -> x
+ B -> 0 }
+// error 2: `A` has 2 fields, but this pattern has 1 [add `..` to ignore the others]
+
+//// pat_dup
+f(t: (i32, i32)): i32 { let (a, a) = t
+ a }
+// error 1: `a` is bound twice in this pattern
+
+//// private
+main() { let v = Vec[i32](1)
+ print(v.data) }
+// error 1: `Vec` can't be built here, because its field `data` is private [use one of its functions, such as `Vec.new(...)`]
+// error 2: the field `data` of `Vec[i32]` is private
+
+//// raw
+f(p: *var i32): i32 = *p
+// error 1: reading a raw pointer is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+
+//// rec_infer
+f(n: i64) = f(n - 1)
+// error 1: `f` calls itself, so its type can't be inferred [write the result type, as in `f(n: i64): i64`, and the error type if it can fail]
+
+//// refined
+f(p: u8 in 0..=100) { }
+main() { f(101) }
+// error 2: `101` doesn't fit in `u8 in 0..=100`, which holds 0..=100
+
+//// refutable
+main() { let Some(x) = Some(1)
+ print(x) }
+// error 1: this pattern doesn't match every value, for example `None` [add `else { ... }` for the other cases]
+
+//// region_ptr
+type N { a: i32 }
+f(n: ^N) { n.a = 1 }
+// error 2: data behind a `^` pointer can't be changed [put a `RegionCell` in the part that has to change]
+
+//// ret_missing
+f(x: i32): i32 { if x > 0 { return 1 } }
+// error 1: expected `i32`, found `()`
+
+//// self_type
+type A { a: A }
+// error 1: `A` contains itself, so it would be infinitely large [put the inner value behind `Own[...]`, `^` or a `Vec[...]`]
+
+//// static_mut
+static var X: i32 = 0
+main() { X = 1 }
+// error 2: using a `static var` is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+
+//// str_plus
+f(a: str, b: str): str = a + b
+// error 1: text can't be joined with `+` [use `"{a}{b}"`, or `push_str` on a `String`]
+
+//// string_lit
+type A { a: String }
+main() { let a = A("x")
+ print(a.a) }
+// error 2: expected an owned `String`, found a string literal, which is a `str` [write `String.from("...")`]
+
+//// super
+type A { a: i32 } can Ord
+// error 1: `A can Ord` also needs `A can Eq` [add `Eq` to the list after `can`]
+
+//// trust_call
+import core.ptr
+f(): *var i32 = ptr.from_address(1)
+// error 2: calling `from_address` is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+
+//// try_infallible
+f(): i32 ! ParseError { try parse[i32]("1") }
+main() { try f() }
+// error 2: this function doesn't say that it can fail with `ParseError` [add `! ParseError` after its result type, or handle the error with `catch`]
+
+//// type_as_val
+main() { let a = i32
+ print(a) }
+// error 1: this is a type, but a value is needed here
+
+//// typo
+main() { let count = 1
+ print(coutn) }
+// error 2: unknown name `coutn` [did you mean `count`?]
+
+//// undef
+main() { print(foo) }
+// error 1: unknown name `foo`
+
+//// unhandled
+f() ! ParseError { fail ParseError }
+main() { f() }
+// error 2: this can fail with `ParseError`, and the error isn't handled [use `try` to pass the error on, `else` for a fallback, or `catch { ... }`]
+
+//// unhandled_let
+f(): i32 ! ParseError { fail ParseError }
+main() { let x = f()
+ print(x) }
+// error 2: this can fail with `ParseError`, and the error isn't handled [use `try` to pass the error on, `else` for a fallback, or `catch { ... }`]
+
+//// unk_type
+f(v: Strng) { }
+// error 1: unknown name `Strng` [did you mean `String`?]
+
+//// unreach
+f(x: bool): i32 = when x { true -> 1
+ false -> 2
+ _ -> 3 }
+// error 3: this case can never be reached, because earlier ones cover it
+
+//// unused
+main() { 1 + 2 }
+// error 1: this value isn't used
+
+//// variant_typo
+type S = Circle | Square
+f(s: S): i32 = when s { Circel -> 1
+ Square -> 2 }
+// error 2: `S` has no variant `Circel` [did you mean `Circle`?]
+
+//// view_field
+type A { a: str }
+// error 1: a field can't hold a view (`str`) [store a `String`, or declare a `view type`, which can't outlive what it looks at]
+
+//// wrong_err
+type E = | E
+f(): i32 ! E { try parse[i32]("1") }
+// error 2: this can fail with `ParseError`, but the function only allows `E` [add the error type to the signature, or convert it with `catch`]
+
+//// element_later
+main() { var v = Vec.new()
+ v.push(1u16)
+ let n: str = v[0]
+ print(n) }
+// error 3: expected `str`, found `u16`
+
+//// undeclared_parameter
+type Pair[A] { a: A }
+Pair[A] has { get(self): i32 = 1 }
+// error 2: unknown name `A` [if `A` is a type parameter, declare it first: `[A] Pair[A] has ...` or `f[A](...)`]
+
+//// constructor_label
+type P { x: i32, y: i32 }
+main() { let p = P(x: 1, z: 2) }
+// error 2: missing fields of `P`: `y`
+// error 2: `P` has no field `z`
+
+//// closure_error
+f() ! ParseError { try parse[i32]("1") else 0 }
+main() { let g = () => try parse[i32]("1")
+ print(g()) }
+// error 1: `else` needs an optional value or one that can fail, found `i32`
+// error 3: this can fail with `ParseError`, and the error isn't handled [use `try` to pass the error on, `else` for a fallback, or `catch { ... }`]
+
+//// spread_edit
+type P { x: i32 }
+main() { let p = P(1)
+ p.x += 1 }
+// error 3: `p` can't be changed [declare it with `var` to change it]
+
+//// scope_ends
+main() { if true { let a = 1 }
+ print(a) }
+// error 2: unknown name `a`
+
+//// is_binding_or
+f(x: i32?): i32 { if x is Some(n) or true { n } else { 0 } }
+// error 1: unknown name `n`
+
+//// for_edit_let
+main() { let v = [1, 2]
+ for edit x in v { x += 1 } }
+// error 2: `v` can't be changed [declare it with `var` to change it]
+
+//// ability_missing_type_argument
+f(v: any Vec) { }
+// error 1: `Vec` isn't an ability
+
+//// ability_bound_multi
+f[T: Display](x: T) { }
+type P { a: i32 }
+main() { f(Some(P(1))) }
+// error 3: `P?` doesn't have the ability `Display`
+
+//// any_missing
+type P { a: i32 }
+f(x: any Display) { }
+main() { f(P(1)) }
+// error 3: expected `any Display`, found `P`
+
+//// array_index_type
+main() { let a = [1, 2]
+ print(a["x"]) }
+// error 2: an index must be a `usize`, found `str` [convert it with `usize(...)`]
+
+//// array_len_const
+const N: usize = 3
+f(a: [i32; N]) { }
+main() { f([1, 2]) }
+// error 3: expected `[i32; 3]`, found `[i32; 2]`
+
+//// assign_type
+main() { var x = 1i32
+ x = "a" }
+// error 2: expected `i32`, found `str`
+
+//// assoc_type
+ability It { type Item
+ one(self): Item }
+type P { a: i32 }
+P can It { type Item = i32
+ one(self): i32 = 1 }
+main() { let s: str = P(1).one() }
+// error 6: expected `str`, found `i32`
+
+//// bool_arith
+f(a: bool): bool = a + a
+// error 1: `bool` doesn't have the ability `Add`
+
+//// bool_from_int
+f(x: i32): bool = bool(x)
+// error 1: `bool` can't be used like a function
+
+//// bound_construct
+type W[T: Ord] { a: T }
+type P { b: i32 }
+main() { let w = W(P(1)) }
+// error 3: `P` doesn't have the ability `Ord` [add `can Ord` to the declaration of `P`]
+
+//// break_value_for
+main() { for i in 0..<3 { break i } }
+// error 1: only a `repeat` loop can end with a value
+
+//// capture_edit
+main() { let n = 1
+ let f = () => { n += 1 }
+ f() }
+// error 2: `n` can't be changed [declare it with `var` to change it]
+
+//// closure_called_wrong
+main() { let f = (x: i32) => x
+ print(f("a")) }
+// error 2: expected `i32`, found `str`
+
+//// closure_capture_type
+main() { let s = "a"
+ let f = (x: i32) => x + s
+ f(1) }
+// error 2: `+` can't combine `i32` and `str`
+
+//// compound_type
+main() { var x = 1i32
+ x += 1.5 }
+// error 2: `+` can't combine `i32` and `float`
+
+//// comptime_param
+type R[T, comptime N: usize] { a: [T; N] }
+main() { let r = R[i32, 2]([1, 2, 3]) }
+// error 2: expected `[i32; 2]`, found `[i32; 3]`
+
+//// const_assign
+const N: i32 = 1
+main() { N = 2 }
+// error 2: `N` can't be changed [use an `Atomic` or a `Mutex` for shared data that changes]
+
+//// const_type
+const N: i32 = "a"
+// error 1: expected `i32`, found `str`
+
+//// default_type
+type P { a: i32 = "x" }
+// error 1: expected `i32`, found `str`
+
+//// distinct_assign
+type M = distinct f64
+main() { let m: M = 1.0 }
+// error 2: expected `M`, found `float` [write `M(...)`]
+
+//// distinct_mix
+type M = distinct f64
+type S = distinct f64
+f(a: M, b: S): M = a + b
+// error 3: `+` can't combine `M` and `S`
+
+//// edit_param_let
+inc(edit x: i32) { x += 1 }
+f(p: i32) { inc(edit p) }
+// error 2: `p` can't be changed [declare the parameter with `edit` to change it]
+
+//// edit_type_exact
+inc(edit x: i64) { x += 1 }
+main() { var a = 1i32
+ inc(edit a) }
+// error 3: expected a variable of type `i64`, found `i32` [a call that changes a number needs exactly this type]
+
+//// err_catch_nonexh
+type E = | X | Y
+f() ! E { fail X }
+main() { f() catch { X -> { } } }
+// error 3: this `catch` doesn't cover every case: `Y` is missing [add an arm `Y -> ...`, or `else -> ...` for everything else]
+
+//// err_union_fits
+type E = | X
+type F = | Y
+f() ! E { fail X }
+g() ! F { fail Y }
+h() ! E { try f()
+ try g() }
+// error 6: this can fail with `F`, but the function only allows `E` [add the error type to the signature, or convert it with `catch`]
+
+//// field_assign_type
+type P { a: i32 }
+main() { var p = P(1)
+ p.a = "x" }
+// error 3: expected `i32`, found `str`
+
+//// float_match
+f(x: f64): i32 = when x { 1.0 -> 1 }
+// error 1: this `when` doesn't cover every case: `_` is missing [add an arm `_ -> ...`, or `else -> ...` for everything else]
+
+//// fn_generic_mismatch
+same[T](a: T, b: T) { }
+main() { same(1u8, "a") }
+// error 2: expected `u8`, found `str`
+
+//// generic_param_use
+f[T](x: T): i32 = x.len
+// error 1: `T` has no field `len`
+
+//// generic_ret
+id[T](x: T): T = 1
+// error 1: expected `T`, found `integer`
+
+//// if_noelse_value
+f(x: bool): i32 { if x { 1 } }
+// error 1: expected `i32`, found `()`
+// error 1: this value isn't used
+
+//// loop_break_types
+main() { let x = repeat { if true { break 1 }
+ break "a" } 
+ print(x) }
+// error 2: these values must have the same type: `integer` before, `str` here
+
+//// main_try
+main() { try parse[i32]("1") }
+// error 1: this function doesn't say that it can fail with `ParseError` [add `! ParseError` after its result type, or handle the error with `catch`]
+
+//// method_as_static
+type P { a: i32 }
+P has { get(self): i32 = 1 }
+main() { P.get() }
+// error 3: `get` also needs a value for `self`
+
+//// missing_assoc
+ability It { type Item
+ one(self): Item }
+type P { a: i32 }
+P can It { one(self): i32 = 1 }
+// error 4: `P can It` is missing `type Item`
+// error 4: `one` must return `P.Item` here, found `i32`
+
+//// mut_through_let_vec
+type P { v: Vec[i32] }
+f(p: P) { p.v.push(1) }
+// error 2: `p` can't be changed [declare the parameter with `edit` to change it]
+
+//// nested_opt
+f(x: i32??): i32 = when x { Some(Some(n)) -> n
+ None -> 0 }
+// error 1: this `when` doesn't cover every case: `Some(None)` is missing [add an arm `Some(None) -> ...`, or `else -> ...` for everything else]
+
+//// not_int
+f(a: i32): bool = not a
+// error 1: expected `bool`, found `i32`
+
+//// option_payload
+f(): i32? = Some("a")
+// error 1: expected `i32`, found `str`
+
+//// param_default_type
+f(a: i32 = "x") { }
+// error 1: expected `i32`, found `str`
+
+//// pattern_type
+f(x: i32): i32 = when x { "a" -> 1
+ _ -> 2 }
+// error 1: a value of type `i32` can't be compared with `str`
+
+//// pattern_variant_other
+type S = A | B
+type T = C | D
+f(x: S): i32 = when x { C -> 1
+ _ -> 2 }
+// error 3: `S` has no variant `C`
+
+//// pipe
+f(x: i32): i32 = x
+main() { "a" |> f }
+// error 2: expected `i32`, found `str`
+
+//// range_mix
+main() { for i in 0..<"a" { } }
+// error 1: the ends of this range have different types, `integer` and `str`
+
+//// recursive_alias
+type A = [A]
+// error 1: `A` is defined in terms of itself
+
+//// region_name
+main() { let a = String.new() at nowhere }
+// error 1: there is no region named `nowhere` here
+
+//// ret_view_string
+f(): String = "a{1}"
+g(s: String): str = s
+main() { let a: i32 = f() }
+// error 3: expected `i32`, found `String`
+
+//// return_none
+f(): i32 { return }
+// error 1: `return` needs a value of type `i32` here
+
+//// return_type
+f(): i32 { return "a" }
+// error 1: expected `i32`, found `str`
+
+//// shift
+f(a: f32): f32 = a << 1
+// error 1: `f32` doesn't have the ability `Integer`
+
+//// slice_owned
+f(x: Vec[i32]) { }
+main() { f([1, 2][0..<1]) }
+// error 2: expected `Vec[i32]`, found `[_]`
+
+//// spawn_bad
+main() { let t = spawn 1
+ let s: str = t.join() }
+// error 2: expected `str`, found `integer`
+
+//// static_as_method
+type P { a: i32 }
+P has { make(): P = P(1) }
+main() { P(1).make() }
+// error 3: `P` has no method `make` [it has no `self`, so it belongs to the type: `P.make(...)`]
+
+//// string_to_int
+f(x: str): i32 = i32(x)
+// error 1: `str` can't be converted to `i32`
+
+//// tuple_field
+main() { let t = (1, 2)
+ print(t.2) }
+// error 2: `(_, _)` has no field `2`
+
+//// type_param_bound_type
+type W[T: Ord] { a: T }
+type P { b: i32 }
+f(w: W[P]) { }
+// error 3: `W` needs a type with the ability `Ord`, but `P` doesn't have it
+
+//// value_param
+type R[N: usize] { a: i32 }
+// error 1: `usize` isn't an ability [a parameter that stands for a value is written `[comptime N: usize]`]
+
+//// vec_elem
+main() { var v = Vec.from([1, 2])
+ v.push("a") }
+// error 2: expected `integer`, found `str`
+
+//// void_value
+f() { }
+main() { let x: i32 = f() }
+// error 2: expected `i32`, found `()`
+
+//// when_types
+f(x: bool): i32 = when x { true -> 1
+ false -> "a" }
+// error 2: expected `i32`, found `str`
+
+//// wrong_self
+type P { a: i32 }
+P has { get(self): i32 = self.b }
+// error 2: `P` has no field `b`
+
+//// wrong_variant_payload
+type S = | A(i32)
+main() { let s = S.A("x") }
+// error 2: expected `i32`, found `str`
+
+//// yield_outside
+main() { yield 1 }
+// error 1: `yield` is only allowed in a `subscript`
+// error 1: expected `()`, found `integer`
+
+//// builtin_name
+f16(x: i32): i32 = x
+// error 1: `f16` is the name of a built-in type

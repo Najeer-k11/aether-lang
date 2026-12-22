@@ -1,0 +1,18 @@
+import std.io
+
+type Mode = Read | Write | Append | ReadWrite can Eq, Debug, Trivial
+
+type File
+File can Drop
+File can io.Reader, io.Writer
+File has {
+    open(path: str, mode: Mode): File ! io.Error uses io
+    create(path: str): File ! io.Error uses io
+}
+
+read(path: str): Vec[u8] ! io.Error uses io
+read_text(path: str): String ! io.Error uses io
+write(path: str, data: [u8]) ! io.Error uses io
+write_atomic(path: str, data: [u8]) ! io.Error uses io
+remove(path: str) ! io.Error uses io
+exists(path: str): bool uses io

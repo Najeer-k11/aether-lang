@@ -1,0 +1,5 @@
+size_of[T](): usize
+align_of[T](): usize
+take[T: Default](edit place: T): T
+swap[T](edit a: T, edit b: T)
+replace[T](edit place: T, move value: T): T

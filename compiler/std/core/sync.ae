@@ -1,0 +1,23 @@
+type MemoryOrder = Relaxed | Acquire | Release | AcqRel | SeqCst can Eq, Debug, Trivial
+
+type Atomic[T]
+[T: Trivial] Atomic[T] has {
+    new(value: T): Atomic[T]
+    load(self, order: MemoryOrder): T
+    store(self, value: T, order: MemoryOrder)
+    swap(self, value: T, order: MemoryOrder): T
+    compare_exchange(self, expected: T, desired: T, order: MemoryOrder): T ! T
+}
+[T: Integer] Atomic[T] has {
+    fetch_add(self, value: T, order: MemoryOrder): T
+    fetch_sub(self, value: T, order: MemoryOrder): T
+}
+
+// Single producer, single consumer, no locks.
+type SpscRing[T, comptime N: usize]
+[T, comptime N: usize] SpscRing[T, N] has {
+    new(): SpscRing[T, N]
+    push_or_drop(self, move value: T)
+    pop(self): T?
+    is_empty(self): bool
+}

@@ -1,0 +1,37 @@
+type Expr =
+    | Num(i64)
+    | Neg(^Expr)
+    | Add(^Expr, ^Expr)
+    | Mul(^Expr, ^Expr)
+
+eval(e: Expr): i64 = when e {
+    Num(n)              -> n
+    Neg(inner)          -> -eval(inner)
+    Add(a, b)           -> eval(a) + eval(b)
+    Mul(Num(0), _)      -> 0
+    Mul(a, b)           -> eval(a) * eval(b)
+}
+
+// Range coverage is checked, so no `else` is needed.
+grade(score: u8 in 0..=100): char = when score {
+    90..=100 -> 'A'
+    75..=89  -> 'B'
+    50..=74  -> 'C'
+    0..=49   -> 'F'
+}
+
+describe(xs: [i32]): String = when xs {
+    []                -> String.from("empty")
+    [one]             -> "just {one}"
+    [first, .., last] if first == last -> "starts and ends with {first}"
+    [first, ..rest]   -> "{first}, then {rest.len} more"
+}
+
+main() {
+    region ast {
+        let e = ^Add(^Num(2), ^Mul(^Num(3), ^Neg(^Num(4))))
+        print(eval(e))
+    }
+    print(grade(81))
+    print(describe([1, 2, 3]))
+}

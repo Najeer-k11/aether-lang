@@ -1,0 +1,38 @@
+import std.sync.Mutex
+import std.task.Channel
+
+is_prime(n: u64): bool {
+    if n < 2 { return false }
+    var d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+main() {
+    // Data parallelism: each iteration writes only its own slot, which the compiler checks.
+    var flags = Vec[bool].filled(false, len: 100_000)
+    par for i in 0..<flags.len { flags[i] = is_prime(u64(i)) }
+    print("primes: {flags.count(f => f)}")
+
+    // Tasks and a channel. The scope waits for all of them.
+    let results = Mutex.new(Vec[u64].new())
+    let (tx, rx) = Channel[u64].bounded(64)
+    scope {
+        spawn {
+            for n in 1..=100 { tx.send(n) else { break } }
+            tx.close()
+        }
+        for _ in 0..<4 {
+            spawn {
+                while rx.recv() is Some(n) {
+                    let square = n * n
+                    results.with(edit list => list.push(square))
+                }
+            }
+        }
+    }
+    print("sum of squares: {results.with(list => list.sum())}")
+}

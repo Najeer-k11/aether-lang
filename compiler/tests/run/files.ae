@@ -1,0 +1,42 @@
+//// lines and buffers
+import std.{env, fs, io}
+import std.io.{BufReader, BufWriter}
+save(path: str, rows: [String]) ! io.Error {
+    var w = BufWriter.new(try fs.File.create(path))
+    for r in rows { try w.write_fmt("{r}\n") }
+    try w.flush()
+}
+load(path: str): Vec[String] ! io.Error {
+    var out_lines = Vec[String].new()
+    var r = BufReader.new(try fs.File.open(path, Read))
+    for line in r.lines() { let l = try line
+        if l.starts_with("#") { continue }
+        out_lines.push(String.from(l.trim())) }
+    out_lines
+}
+main() ! io.Error {
+    let path = env.args().nth(1) else "missing"
+    try save(path, [String.from("# comment"), String.from("  one "), String.from("two")])
+    print("{try load(path):?}")
+    try fs.write_atomic(path, "all new".bytes())
+    print(try fs.read_text(path))
+    try fs.remove(path)
+    print(fs.exists(path))
+    print(try fs.read_text(path))
+}
+//> ["one", "two"]
+//> all new
+//> false
+//? 1
+//// a buffer is written when its owner goes
+import std.{env, fs, io}
+import std.io.BufWriter
+save(path: str) ! io.Error { var w = BufWriter.new(try fs.File.create(path))
+    try w.write_fmt("kept") }
+main() ! io.Error {
+    let path = env.args().nth(1) else "missing"
+    try save(path)
+    print(try fs.read_text(path))
+    try fs.remove(path)
+}
+//> kept

@@ -1,0 +1,162 @@
+//! Front end of the AETHER compiler: source text → tokens → lossless syntax
+//! tree → names and types → control-flow graphs → ownership.
+
+pub mod ast;
+pub mod build;
+pub mod check;
+pub mod exhaust;
+pub mod facts;
+pub mod infer;
+pub mod interp;
+pub mod items;
+pub mod lexer;
+pub mod lower;
+pub mod mir;
+pub mod native;
+pub mod natives;
+pub mod ownership;
+pub mod parser;
+pub mod program;
+pub mod show;
+pub mod syntax;
+pub mod types;
+pub mod value;
+
+pub use parser::{Parse, parse};
+
+use check::LocalInfo;
+use syntax::Diagnostic;
+
+/// The result of checking one package.
+pub struct Analysis {
+    /// Errors with the index of the file they are in
+    pub errors: Vec<(usize, Diagnostic)>,
+    /// Whether the types are right, so that ownership was checked too
+    pub well_typed: bool,
+    /// Every variable with its type, by file
+    pub locals: Vec<(usize, LocalInfo)>,
+}
+
+/// Parses and checks modules that belong together. Each source comes with
+/// its dotted module path. Types are only checked if everything parses.
+pub fn analyze(sources: &[(String, &str)]) -> Analysis {
+    // The checker follows the structure of the code recursively. With this
+    // stack it can do so for everything that `MAX_DEPTH` lets through.
+    with_stack(|| analyze_here(sources, None).0)
+}
+
+/// Like `analyze`, and also returns the control-flow graph of every
+/// function as text.
+pub fn mir(sources: &[(String, &str)]) -> (Analysis, String) {
+    with_stack(|| {
+        let mut code = ownership::Code::default();
+        let (analysis, program) = analyze_here(sources, Some(&mut code));
+        let mut out = String::new();
+        if let Some(p) = program {
+            let mut fns: Vec<_> = code.fns.iter().collect();
+            fns.sort_by_key(|(f, _)| **f);
+            for (f, body) in fns {
+                out += &format!("{}\n{}", p.func(*f).sig.name, body.dump());
+            }
+        }
+        (analysis, out)
+    })
+}
+
+/// Runs the function `main` if the program has no errors. Returns the exit
+/// status as well.
+pub fn run(sources: &[(String, &str)], args: Vec<String>, options: interp::Options) -> (Analysis, Option<interp::Outcome>) {
+    with_stack(move || {
+        let mut code = ownership::Code::default();
+        let (analysis, program) = analyze_here(sources, Some(&mut code));
+        let outcome = match program {
+            Some(p) if analysis.errors.is_empty() => Some(interp::run(p, code, args, options)),
+            _ => None,
+        };
+        (analysis, outcome)
+    })
+}
+
+/// Turns a program without errors into C code. `files` are the names that
+/// messages of the program use for its files. What can't be compiled yet is
+/// reported like any other error.
+pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option<String>) {
+    with_stack(|| {
+        let mut code = ownership::Code::default();
+        let (mut analysis, program) = analyze_here(sources, Some(&mut code));
+        let Some(p) = program.filter(|_| analysis.errors.is_empty()) else { return (analysis, None) };
+        let places: Vec<native::Source> = (sources.iter().zip(files))
+            .map(|((module, text), file)| native::Source { module: p.module_ids[module.as_str()], file: file.clone(), text })
+            .collect();
+        let modules: Vec<types::ModId> = places.iter().map(|s| s.module).collect();
+        match native::generate(p, code, &places) {
+            Ok(c) => (analysis, Some(c)),
+            Err(problems) => {
+                for p in problems {
+                    let file = modules.iter().position(|m| *m == p.module).unwrap_or(0);
+                    let d = Diagnostic { start: p.span.start, end: p.span.end, message: p.message, help: None, notes: Vec::new() };
+                    analysis.errors.push((file, d));
+                }
+                (analysis, None)
+            }
+        }
+    })
+}
+
+fn with_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, f);
+        match worker.expect("the system can start a thread").join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// How many levels of syntax may be inside each other. Each term of a long
+/// sum is one level.
+const MAX_DEPTH: usize = 4000;
+
+/// Finds the start of code that is nested deeper than `MAX_DEPTH`.
+fn too_deep(tree: &syntax::Tree) -> Option<u32> {
+    let mut found = None;
+    tree.walk(|depth, e| {
+        if let syntax::Element::Token(t) = e
+            && depth > MAX_DEPTH
+            && found.is_none()
+        {
+            found = Some(tree.tokens[t as usize].start);
+        }
+    });
+    found
+}
+
+fn analyze_here(sources: &[(String, &str)], code: Option<&mut ownership::Code>) -> (Analysis, Option<program::Program>) {
+    let parsed: Vec<Parse> = sources.iter().map(|(_, src)| parse(src)).collect();
+    let mut errors: Vec<(usize, Diagnostic)> = Vec::new();
+    for (i, p) in parsed.iter().enumerate() {
+        errors.extend(p.errors.iter().map(|e| (i, e.clone())));
+        if let Some(start) = too_deep(&p.tree) {
+            let message = "this expression is too long to check".to_string();
+            let help = Some("split it up with `let`".to_string());
+            errors.push((i, Diagnostic { start, end: start, message, help, notes: Vec::new() }));
+        }
+    }
+    if !errors.is_empty() {
+        return (Analysis { errors, well_typed: false, locals: Vec::new() }, None);
+    }
+    let modules = sources.iter().zip(&parsed).map(|((path, src), p)| (path.clone(), lower::lower(src, &p.tree)));
+    let (mut program, ids) = program::Program::load(modules.collect());
+    let locals = check::check(&mut program, &ids);
+    // Ownership only makes sense for a program whose types are right.
+    let well_typed = program.errors.is_empty();
+    if well_typed {
+        ownership::check(&mut program, &ids, code);
+    }
+    let file = |m: types::ModId| ids.iter().position(|i| *i == m);
+    // A library module can only be at fault through a bug in its interface.
+    errors = program.errors.iter().map(|(m, e)| (file(*m).unwrap_or(0), e.clone())).collect();
+    errors.sort_by_key(|(i, e)| (*i, e.start));
+    let locals = locals.into_iter().filter_map(|l| Some((file(l.module)?, l))).collect();
+    (Analysis { errors, well_typed, locals }, Some(program))
+}

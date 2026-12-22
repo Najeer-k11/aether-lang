@@ -1,0 +1,1685 @@
+// The part of every AETHER program that is always the same. `aetherc build`
+// puts it in front of the C code that it generates.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#define AE_COLD __attribute__((cold, noinline))
+#define AE_LIKELY(x) __builtin_expect(!!(x), 1)
+#define AE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+typedef struct {} ae_unit;
+typedef struct { void* ptr; size_t len; } ae_slice;
+// `Vec`, `String` and `Format`. Without a capacity, the data belongs to
+// someone else.
+typedef struct { size_t len; void* data; size_t cap; } ae_vec;
+typedef struct { void* ptr; uint32_t type; } ae_any;
+// From `lo` up to, but not including, `hi`
+typedef struct { i128 lo, hi; bool has_lo, has_hi; } ae_range;
+typedef struct { uint32_t index, generation; } ae_handle;
+
+// ---- Output and stopping --------------------------------------------------
+
+static struct { char* data; size_t len, cap; bool lines; } ae_out;
+// `out` parameters of the next call that have no old value to clean up
+static uint64_t ae_without;
+
+static void ae_write_all(int fd, const char* p, size_t n) {
+    while (n > 0) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return; // a closed pipe isn't the program's fault
+        p += k;
+        n -= (size_t)k;
+    }
+}
+
+static void ae_flush(void) {
+    ae_write_all(1, ae_out.data, ae_out.len);
+    ae_out.len = 0;
+}
+
+AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(const char* at, const char* message, ...) {
+    ae_flush();
+    fputs("stopped: ", stderr);
+    va_list list;
+    va_start(list, message);
+    vfprintf(stderr, message, list);
+    va_end(list);
+    fprintf(stderr, "\n  at %s\n", at);
+    fflush(stderr);
+    _exit(101);
+}
+
+static void* ae_alloc(size_t n) {
+    void* p = malloc(n ? n : 1);
+    if (AE_UNLIKELY(!p)) ae_trap("memory", "there is no memory for %zu bytes", n);
+    return p;
+}
+
+static void* ae_zeroed(size_t n) {
+    void* p = calloc(1, n ? n : 1);
+    if (AE_UNLIKELY(!p)) ae_trap("memory", "there is no memory for %zu bytes", n);
+    return p;
+}
+
+static void* ae_box(const void* value, size_t n) {
+    void* p = ae_alloc(n);
+    memcpy(p, value, n);
+    return p;
+}
+
+// ---- Vectors and text -----------------------------------------------------
+
+AE_COLD static void ae_grow(ae_vec* v, size_t more, size_t size) {
+    size_t need = v->len + more, cap = v->cap * 2 < 4 ? 4 : v->cap * 2;
+    if (size == 1 && cap < 16) cap = 16;
+    if (cap < need) cap = need;
+    size_t bytes;
+    if (need < more || __builtin_mul_overflow(cap, size, &bytes)) ae_trap("memory", "there is no memory for %zu elements", need);
+    void* data = v->cap ? realloc(v->data, bytes ? bytes : 1) : malloc(bytes ? bytes : 1);
+    if (!data) ae_trap("memory", "there is no memory for %zu elements", cap);
+    if (!v->cap && v->len) memcpy(data, v->data, v->len * size);
+    v->data = data;
+    v->cap = cap;
+}
+
+static inline void ae_reserve(ae_vec* v, size_t more, size_t size) {
+    if (AE_UNLIKELY(v->cap - v->len < more || v->cap == 0)) {
+        if (more) ae_grow(v, more, size);
+    }
+}
+
+static inline void ae_free_vec(ae_vec* v) {
+    if (v->cap) free(v->data);
+}
+
+static inline void ae_put(ae_vec* b, const void* p, size_t n) {
+    ae_reserve(b, n, 1);
+    if (n) memcpy((char*)b->data + b->len, p, n);
+    b->len += n;
+}
+
+static inline void ae_put_byte(ae_vec* b, char c) {
+    ae_reserve(b, 1, 1);
+    ((char*)b->data)[b->len++] = c;
+}
+
+static inline ae_slice ae_text(const ae_vec* v) { return (ae_slice){v->data, v->len}; }
+
+static ae_vec ae_owned_text(ae_slice s) {
+    ae_vec v = {0};
+    ae_put(&v, s.ptr, s.len);
+    return v;
+}
+
+static void ae_print(ae_slice s) {
+    if (ae_out.len + s.len + 1 > ae_out.cap) {
+        ae_flush();
+        if (s.len + 1 > ae_out.cap) {
+            ae_out.cap = s.len + 1 < 1 << 16 ? 1 << 16 : s.len + 1;
+            free(ae_out.data);
+            ae_out.data = ae_alloc(ae_out.cap);
+        }
+    }
+    if (s.len) memcpy(ae_out.data + ae_out.len, s.ptr, s.len);
+    ae_out.len += s.len;
+    ae_out.data[ae_out.len++] = '\n';
+    if (ae_out.lines) ae_flush();
+}
+
+static void ae_print_error(ae_slice s) {
+    ae_vec b = {0};
+    ae_put(&b, s.ptr, s.len);
+    ae_put_byte(&b, '\n');
+    ae_flush();
+    ae_write_all(2, b.data, b.len);
+    ae_free_vec(&b);
+}
+
+static inline bool ae_same(ae_slice a, ae_slice b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+static inline int ae_order(ae_slice a, ae_slice b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int o = n ? memcmp(a.ptr, b.ptr, n) : 0;
+    return o ? (o < 0 ? -1 : 1) : (a.len > b.len) - (a.len < b.len);
+}
+
+// ---- Positions ------------------------------------------------------------
+
+AE_COLD __attribute__((noreturn)) static void ae_bad_index(int64_t i, size_t len, const char* at) {
+    ae_trap(at, "index %ld is out of bounds: the length is %zu", (long)i, len);
+}
+
+static inline size_t ae_at(uint64_t i, size_t len, const char* at) {
+    if (AE_UNLIKELY(i >= len)) {
+        if ((int64_t)i < 0) ae_trap(at, "index %lu is out of bounds: the length is %zu", (unsigned long)i, len);
+        ae_bad_index((int64_t)i, len, at);
+    }
+    return i;
+}
+
+static inline size_t ae_at_wide(i128 i, size_t len, const char* at) {
+    if (AE_UNLIKELY(i < 0 || i >= (i128)len)) ae_bad_index((int64_t)i, len, at);
+    return (size_t)i;
+}
+
+static inline size_t ae_at_signed(int64_t i, size_t len, const char* at) {
+    if (AE_UNLIKELY(i < 0 || (size_t)i >= len)) ae_bad_index(i, len, at);
+    return (size_t)i;
+}
+
+// Elements from `from` up to `to`, which are positions that are checked here.
+static inline ae_slice ae_cut(ae_slice s, i128 from, i128 to, size_t size, const char* at) {
+    if (AE_UNLIKELY(from < 0 || to > (i128)s.len))
+        ae_trap(at, "position %ld is out of bounds: the length is %zu", (long)(from < 0 ? from : to), s.len);
+    if (AE_UNLIKELY(from > to)) ae_trap(at, "the range starts at %ld but ends at %ld", (long)from, (long)to);
+    return (ae_slice){(char*)s.ptr + (size_t)from * size, (size_t)(to - from)};
+}
+
+// Text can only be cut between characters.
+static inline ae_slice ae_cut_text(ae_slice s, i128 from, i128 to, const char* at) {
+    ae_slice part = ae_cut(s, from, to, 1, at);
+    const unsigned char* p = s.ptr;
+    size_t ends[2] = {(size_t)from, (size_t)to};
+    for (int i = 0; i < 2; i++)
+        if (AE_UNLIKELY(ends[i] < s.len && (p[ends[i]] & 0xC0) == 0x80))
+            ae_trap(at, "position %zu is inside a character", ends[i]);
+    return part;
+}
+
+static inline void* ae_not_null(void* p, const char* at) {
+    if (AE_UNLIKELY(!p)) ae_trap(at, "this pointer is `null`");
+    return p;
+}
+
+// ---- Numbers --------------------------------------------------------------
+
+static char* ae_number(char* end, u128 n, bool negative) {
+    *--end = 0;
+    do {
+        *--end = (char)('0' + (int)(n % 10));
+        n /= 10;
+    } while (n);
+    if (negative) *--end = '-';
+    return end;
+}
+
+typedef struct { char text[48]; } ae_digits;
+static const char* ae_signed(ae_digits* d, i128 n) { return ae_number(d->text + 48, n < 0 ? -(u128)n : (u128)n, n < 0); }
+static const char* ae_unsigned(ae_digits* d, u128 n) { return ae_number(d->text + 48, n, false); }
+#define AE_SHOW(n, is_signed) ((is_signed) ? ae_signed(&(ae_digits){}, (i128)(n)) : ae_unsigned(&(ae_digits){}, (u128)(n)))
+
+AE_COLD __attribute__((noreturn)) static void ae_overflow(
+    i128 x, const char* op, i128 y, bool is_signed, const char* type, const char* at) {
+    ae_trap(at, "%s %s %s doesn't fit in `%s`", AE_SHOW(x, is_signed), op, AE_SHOW(y, is_signed), type);
+}
+
+AE_COLD __attribute__((noreturn)) static void ae_by_zero(i128 x, const char* op, bool is_signed, const char* at) {
+    ae_trap(at, "%s %s 0 divides by zero", AE_SHOW(x, is_signed), op);
+}
+
+AE_COLD __attribute__((noreturn)) static void ae_far_shift(
+    i128 x, const char* op, i128 y, bool is_signed, int width, const char* type, const char* at) {
+    ae_trap(at, "%s %s %s shifts by more than the %d bits of `%s`", AE_SHOW(x, is_signed), op, AE_SHOW(y, true), width, type);
+}
+
+static void ae_put_int(ae_vec* b, i128 n) {
+    ae_digits d;
+    const char* s;
+    if (n >= INT64_MIN && n <= INT64_MAX) {
+        // The common case, without 128-bit divisions
+        char* end = d.text + 48;
+        uint64_t left = n < 0 ? -(uint64_t)(int64_t)n : (uint64_t)n;
+        do {
+            *--end = (char)('0' + left % 10);
+            left /= 10;
+        } while (left);
+        if (n < 0) *--end = '-';
+        ae_put(b, end, (size_t)(d.text + 48 - end));
+        return;
+    }
+    s = ae_signed(&d, n);
+    ae_put(b, s, strlen(s));
+}
+
+static void ae_put_big(ae_vec* b, u128 n) {
+    ae_digits d;
+    const char* s = ae_unsigned(&d, n);
+    ae_put(b, s, strlen(s));
+}
+
+static void ae_put_base(ae_vec* b, u128 n, unsigned base, bool upper) {
+    char text[129], *end = text + 129;
+    do {
+        unsigned d = (unsigned)(n % base);
+        *--end = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+        n /= base;
+    } while (n);
+    ae_put(b, end, (size_t)(text + 129 - end));
+}
+
+// The fewest digits that read back as the same number: `0.d1d2d3... * 10^e`
+static int ae_shortest(double x, bool narrow, char* digits, int* e) {
+    char s[40];
+    int least = narrow ? 6 : 15, most = narrow ? 9 : 17;
+    for (int p = least; p <= most; p++) {
+        snprintf(s, sizeof s, "%.*e", p - 1, x);
+        if (p == most || (narrow ? strtof(s, 0) == (float)x : strtod(s, 0) == x)) break;
+    }
+    int n = 0;
+    char* c = s;
+    for (; *c && *c != 'e'; c++)
+        if (*c >= '0' && *c <= '9') digits[n++] = *c;
+    *e = atoi(c + 1) + 1;
+    while (n > 1 && digits[n - 1] == '0') n--;
+    return n;
+}
+
+// `mode` is 0 for `{x}`, 1 for `{x:?}` and 2 for `{x:e}`.
+static void ae_put_float(ae_vec* b, double x, bool narrow, int mode) {
+    if (isnan(x)) { ae_put(b, "NaN", 3); return; }
+    if (signbit(x)) { ae_put_byte(b, '-'); x = -x; }
+    if (isinf(x)) { ae_put(b, "inf", 3); return; }
+    char digits[40] = "0";
+    int e = 1, n = 1;
+    if (x != 0) n = ae_shortest(x, narrow, digits, &e);
+    if (mode == 2 || (mode == 1 && x != 0 && (x >= 1e16 || x < 1e-4))) {
+        ae_put_byte(b, digits[0]);
+        if (n > 1) { ae_put_byte(b, '.'); ae_put(b, digits + 1, (size_t)n - 1); }
+        ae_put_byte(b, 'e');
+        ae_put_int(b, e - 1);
+        return;
+    }
+    if (e <= 0) {
+        ae_put(b, "0.", 2);
+        for (int i = e; i < 0; i++) ae_put_byte(b, '0');
+        ae_put(b, digits, (size_t)n);
+        return;
+    }
+    for (int i = 0; i < e; i++) ae_put_byte(b, i < n ? digits[i] : '0');
+    if (n > e) { ae_put_byte(b, '.'); ae_put(b, digits + e, (size_t)(n - e)); }
+    else if (mode == 1) ae_put(b, ".0", 2);
+}
+
+static void ae_put_fixed(ae_vec* b, double x, int precision) {
+    if (isnan(x)) { ae_put(b, "NaN", 3); return; }
+    if (isinf(x)) { ae_put(b, x < 0 ? "-inf" : "inf", x < 0 ? 4 : 3); return; }
+    int n = snprintf(0, 0, "%.*f", precision, x);
+    ae_reserve(b, (size_t)n + 1, 1);
+    snprintf((char*)b->data + b->len, (size_t)n + 1, "%.*f", precision, x);
+    b->len += (size_t)n;
+}
+
+static void ae_put_duration(ae_vec* b, int64_t n) {
+    uint64_t size = n < 0 ? -(uint64_t)n : (uint64_t)n;
+    const char* unit = size >= 1000000000 ? "s" : size >= 1000000 ? "ms" : size >= 1000 ? "us" : "ns";
+    double by = size >= 1000000000 ? 1e9 : size >= 1000000 ? 1e6 : size >= 1000 ? 1e3 : 1;
+    ae_put_float(b, (double)n / by, false, 0);
+    ae_put(b, unit, strlen(unit));
+}
+
+// ---- Characters -----------------------------------------------------------
+
+static inline int ae_encode(uint32_t c, char* out) {
+    if (c < 0x80) { out[0] = (char)c; return 1; }
+    if (c < 0x800) { out[0] = (char)(0xC0 | c >> 6); out[1] = (char)(0x80 | (c & 63)); return 2; }
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | c >> 12); out[1] = (char)(0x80 | (c >> 6 & 63)); out[2] = (char)(0x80 | (c & 63));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | c >> 18); out[1] = (char)(0x80 | (c >> 12 & 63));
+    out[2] = (char)(0x80 | (c >> 6 & 63)); out[3] = (char)(0x80 | (c & 63));
+    return 4;
+}
+
+// Text is always valid, so this only has to tell the lengths apart.
+static inline uint32_t ae_decode(const unsigned char* p, size_t* i) {
+    uint32_t c = p[*i];
+    if (c < 0x80) { *i += 1; return c; }
+    if (c < 0xE0) { c = (c & 31) << 6 | (p[*i + 1] & 63); *i += 2; return c; }
+    if (c < 0xF0) { c = (c & 15) << 12 | (uint32_t)(p[*i + 1] & 63) << 6 | (p[*i + 2] & 63); *i += 3; return c; }
+    c = (c & 7) << 18 | (uint32_t)(p[*i + 1] & 63) << 12 | (uint32_t)(p[*i + 2] & 63) << 6 | (p[*i + 3] & 63);
+    *i += 4;
+    return c;
+}
+
+static inline void ae_put_char(ae_vec* b, uint32_t c) {
+    char s[4];
+    ae_put(b, s, (size_t)ae_encode(c, s));
+}
+
+static size_t ae_count_chars(ae_slice s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.len; i++) n += (((const char*)s.ptr)[i] & 0xC0) != 0x80;
+    return n;
+}
+
+// The length of the longest valid start of some bytes. `*skip` is how many
+// bytes after it form one broken character.
+static size_t ae_valid(const unsigned char* p, size_t n, size_t* skip) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned c = p[i];
+        if (c < 0x80) { i++; continue; }
+        int more = c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0;
+        unsigned lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+        int k = 0;
+        for (; k < more && i + 1 + (size_t)k < n; k++) {
+            unsigned d = p[i + 1 + (size_t)k];
+            if (d < lo || d > hi) break;
+            lo = 0x80;
+            hi = 0xBF;
+        }
+        if (more == 0 || k < more) { *skip = (size_t)k + 1; return i; }
+        i += (size_t)more + 1;
+    }
+    *skip = 0;
+    return n;
+}
+
+static bool ae_is_text(ae_slice s) {
+    size_t skip;
+    ae_valid(s.ptr, s.len, &skip);
+    return skip == 0;
+}
+
+static ae_vec ae_lossy(ae_slice s) {
+    ae_vec out = {0};
+    const unsigned char* p = s.ptr;
+    size_t n = s.len;
+    while (n > 0) {
+        size_t skip, good = ae_valid(p, n, &skip);
+        ae_put(&out, p, good);
+        if (skip) ae_put(&out, "\xEF\xBF\xBD", 3);
+        p += good + skip;
+        n -= good + skip;
+    }
+    return out;
+}
+
+static inline bool ae_is_space(uint32_t c) {
+    return (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+// Whether a character is in one of some ranges, which are in order
+static bool ae_in_ranges(uint32_t c, const uint32_t (*ranges)[2], size_t n) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c < ranges[mid][0]) hi = mid;
+        else if (c > ranges[mid][1]) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+// Upper or lower case: `table` has the characters that change, in order,
+// each with up to three new ones.
+static ae_vec ae_change_case(ae_slice s, const uint32_t (*table)[4], size_t n) {
+    ae_vec out = {0};
+    for (size_t i = 0; i < s.len;) {
+        uint32_t c = ae_decode(s.ptr, &i);
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (table[mid][0] < c) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n && table[lo][0] == c) {
+            for (int k = 1; k < 4 && table[lo][k]; k++) ae_put_char(&out, table[lo][k]);
+        } else {
+            ae_put_char(&out, c);
+        }
+    }
+    return out;
+}
+
+static void ae_put_escaped(ae_vec* b, uint32_t c, uint32_t quote, bool (*hidden)(uint32_t)) {
+    char s[16];
+    if (c == '\n') ae_put(b, "\\n", 2);
+    else if (c == '\t') ae_put(b, "\\t", 2);
+    else if (c == '\r') ae_put(b, "\\r", 2);
+    else if (c == 0) ae_put(b, "\\0", 2);
+    else if (c == '\\' || c == quote) { ae_put_byte(b, '\\'); ae_put_byte(b, (char)c); }
+    else if (c < 32 || (c >= 127 && hidden(c))) ae_put(b, s, (size_t)snprintf(s, sizeof s, "\\u{%x}", c));
+    else ae_put_char(b, c);
+}
+
+static void ae_put_quoted(ae_vec* b, ae_slice s, bool (*hidden)(uint32_t)) {
+    ae_put_byte(b, '"');
+    for (size_t i = 0; i < s.len;) ae_put_escaped(b, ae_decode(s.ptr, &i), '"', hidden);
+    ae_put_byte(b, '"');
+}
+
+// What `{x:...}` adds to the text from `start` on
+static void ae_pad(ae_vec* b, size_t start, uint32_t fill, char align, size_t width, bool plus, bool zero, bool number) {
+    char* text = (char*)b->data + start;
+    size_t len = b->len - start;
+    if (plus && number && (len == 0 || text[0] != '-')) {
+        ae_reserve(b, 1, 1);
+        text = (char*)b->data + start;
+        memmove(text + 1, text, len);
+        text[0] = '+';
+        b->len++;
+        len++;
+    }
+    size_t chars = ae_count_chars((ae_slice){text, len});
+    if (chars >= width) return;
+    size_t missing = width - chars, before = 0, at = 0;
+    if (zero && number) {
+        fill = '0';
+        before = missing;
+        at = len && (text[0] == '-' || text[0] == '+');
+    } else {
+        before = align == '<' ? 0 : align == '>' ? missing : missing / 2;
+    }
+    char one[4];
+    size_t size = (size_t)ae_encode(fill, one);
+    ae_reserve(b, missing * size, 1);
+    text = (char*)b->data + start;
+    memmove(text + at + before * size, text + at, len - at);
+    for (size_t i = 0; i < before; i++) memcpy(text + at + i * size, one, size);
+    char* end = text + len + before * size;
+    for (size_t i = 0; i < missing - before; i++) memcpy(end + i * size, one, size);
+    b->len += missing * size;
+}
+
+static void ae_shorten(ae_vec* b, size_t start, size_t chars) {
+    for (size_t i = start; i < b->len;) {
+        if (chars-- == 0) { b->len = i; return; }
+        ae_decode(b->data, &i);
+    }
+}
+
+// ---- Searching in text ----------------------------------------------------
+
+#define AE_NONE ((size_t)-1)
+
+static size_t ae_find(ae_slice s, ae_slice part, size_t from) {
+    if (part.len == 0) return from <= s.len ? from : AE_NONE;
+    if (from >= s.len) return AE_NONE;
+    char* found = memmem((char*)s.ptr + from, s.len - from, part.ptr, part.len);
+    return found ? (size_t)(found - (char*)s.ptr) : AE_NONE;
+}
+
+static inline ae_slice ae_part(ae_slice s, size_t from, size_t to) { return (ae_slice){(char*)s.ptr + from, to - from}; }
+
+static bool ae_starts(ae_slice s, ae_slice part) { return s.len >= part.len && ae_same(ae_part(s, 0, part.len), part); }
+static bool ae_ends(ae_slice s, ae_slice part) { return s.len >= part.len && ae_same(ae_part(s, s.len - part.len, s.len), part); }
+
+static ae_slice ae_trim(ae_slice s, bool start, bool end) {
+    const unsigned char* p = s.ptr;
+    size_t from = 0, to = s.len;
+    while (start && from < to) {
+        size_t next = from;
+        if (!ae_is_space(ae_decode(p, &next))) break;
+        from = next;
+    }
+    while (end && from < to) {
+        size_t last = to - 1;
+        while (last > from && (p[last] & 0xC0) == 0x80) last--;
+        size_t next = last;
+        if (!ae_is_space(ae_decode(p, &next))) break;
+        to = last;
+    }
+    return ae_part(s, from, to);
+}
+
+static bool ae_same_ignoring_case(ae_slice a, ae_slice b) {
+    if (a.len != b.len) return false;
+    for (size_t i = 0; i < a.len; i++) {
+        char x = ((char*)a.ptr)[i], y = ((char*)b.ptr)[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return false;
+    }
+    return true;
+}
+
+static bool ae_parse_int(ae_slice s, bool is_signed, u128 most, u128 least, i128* out) {
+    const char* p = s.ptr;
+    size_t i = 0;
+    bool negative = is_signed && s.len > 0 && p[0] == '-';
+    if (!is_signed && s.len > 0 && p[0] == '-') {
+        // Only zero is the same with a sign.
+        for (i = 1; i < s.len; i++) if (p[i] != '0') return false;
+        *out = 0;
+        return s.len > 1;
+    }
+    i = negative;
+    if (i >= s.len) return false;
+    u128 n = 0, limit = negative ? least : most;
+    for (; i < s.len; i++) {
+        if (p[i] < '0' || p[i] > '9') return false;
+        unsigned d = (unsigned)(p[i] - '0');
+        if (n > (limit - d) / 10 || limit < d) return false;
+        n = n * 10 + d;
+    }
+    *out = negative ? (i128)-n : (i128)n;
+    return true;
+}
+
+static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
+    if (s.len == 0) return false;
+    char small[64], *text = s.len < 64 ? small : ae_alloc(s.len + 1), *end;
+    memcpy(text, s.ptr, s.len);
+    text[s.len] = 0;
+    // Only what the language itself would accept, not all that `strtod` does
+    bool ok = text[0] != '+', digits = false;
+    char* word = text + (text[0] == '-');
+    if (!strcasecmp(word, "inf") || !strcasecmp(word, "infinity") || !strcasecmp(word, "nan")) digits = true;
+    else for (char* c = word; *c; c++) {
+        if (*c >= '0' && *c <= '9') digits = true;
+        else if (!(*c == '.' || *c == 'e' || *c == 'E' || ((*c == '-' || *c == '+') && c > word && (c[-1] == 'e' || c[-1] == 'E')))) ok = false;
+    }
+    *out = narrow ? strtof(text, &end) : strtod(text, &end);
+    ok = ok && digits && *end == 0 && end != text;
+    if (s.len >= 64) free(text);
+    return ok;
+}
+
+// ---- Regions --------------------------------------------------------------
+
+typedef struct ae_chunk { struct ae_chunk* next; size_t used, size; } ae_chunk;
+typedef struct ae_late { struct ae_late* next; void (*drop)(void*); } ae_late;
+typedef struct ae_region { ae_chunk* chunks; ae_late* late; } ae_region;
+
+AE_COLD static void ae_more_region(ae_region* r, size_t n) {
+    size_t size = r->chunks ? r->chunks->size * 2 : 4096;
+    if (size > 1 << 20) size = 1 << 20;
+    if (size < n + 64) size = n + 64;
+    ae_chunk* c = ae_alloc(size);
+    *c = (ae_chunk){r->chunks, (sizeof(ae_chunk) + 15) & ~(size_t)15, size};
+    r->chunks = c;
+}
+
+// Without a region, the memory stays for as long as the program runs.
+static inline void* ae_region_alloc(ae_region* r, size_t n) {
+    if (!r) return ae_alloc(n);
+    n = (n + 15) & ~(size_t)15;
+    if (AE_UNLIKELY(!r->chunks || r->chunks->size - r->chunks->used < n)) ae_more_region(r, n);
+    void* p = (char*)r->chunks + r->chunks->used;
+    r->chunks->used += n;
+    return p;
+}
+
+// Like `ae_region_alloc`, for a value that has to be cleaned up
+static void* ae_region_alloc_late(ae_region* r, size_t n, void (*drop)(void*)) {
+    if (!r) return ae_alloc(n);
+    ae_late* late = ae_region_alloc(r, 16 + n);
+    late->next = r->late;
+    late->drop = drop;
+    r->late = late;
+    return (char*)late + 16;
+}
+
+static void ae_region_end(ae_region* r) {
+    // The last value goes first.
+    while (r->late) {
+        ae_late* late = r->late;
+        r->late = late->next;
+        late->drop((char*)late + 16);
+    }
+    while (r->chunks) {
+        ae_chunk* next = r->chunks->next;
+        free(r->chunks);
+        r->chunks = next;
+    }
+}
+
+// ---- Function values and generators ---------------------------------------
+
+// `views`: what the function returns still belongs to someone else.
+typedef struct ae_env { size_t count; void (*drop)(struct ae_env*); bool views; } ae_env;
+typedef struct { void* code; ae_env* env; } ae_fn;
+
+// For functions that return views but keep nothing. It is never freed.
+static ae_env ae_only_views = {SIZE_MAX / 2, 0, true};
+
+static inline bool ae_views(ae_fn f) { return f.env && f.env->views; }
+
+static inline ae_fn ae_keep_fn(ae_fn f) {
+    if (f.env) f.env->count++;
+    return f;
+}
+
+static inline void ae_drop_fn(ae_fn* f) {
+    if (f->env && --f->env->count == 0) {
+        if (f->env->drop) f->env->drop(f->env);
+        free(f->env);
+    }
+}
+
+// `next` stores the next item, or returns false when there is none.
+// If a generator passes on the elements of a sequence, `kind` tells where
+// they come from.
+enum { AE_NEW, AE_SAME, AE_SECOND, AE_ZIP };
+typedef struct ae_gen {
+    size_t count;
+    bool (*next)(struct ae_gen*, void*);
+    void (*end)(struct ae_gen*);
+    struct ae_gen* from;
+    uint8_t kind;
+    uint8_t edits; // which sides of `zip` can be changed
+    bool done, owned;
+} ae_gen;
+
+static void* ae_new_gen(size_t size, bool (*next)(ae_gen*, void*), void (*end)(ae_gen*), bool owned) {
+    ae_gen* g = ae_zeroed(size);
+    *g = (ae_gen){.count = 1, .next = next, .end = end, .owned = owned};
+    return g;
+}
+
+static inline bool ae_next(ae_gen* g, void* out) {
+    if (g->done) return false;
+    if (g->next(g, out)) return true;
+    g->done = true;
+    return false;
+}
+
+static inline ae_gen* ae_keep_gen(ae_gen* g) {
+    if (g) g->count++;
+    return g;
+}
+
+static inline void ae_drop_gen(ae_gen** at) {
+    ae_gen* g = *at;
+    if (g && --g->count == 0) {
+        if (g->end) g->end(g);
+        free(g);
+    }
+}
+
+typedef struct { ae_gen head; ae_slice part[2]; size_t size[2], i; } ae_zip;
+
+static ae_gen* ae_new_zip(ae_slice a, ae_slice b, size_t m, size_t n, bool (*next)(ae_gen*, void*)) {
+    ae_zip* g = ae_new_gen(sizeof *g, next, 0, false);
+    g->head.kind = AE_ZIP;
+    g->part[0] = a;
+    g->part[1] = b;
+    g->size[0] = m;
+    g->size[1] = n;
+    return (ae_gen*)g;
+}
+
+// The element that a part of the last item is a copy of, if it can be
+// changed. `path` leads to the part, and `used` steps of it to the element.
+static void* ae_where(ae_gen* g, const uint8_t* path, int n, int* used) {
+    int i = 0;
+    while (g->kind == AE_SAME || g->kind == AE_SECOND) {
+        if (g->kind == AE_SECOND && (i >= n || path[i++] != 1)) return 0;
+        g = g->from;
+    }
+    if (g->kind != AE_ZIP || i >= n || !(g->edits >> path[i] & 1)) return 0;
+    ae_zip* z = (void*)g;
+    int side = path[i];
+    *used = i + 1;
+    return (char*)z->part[side].ptr + (z->i - 1) * z->size[side];
+}
+
+static bool ae_can_edit(ae_gen* g) {
+    while (g->kind == AE_SAME || g->kind == AE_SECOND) g = g->from;
+    return g->edits != 0;
+}
+
+// The numbers of a range
+typedef struct { ae_gen head; i128 next, last; int size; bool down, endless; } ae_counter;
+
+static bool ae_next_number(ae_gen* head, void* out) {
+    ae_counter* g = (void*)head;
+    if (g->next > g->last) return false;
+    i128 n = g->down ? g->last-- : g->next++;
+    memcpy(out, &n, (size_t)g->size);
+    return true;
+}
+
+static ae_gen* ae_count_up(ae_range r, int size, const char* at) {
+    if (!r.has_lo) ae_trap(at, "this range has no start");
+    ae_counter* g = ae_new_gen(sizeof *g, ae_next_number, 0, false);
+    g->next = r.lo;
+    g->last = r.has_hi ? r.hi - 1 : (((i128)1 << 126) - 1) * 2 + 1;
+    g->size = size;
+    g->endless = !r.has_hi;
+    return (ae_gen*)g;
+}
+
+// Turns the numbers of a range around. Returns whether it was one.
+static bool ae_turn(ae_gen* head, const char* at) {
+    ae_counter* g = (void*)head;
+    if (head->next != ae_next_number || head->count > 1) return false;
+    if (g->endless) ae_trap(at, "a range without an end can't be reversed");
+    g->down = !g->down;
+    return true;
+}
+
+// ---- Hashing --------------------------------------------------------------
+
+static inline uint64_t ae_mix(uint64_t h, uint64_t x) {
+    h ^= x;
+    h *= 0x9E3779B97F4A7C15u;
+    return h ^ h >> 32;
+}
+
+static uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
+    const char* p = s.ptr;
+    size_t n = s.len;
+    h = ae_mix(h, n);
+    for (; n >= 8; n -= 8, p += 8) {
+        uint64_t x;
+        memcpy(&x, p, 8);
+        h = ae_mix(h, x);
+    }
+    uint64_t x = 0;
+    if (n) memcpy(&x, p, n);
+    return n ? ae_mix(h, x) : h;
+}
+
+// ---- Maps and pools -------------------------------------------------------
+
+// Entries are in the order in which they were added, and begin with their
+// hash, which is 0 for one that was removed. `index` has the number of an
+// entry plus one, at the place that its hash leads to.
+typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; } ae_table;
+typedef struct { size_t len; ae_table* table; } ae_map;
+typedef struct { size_t len; ae_vec slots, free; } ae_pool;
+
+#define AE_ENTRIES(E, m, e) \
+    for (size_t i_ = 0; (m)->table && i_ < (m)->table->used; i_++) \
+        for (struct E* e = (struct E*)(m)->table->entries + i_; e && e->hash; e = 0)
+
+static void ae_free_table(ae_table* t) {
+    if (!t) return;
+    free(t->index);
+    free(t->entries);
+    free(t);
+}
+
+// Makes room for one more, and leaves out what was removed.
+AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
+    ae_table* old = m->table;
+    size_t cap = 8;
+    while (cap < m->len * 2 || cap == m->len) cap *= 2;
+    if (cap > UINT32_MAX / 4) ae_trap("memory", "there is no memory for %zu entries", cap);
+    ae_table* t = ae_alloc(sizeof *t);
+    *t = (ae_table){0, cap, cap * 2 - 1, ae_zeroed(cap * 2 * sizeof(uint32_t)), ae_alloc(cap * size)};
+    for (size_t i = 0; old && i < old->used; i++) {
+        char* e = old->entries + i * size;
+        uint64_t hash;
+        memcpy(&hash, e, 8);
+        if (!hash) continue;
+        memcpy(t->entries + t->used * size, e, size);
+        size_t at = (hash >> 7) & t->mask;
+        while (t->index[at]) at = (at + 1) & t->mask;
+        t->index[at] = (uint32_t)++t->used;
+    }
+    ae_free_table(old);
+    m->table = t;
+}
+
+// The caller fills in the entry that this gives.
+static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
+    if (!m->table || m->table->used == m->table->cap) ae_grow_table(m, size);
+    ae_table* t = m->table;
+    char* e = t->entries + t->used * size;
+    memcpy(e, &hash, 8);
+    size_t at = (hash >> 7) & t->mask;
+    while (t->index[at]) at = (at + 1) & t->mask;
+    t->index[at] = (uint32_t)++t->used;
+    m->len++;
+    return e;
+}
+
+// The entry keeps its place in the index, so that others are still found.
+static void ae_remove_entry(ae_map* m, void* e, size_t size) {
+    (void)size;
+    memset(e, 0, 8);
+    m->len--;
+}
+
+// ---- Bits and numbers -----------------------------------------------------
+
+static inline uint32_t ae_ones(u128 x) {
+    return (uint32_t)(__builtin_popcountll((uint64_t)x) + __builtin_popcountll((uint64_t)(x >> 64)));
+}
+static inline uint32_t ae_leading(u128 x) {
+    uint64_t hi = (uint64_t)(x >> 64), lo = (uint64_t)x;
+    return hi ? (uint32_t)__builtin_clzll(hi) : lo ? 64 + (uint32_t)__builtin_clzll(lo) : 128;
+}
+static inline uint32_t ae_trailing(u128 x) {
+    uint64_t hi = (uint64_t)(x >> 64), lo = (uint64_t)x;
+    return lo ? (uint32_t)__builtin_ctzll(lo) : hi ? 64 + (uint32_t)__builtin_ctzll(hi) : 128;
+}
+
+static bool ae_power(i128 x, uint32_t n, i128* out) {
+    i128 r = 1;
+    while (true) {
+        if (n & 1 && __builtin_mul_overflow(r, x, &r)) return false;
+        n >>= 1;
+        if (!n) break;
+        if (__builtin_mul_overflow(x, x, &x)) return false;
+    }
+    *out = r;
+    return true;
+}
+
+static inline void ae_pause(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+// One flag, or several of them behind the upper bit
+static inline uint8_t ae_flags(uint8_t tag) { return tag & 128 ? tag & 127 : (uint8_t)(1 << tag); }
+
+static inline int ae_map_flags(uint8_t f) {
+    return (f & 1 ? MAP_SHARED : 0) | (f & 2 ? MAP_PRIVATE : 0) | (f & 4 ? MAP_ANONYMOUS : 0) | (f & 8 ? MAP_FIXED : 0);
+}
+
+// ---- Files ----------------------------------------------------------------
+
+// The number of the variant of `io.Error`. The last one keeps the code.
+static uint8_t ae_io_kind(int e) {
+    switch (e) {
+        case ENOENT: return 0;
+        case EACCES: case EPERM: return 1;
+        case EEXIST: return 2;
+        case EINTR: return 3;
+        default: return 5;
+    }
+}
+
+// A path as C wants it. One with a zero byte in it can't exist.
+static char* ae_path(ae_slice s) {
+    errno = 0;
+    return s.len && memchr(s.ptr, 0, s.len) ? 0 : strndup(s.len ? s.ptr : "", s.len);
+}
+
+static int ae_open(ae_slice path, int flags) {
+    char* p = ae_path(path);
+    if (!p) return -1;
+    int fd;
+    do fd = open(p, flags | O_CLOEXEC, 0666);
+    while (fd < 0 && errno == EINTR);
+    int e = errno;
+    free(p);
+    errno = e;
+    return fd;
+}
+
+// What `File.open` does for `Read`, `Write`, `Append` and `ReadWrite`
+static const int ae_modes[] = {O_RDONLY, O_WRONLY | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_APPEND, O_RDWR};
+
+static bool ae_write_file(int fd, ae_slice s) {
+    const char* p = s.ptr;
+    for (size_t n = s.len; n > 0;) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k == 0) errno = 0;
+        if (k <= 0) return false;
+        p += k;
+        n -= (size_t)k;
+    }
+    return true;
+}
+
+static bool ae_write_path(ae_slice path, ae_slice s) {
+    int fd = ae_open(path, ae_modes[1]);
+    if (fd < 0) return false;
+    bool good = ae_write_file(fd, s);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return good;
+}
+
+// The new content is there at once or not at all.
+static bool ae_write_atomic(ae_slice path, ae_slice s) {
+    char* to = ae_path(path);
+    if (!to) return false;
+    char* part;
+    if (asprintf(&part, "%s.%d.part", to, (int)getpid()) < 0) ae_trap("memory", "there is no memory for a path");
+    bool good = ae_write_path((ae_slice){part, strlen(part)}, s) && rename(part, to) == 0;
+    int e = errno;
+    free(part);
+    free(to);
+    errno = e;
+    return good;
+}
+
+static bool ae_read_path(ae_slice path, ae_vec* out) {
+    int fd = ae_open(path, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat info;
+    size_t size = fstat(fd, &info) == 0 && info.st_size > 0 ? (size_t)info.st_size + 1 : 1 << 12;
+    while (true) {
+        ae_reserve(out, out->cap ? 1 << 12 : size, 1);
+        ssize_t k = read(fd, (char*)out->data + out->len, out->cap - out->len);
+        if (k < 0 && errno == EINTR) continue;
+        int e = errno;
+        if (k <= 0) close(fd);
+        if (k < 0) ae_free_vec(out);
+        errno = e;
+        if (k <= 0) return k == 0;
+        out->len += (size_t)k;
+    }
+}
+
+static bool ae_exists(ae_slice path) {
+    char* p = ae_path(path);
+    struct stat info;
+    bool found = p && stat(p, &info) == 0;
+    free(p);
+    return found;
+}
+
+static bool ae_unlink(ae_slice path) {
+    char* p = ae_path(path);
+    if (!p) return false;
+    bool good = unlink(p) == 0;
+    int e = errno;
+    free(p);
+    errno = e;
+    return good;
+}
+
+// ---- Tasks ----------------------------------------------------------------
+
+// All tasks take turns on one thread. Each has a stack of its own, and goes
+// on until it has to wait. Whoever is ready runs in the order of the
+// numbers, round after round.
+
+typedef struct ae_task ae_task;
+
+// Someone who waits for something. The list is in the thing itself.
+typedef struct ae_waiter {
+    ae_task* task;
+    struct ae_waiter *before, *after;
+    struct ae_queue* queue;
+    bool later;   // only wants to know about failures
+    bool* failed; // is set if the task that it waits for has failed
+} ae_waiter;
+typedef struct ae_queue { ae_waiter* first; } ae_queue;
+
+// The tasks of a `scope`
+typedef struct ae_scope { ae_task *first, *last; struct ae_scope* outer; } ae_scope;
+
+// A call of `with_timeout`
+typedef struct ae_limit { int64_t end; struct ae_limit* outer; ae_scope* scopes; } ae_limit;
+
+typedef struct {
+    size_t size; // of the result
+    void (*run)(ae_task*);
+    void (*drop)(void*);
+    void (*show)(const void*, ae_vec*); // the error, if the result can be one
+    bool fallible;
+} ae_task_kind;
+
+typedef struct ae_stack { ucontext_t context; struct ae_stack* next; char* memory; } ae_stack;
+
+struct ae_task {
+    size_t count;
+    const ae_task_kind* kind;
+    const char* at;       // where it was started
+    const char* waits_at; // where it is now, if it waits
+    ae_fn f;
+    int64_t id;
+    ae_stack* stack;
+    ae_task* next; // in its scope
+    ae_queue finished;
+    ae_scope* scopes; // from the innermost one on
+    ae_limit* limits;
+    ae_limit* stop_at; // the time limit that stops it, or null
+    int64_t wake;
+    size_t timer; // its place in the list of timers, plus one
+    int shield;   // while this isn't 0, nothing can stop it
+    bool done, cancelled, queued, has;
+    _Alignas(16) char result[];
+};
+
+static ae_task ae_first_task = {.count = 1};
+static ae_task* ae_current = &ae_first_task;
+// The current task takes down its calls: every function cleans up and returns.
+static bool ae_unwinding;
+static int64_t ae_position = 0, ae_task_count = 0;
+static ae_stack *ae_spare_stacks, *ae_left_stack;
+static int ae_events = -1, ae_socket_waits = 0;
+
+#define AE_NEVER INT64_MAX
+#define AE_TASK_STACK ((size_t)16 << 20)
+
+static int64_t ae_now(void);
+
+// Tasks that are ready: those that come later in this round, and the others.
+// The smallest number is at the front.
+typedef struct { ae_task** items; size_t len, cap; } ae_heap;
+static ae_heap ae_round, ae_next_round, ae_timers;
+
+static ae_task** ae_heap_room(ae_heap* h) {
+    if (h->len == h->cap) {
+        h->cap = h->cap ? h->cap * 2 : 64;
+        h->items = realloc(h->items, h->cap * sizeof *h->items);
+        if (!h->items) ae_trap("memory", "there is no memory for %zu tasks", h->cap);
+    }
+    return &h->items[h->len++];
+}
+
+static void ae_heap_push(ae_heap* h, ae_task* t) {
+    ae_heap_room(h);
+    size_t i = h->len - 1;
+    for (; i && h->items[(i - 1) / 2]->id > t->id; i = (i - 1) / 2) h->items[i] = h->items[(i - 1) / 2];
+    h->items[i] = t;
+}
+
+static ae_task* ae_heap_pop(ae_heap* h) {
+    ae_task *top = h->items[0], *t = h->items[--h->len];
+    size_t i = 0;
+    for (size_t c; (c = i * 2 + 1) < h->len; i = c) {
+        if (c + 1 < h->len && h->items[c + 1]->id < h->items[c]->id) c++;
+        if (h->items[c]->id >= t->id) break;
+        h->items[i] = h->items[c];
+    }
+    h->items[i] = t;
+    return top;
+}
+
+static void ae_timer_put(size_t i, ae_task* t) {
+    ae_timers.items[i] = t;
+    t->timer = i + 1;
+}
+
+// Moves a timer to its place, up or down.
+static void ae_timer_settle(size_t i, ae_task* t) {
+    for (; i && ae_timers.items[(i - 1) / 2]->wake > t->wake; i = (i - 1) / 2) ae_timer_put(i, ae_timers.items[(i - 1) / 2]);
+    for (size_t c; (c = i * 2 + 1) < ae_timers.len; i = c) {
+        if (c + 1 < ae_timers.len && ae_timers.items[c + 1]->wake < ae_timers.items[c]->wake) c++;
+        if (ae_timers.items[c]->wake >= t->wake) break;
+        ae_timer_put(i, ae_timers.items[c]);
+    }
+    ae_timer_put(i, t);
+}
+
+static void ae_timer_remove(ae_task* t) {
+    if (!t->timer) return;
+    size_t i = t->timer - 1;
+    t->timer = 0;
+    ae_task* last = ae_timers.items[--ae_timers.len];
+    if (last != t) ae_timer_settle(i, last);
+}
+
+static void ae_wake(ae_task* t) {
+    if (t->queued || t->done) return;
+    t->queued = true;
+    ae_heap_push(t->id > ae_position ? &ae_round : &ae_next_round, t);
+}
+
+static void ae_wake_all(ae_queue* q) {
+    for (ae_waiter* w = q->first; w; w = w->after) ae_wake(w->task);
+}
+
+static void ae_enqueue(ae_queue* q, ae_waiter* w) {
+    w->queue = q;
+    w->after = q->first;
+    if (q->first) q->first->before = w;
+    q->first = w;
+}
+
+static void ae_dequeue(ae_waiter* w) {
+    if (!w->queue) return;
+    if (w->before) w->before->after = w->after;
+    else w->queue->first = w->after;
+    if (w->after) w->after->before = w->before;
+    w->queue = 0;
+}
+
+// Sockets that became ready wake their tasks.
+static void ae_poll(int milliseconds) {
+    struct epoll_event events[64];
+    int n = epoll_wait(ae_events, events, 64, milliseconds);
+    for (int i = 0; i < n; i++) ae_wake(events[i].data.ptr);
+}
+
+static void ae_expire(void) {
+    int64_t now = ae_now();
+    while (ae_timers.len && ae_timers.items[0]->wake <= now) {
+        ae_task* t = ae_timers.items[0];
+        ae_timer_remove(t);
+        ae_wake(t);
+    }
+}
+
+// The next task that is ready
+static ae_task* ae_choose(void) {
+    static unsigned turns;
+    while (true) {
+        if (ae_timers.len) ae_expire();
+        if (ae_socket_waits && ++turns % 64 == 0) ae_poll(0);
+        if (!ae_round.len) {
+            ae_heap h = ae_round;
+            ae_round = ae_next_round;
+            ae_next_round = h;
+        }
+        if (ae_round.len) {
+            ae_task* t = ae_heap_pop(&ae_round);
+            t->queued = false;
+            ae_position = t->id;
+            return t;
+        }
+        // Nobody can go on: wait for time to pass or for the network.
+        ae_flush();
+        ae_position = -1;
+        int64_t left = ae_timers.len ? ae_timers.items[0]->wake - ae_now() : AE_NEVER;
+        if (left <= 0) continue;
+        if (ae_socket_waits) {
+            ae_poll(left == AE_NEVER ? -1 : left > (int64_t)1000000000000 ? 1000000 : (int)((left + 999999) / 1000000));
+        } else if (left != AE_NEVER) {
+            struct timespec t = {left / 1000000000, left % 1000000000};
+            nanosleep(&t, 0);
+        } else {
+            ae_trap(ae_first_task.waits_at, "every task is waiting for another one, so none can go on");
+        }
+    }
+}
+
+static void ae_task_main(void);
+
+static ae_stack* ae_new_stack(void) {
+    ae_stack* s = ae_spare_stacks;
+    if (s) {
+        ae_spare_stacks = s->next;
+    } else {
+        // Only the memory that is used counts.
+        char* m = mmap(0, AE_TASK_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED || mprotect(m, 1 << 12, PROT_NONE)) ae_trap("memory", "there is no memory for one more task");
+        s = (ae_stack*)(m + AE_TASK_STACK - ((sizeof *s + 63) & ~(size_t)63));
+        s->memory = m;
+    }
+    getcontext(&s->context);
+    s->context.uc_stack.ss_sp = s->memory;
+    s->context.uc_stack.ss_size = (size_t)((char*)s - s->memory);
+    s->context.uc_link = 0;
+    makecontext(&s->context, ae_task_main, 0);
+    return s;
+}
+
+// A finished task is still on its stack until the next one runs.
+static void ae_arrive(void) {
+    if (ae_left_stack) {
+        ae_left_stack->next = ae_spare_stacks;
+        ae_spare_stacks = ae_left_stack;
+        ae_left_stack = 0;
+    }
+}
+
+// Lets others run until someone wakes the current task.
+static void ae_switch(void) {
+    ae_task *me = ae_current, *next = ae_choose();
+    if (next == me) return;
+    if (!next->stack) next->stack = ae_new_stack();
+    ae_current = next;
+    swapcontext(&me->stack->context, &next->stack->context);
+    ae_arrive();
+}
+
+static void ae_cancel(ae_task* t) {
+    if (t->done || t->cancelled) return;
+    t->cancelled = true;
+    ae_wake(t);
+}
+
+static bool ae_wait(ae_queue* q, int64_t until, const char* at);
+
+// Stops the tasks that the current one has started since `until`.
+static void ae_stop_children(ae_scope* until, const char* at) {
+    for (ae_scope* s = ae_current->scopes; s != until; s = s->outer)
+        for (ae_task* t = s->first; t; t = t->next) ae_cancel(t);
+    for (ae_scope* s = ae_current->scopes; s != until; s = s->outer)
+        for (ae_task* t = s->first; t; t = t->next)
+            while (!t->done) ae_wait(&t->finished, AE_NEVER, at);
+}
+
+// Whether the current task was cancelled or ran out of time. If so, all
+// calls up to the one that set the limit have to return.
+static bool ae_must_stop(const char* at) {
+    ae_task* t = ae_current;
+    if (t->shield || !(t->cancelled || t->limits)) return false;
+    ae_limit* outermost = 0;
+    if (!t->cancelled) {
+        int64_t now = ae_now();
+        for (ae_limit* l = t->limits; l; l = l->outer) if (l->end <= now) outermost = l;
+        if (!outermost) return false;
+    }
+    t->shield++;
+    ae_stop_children(outermost ? outermost->scopes : 0, at);
+    if (t->cancelled && outermost) {
+        outermost = 0;
+        ae_stop_children(0, at);
+    }
+    t->shield--;
+    t->stop_at = outermost;
+    ae_unwinding = true;
+    return true;
+}
+
+// Waits until someone calls `ae_wake_all` for the queue, or until a time.
+// The caller has to check then whether it can go on. Returns false if the
+// task has to stop.
+static bool ae_wait(ae_queue* q, int64_t until, const char* at) {
+    ae_task* t = ae_current;
+    if (ae_must_stop(at)) return false;
+    ae_waiter w = {.task = t};
+    if (q) ae_enqueue(q, &w);
+    if (!t->shield) for (ae_limit* l = t->limits; l; l = l->outer) if (l->end < until) until = l->end;
+    if (until != AE_NEVER) {
+        t->wake = until;
+        ae_heap_room(&ae_timers);
+        ae_timer_settle(ae_timers.len - 1, t);
+    }
+    t->waits_at = at;
+    ae_switch();
+    ae_dequeue(&w);
+    ae_timer_remove(t);
+    return !(t->cancelled && !t->shield && ae_must_stop(at));
+}
+
+// Lets the others go first, for loops that wait for a change.
+static void ae_yield(const char* at) {
+    ae_pause();
+    if (ae_must_stop(at) || (!ae_round.len && !ae_next_round.len && !ae_timers.len && !ae_socket_waits)) return;
+    ae_wake(ae_current);
+    ae_current->waits_at = at;
+    ae_switch();
+    if (ae_current->cancelled) ae_must_stop(at);
+}
+
+static bool ae_failed(ae_task* t) { return t->has && t->kind->fallible && *(bool*)t->result; }
+
+// `quiet`: it doesn't matter if the task has failed.
+static void ae_release(ae_task* t, const char* at, bool quiet) {
+    if (!t || --t->count) return;
+    if (!quiet && !ae_current->shield && ae_failed(t)) {
+        ae_vec text = {0};
+        if (t->kind->show) t->kind->show(t->result, &text);
+        ae_trap(at, "a task failed, but nobody joined it: %.*s", (int)text.len, (char*)text.data);
+    }
+    if (t->has && t->kind->drop) t->kind->drop(t->result);
+    free(t);
+}
+
+static void ae_task_main(void) {
+    ae_arrive();
+    ae_task* t = ae_current;
+    if (!t->cancelled) t->kind->run(t);
+    ae_unwinding = false;
+    t->shield++;
+    ae_drop_fn(&t->f);
+    t->done = true;
+    bool failed = ae_failed(t);
+    for (ae_waiter* w = t->finished.first; w; w = w->after) {
+        if (failed && w->failed) *w->failed = true;
+        if (failed || !w->later) ae_wake(w->task);
+    }
+    t->shield--;
+    ae_stack* mine = t->stack;
+    ae_release(t, t->at, false);
+    ae_task* next = ae_choose();
+    if (!next->stack) next->stack = ae_new_stack();
+    ae_left_stack = mine;
+    ae_current = next;
+    setcontext(&next->stack->context);
+}
+
+static ae_task* ae_spawn(const ae_task_kind* kind, ae_fn f, ae_scope* scope, const char* at) {
+    ae_task* t = ae_zeroed(sizeof *t + kind->size);
+    t->count = 2 + (scope != 0);
+    t->kind = kind;
+    t->at = at;
+    t->f = ae_keep_fn(f);
+    t->id = ++ae_task_count;
+    if (scope) {
+        if (scope->last) scope->last->next = t;
+        else scope->first = t;
+        scope->last = t;
+    }
+    ae_wake(t);
+    return t;
+}
+
+static void ae_open_scope(ae_scope* s) {
+    *s = (ae_scope){0, 0, ae_current->scopes};
+    ae_current->scopes = s;
+}
+
+static void ae_let_go(ae_scope* s, const char* at, bool quiet) {
+    ae_current->scopes = s->outer;
+    for (ae_task* t = s->first; t;) {
+        ae_task* next = t->next;
+        ae_release(t, at, quiet);
+        t = next;
+    }
+    s->first = s->last = 0;
+}
+
+// The end of a `scope` waits for its tasks.
+static bool ae_close_scope(ae_scope* s, const char* at) {
+    for (ae_task* t = s->first; t; t = t->next)
+        while (!t->done) if (!ae_wait(&t->finished, AE_NEVER, at)) return false;
+    ae_let_go(s, at, false);
+    return true;
+}
+
+// An error leaves the scope: that is the one which counts.
+static void ae_cancel_scope(ae_scope* s) {
+    for (ae_task* t = s->first; t; t = t->next) {
+        ae_cancel(t);
+        if (!ae_failed(t)) continue;
+        if (t->kind->drop) t->kind->drop(t->result);
+        t->has = false;
+    }
+}
+
+// Waits for some tasks. After the first failure the others are cancelled.
+static bool ae_wait_for(ae_task** tasks, size_t n, bool* failed, const char* at) {
+    ae_waiter* w = ae_zeroed(n * sizeof *w);
+    *failed = false;
+    for (size_t i = 0; i < n; i++) {
+        *failed |= ae_failed(tasks[i]);
+        if (tasks[i]->done) continue;
+        w[i] = (ae_waiter){.task = ae_current, .later = true, .failed = failed};
+        ae_enqueue(&tasks[i]->finished, &w[i]);
+    }
+    bool told = false, stopped = false;
+    for (size_t i = 0; i < n && !stopped;) {
+        if (*failed && !told) {
+            told = true;
+            for (size_t j = i; j < n; j++) ae_cancel(tasks[j]);
+        }
+        if (tasks[i]->done) { i++; continue; }
+        w[i].later = false;
+        stopped = !ae_wait(0, AE_NEVER, at);
+    }
+    for (size_t i = 0; i < n; i++) ae_dequeue(&w[i]);
+    free(w);
+    return !stopped;
+}
+
+// ---- Channels -------------------------------------------------------------
+
+typedef struct { size_t count, first, room; ae_vec items; bool closed; ae_queue senders, receivers; } ae_channel;
+
+static size_t ae_waiting(ae_channel* c) { return c->items.len - c->first; }
+
+static ae_channel* ae_new_channel(size_t room) {
+    ae_channel* c = ae_zeroed(sizeof *c);
+    c->count = 2;
+    c->room = room ? room : 1;
+    return c;
+}
+
+// The place for one more item
+static void* ae_put_item(ae_channel* c, size_t size) {
+    if (c->first > 32 && c->first * 2 > c->items.len) {
+        memmove(c->items.data, (char*)c->items.data + c->first * size, ae_waiting(c) * size);
+        c->items.len -= c->first;
+        c->first = 0;
+    }
+    ae_reserve(&c->items, 1, size);
+    ae_wake_all(&c->receivers);
+    return (char*)c->items.data + c->items.len++ * size;
+}
+
+static void* ae_take_item(ae_channel* c, size_t size) {
+    ae_wake_all(&c->senders);
+    return (char*)c->items.data + c->first++ * size;
+}
+
+static void ae_close_channel(ae_channel* c) {
+    c->closed = true;
+    ae_wake_all(&c->senders);
+    ae_wake_all(&c->receivers);
+}
+
+// ---- Network --------------------------------------------------------------
+
+// An address is kept as text, in the usual form.
+typedef struct { size_t len; char a[72]; } ae_address;
+typedef union { struct sockaddr any; struct sockaddr_in v4; struct sockaddr_in6 v6; } ae_sockaddr;
+
+static uint8_t ae_net_kind(int e) {
+    switch (e) {
+        case ECONNREFUSED: return 0;
+        case ECONNRESET: case EPIPE: return 1;
+        case ETIMEDOUT: return 2;
+        case ENOTCONN: case ECONNABORTED: return 3;
+        default: return 5;
+    }
+}
+
+static socklen_t ae_read_address(ae_slice s, ae_sockaddr* out) {
+    char text[72];
+    *out = (ae_sockaddr){0};
+    if (s.len < 3 || s.len >= sizeof text || memchr(s.ptr, 0, s.len)) return 0;
+    memcpy(text, s.ptr, s.len);
+    text[s.len] = 0;
+    char* colon = strrchr(text, ':');
+    if (!colon || !colon[1]) return 0;
+    unsigned port = 0;
+    for (char* c = colon + 1; *c; c++) {
+        if (*c < '0' || *c > '9' || (port = port * 10 + (unsigned)(*c - '0')) > 65535) return 0;
+    }
+    *colon = 0;
+    if (text[0] == '[' && colon[-1] == ']') {
+        colon[-1] = 0;
+        out->v6.sin6_family = AF_INET6;
+        out->v6.sin6_port = htons((uint16_t)port);
+        return inet_pton(AF_INET6, text + 1, &out->v6.sin6_addr) == 1 ? sizeof out->v6 : 0;
+    }
+    out->v4.sin_family = AF_INET;
+    out->v4.sin_port = htons((uint16_t)port);
+    return inet_pton(AF_INET, text, &out->v4.sin_addr) == 1 ? sizeof out->v4 : 0;
+}
+
+static bool ae_parse_address(ae_slice s, ae_address* out) {
+    ae_sockaddr a;
+    *out = (ae_address){0};
+    if (!ae_read_address(s, &a)) return false;
+    bool six = a.any.sa_family == AF_INET6;
+    char host[INET6_ADDRSTRLEN];
+    inet_ntop(a.any.sa_family, six ? (void*)&a.v6.sin6_addr : (void*)&a.v4.sin_addr, host, sizeof host);
+    out->len = (size_t)snprintf(out->a, sizeof out->a, six ? "[%s]:%u" : "%s:%u", host, ntohs(six ? a.v6.sin6_port : a.v4.sin_port));
+    return true;
+}
+
+// Waits until something can be done with a socket, which never blocks.
+static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
+    if (ae_events < 0) ae_events = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = {.events = events | EPOLLONESHOT, .data.ptr = ae_current};
+    if (epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e) && epoll_ctl(ae_events, EPOLL_CTL_ADD, fd, &e))
+        ae_trap(at, "waiting for this socket isn't possible: %s", strerror(errno));
+    ae_socket_waits++;
+    bool good = ae_wait(0, AE_NEVER, at);
+    ae_socket_waits--;
+    // Someone else may have woken this task, so the socket could still do it.
+    e.events = EPOLLONESHOT;
+    epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e);
+    return good;
+}
+
+// Small messages are sent at once instead of waiting for more.
+static int ae_no_delay(int fd) {
+    int on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    return fd;
+}
+
+static bool ae_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
+
+// These give -1 for an error, with its number in `errno`, or if the task has
+// to stop.
+static int ae_connect(ae_slice to, const char* at) {
+    ae_sockaddr a;
+    socklen_t n = ae_read_address(to, &a);
+    int fd = socket(a.any.sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int e = connect(fd, &a.any, n) ? errno : 0;
+    if (e == EINPROGRESS) {
+        socklen_t size = sizeof e;
+        if (!ae_wait_socket(fd, EPOLLOUT, at)) e = EINTR;
+        else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &size)) e = errno;
+    }
+    if (!e) return ae_no_delay(fd);
+    close(fd);
+    errno = e;
+    return -1;
+}
+
+static ssize_t ae_receive(int fd, ae_slice to, const char* at) {
+    while (true) {
+        ssize_t n = recv(fd, to.ptr, to.len, 0);
+        if (n >= 0 || !ae_would_block()) return n;
+        if (!ae_wait_socket(fd, EPOLLIN, at)) return -1;
+    }
+}
+
+static ssize_t ae_send(int fd, ae_slice from, const char* at) {
+    while (from.len) {
+        ssize_t n = send(fd, from.ptr, from.len, MSG_NOSIGNAL);
+        if (n >= 0 || !ae_would_block()) return n;
+        if (!ae_wait_socket(fd, EPOLLOUT, at)) return -1;
+    }
+    return 0;
+}
+
+// Sends all of the parts, with one system call if the socket takes them.
+static bool ae_send_all(int fd, const ae_slice* parts, size_t n, const char* at) {
+    size_t skip = 0; // of the first part
+    while (true) {
+        while (n && skip >= parts->len) { skip -= parts->len; parts++; n--; }
+        if (!n) return true;
+        struct iovec v[16];
+        size_t k = n < 16 ? n : 16;
+        for (size_t i = 0; i < k; i++) v[i] = (struct iovec){parts[i].ptr, parts[i].len};
+        v[0].iov_base = (char*)v[0].iov_base + skip;
+        v[0].iov_len -= skip;
+        struct msghdr m = {.msg_iov = v, .msg_iovlen = k};
+        ssize_t sent = sendmsg(fd, &m, MSG_NOSIGNAL);
+        if (sent >= 0) skip += (size_t)sent;
+        else if (!ae_would_block() || !ae_wait_socket(fd, EPOLLOUT, at)) return false;
+    }
+}
+
+static int ae_listen(ae_slice to, bool share) {
+    ae_sockaddr a;
+    socklen_t n = ae_read_address(to, &a);
+    int fd = socket(a.any.sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), on = 1;
+    if (fd < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (share) setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on);
+    if (!bind(fd, &a.any, n) && !listen(fd, 4096)) return fd;
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+}
+
+static int ae_accept(int fd, const char* at) {
+    while (true) {
+        int s = accept4(fd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (s >= 0) return ae_no_delay(s);
+        if (!ae_would_block() && errno != EINTR) return -1;
+        if (ae_would_block() && !ae_wait_socket(fd, EPOLLIN, at)) return -1;
+    }
+}
+
+// ---- The start of the program ---------------------------------------------
+
+static size_t ae_stack_size = (size_t)1 << 30;
+static ae_stack ae_first_stack;
+static int ae_argc;
+static char** ae_argv;
+static struct timespec ae_started;
+static ucontext_t ae_main_context;
+static int ae_status;
+
+static int64_t ae_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - ae_started.tv_sec) * 1000000000 + (t.tv_nsec - ae_started.tv_nsec);
+}
+
+static bool ae_sleep(int64_t n, const char* at) {
+    if (n <= 0) return true;
+    int64_t now = ae_now(), end;
+    if (__builtin_add_overflow(now, n, &end)) end = AE_NEVER - 1;
+    while (ae_now() < end) if (!ae_wait(0, end, at)) return false;
+    return true;
+}
+
+static void ae_on_fault(int signal, siginfo_t* info, void* context) {
+    (void)context;
+    char* at = info->si_addr;
+    // The page below the stack is never used on purpose.
+    char* end = ae_current->stack ? ae_current->stack->memory : 0;
+    bool full = signal == SIGSEGV && end && at >= end - (1 << 20) && at < end + (1 << 20);
+    const char* message = full ? "stopped: the stack is full: the calls are nested too deeply\n"
+                               : "internal error: this program used memory that it must not use\n";
+    ae_flush();
+    ae_write_all(2, message, strlen(message));
+    _exit(full ? 101 : 102);
+}
+
+static int ae_start(int argc, char** argv, void (*program)(void)) {
+    ae_argc = argc;
+    ae_argv = argv;
+    ae_out.lines = isatty(1);
+    clock_gettime(CLOCK_MONOTONIC, &ae_started);
+    signal(SIGPIPE, SIG_IGN);
+    static char spare[1 << 16];
+    stack_t other = {.ss_sp = spare, .ss_size = sizeof spare};
+    sigaltstack(&other, 0);
+    struct sigaction action = {.sa_sigaction = ae_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigaction(SIGSEGV, &action, 0);
+    sigaction(SIGBUS, &action, 0);
+    // A large stack of its own, which only takes the memory that it uses
+    char* memory = mmap(0, ae_stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (memory == MAP_FAILED) ae_trap("start", "there is no memory for the stack");
+    mprotect(memory, 1 << 16, PROT_NONE);
+    ae_first_stack.memory = memory;
+    ae_first_task.stack = &ae_first_stack;
+    ucontext_t* start = &ae_first_stack.context;
+    getcontext(start);
+    start->uc_stack.ss_sp = memory;
+    start->uc_stack.ss_size = ae_stack_size;
+    start->uc_link = &ae_main_context;
+    makecontext(start, program, 0);
+    swapcontext(&ae_main_context, start);
+    ae_flush();
+    return ae_status;
+}

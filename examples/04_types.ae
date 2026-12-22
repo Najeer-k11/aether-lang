@@ -1,0 +1,40 @@
+const PI: f64 = 3.141592653589793
+
+type Point { x: f64, y: f64 } can Eq, Debug
+
+type Shape =
+    | Circle(center: Point, r: f64)
+    | Rect(corner: Point, w: f64, h: f64)
+    | Empty
+
+Point has {
+    origin(): Point = Point(x: 0, y: 0)
+    distance(self, to other: Point): f64 {
+        let dx = self.x - other.x
+        let dy = self.y - other.y
+        (dx * dx + dy * dy).sqrt()
+    }
+    shift(edit self, dx: f64, dy: f64) { self.x += dx; self.y += dy }
+}
+
+Shape has {
+    area(self): f64 = when self {
+        Circle(_, r)  -> PI * r * r
+        Rect(_, w, h) -> w * h
+        Empty         -> 0.0
+    }
+}
+
+Shape can Display {
+    fmt(self, edit w: Formatter) = w.write("shape with area {self.area():.2}")
+}
+
+main() {
+    var p = Point(3, 4)
+    print(p.distance(to: Point.origin()))
+    p.shift(dx: 1, dy: 0)
+
+    let moved = Point(..p, y: 0)
+    let shape = Shape.Circle(center: moved, r: 2)
+    print("{p:?} {shape}")
+}

@@ -1,0 +1,12 @@
+type Mutex[T]
+[T] Mutex[T] has {
+    new(move value: T): Mutex[T]
+    with[R](self, f: (edit T) -> R): R uses block
+}
+
+type RwLock[T]
+[T] RwLock[T] has {
+    new(move value: T): RwLock[T]
+    read[R](self, f: (T) -> R): R uses block
+    write[R](self, f: (edit T) -> R): R uses block
+}

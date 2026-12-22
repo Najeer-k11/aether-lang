@@ -1,0 +1,218 @@
+//! Compiles programs to native code and checks that they do the same as in
+//! the interpreter: what they print, how they end, and why they stop.
+//!
+//! With `AETHER_SANITIZE=1` the C compiler also looks for memory errors.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use aetherc::interp::{Options, Output};
+
+mod shared;
+use shared::{Rng, change, number, tokens};
+
+const HERE: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The first C compiler that works
+fn compiler() -> Option<&'static str> {
+    let works = |c: &&str| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success());
+    ["clang", "gcc"].into_iter().find(works)
+}
+
+fn compile(cc: &str, code: &str, to: &Path) -> Result<(), String> {
+    let mut command = Command::new(cc);
+    command.args(aetherc::native::FLAGS).arg("-O1");
+    if std::env::var_os("AETHER_SANITIZE").is_some() {
+        // Allocations are aligned to 16 bytes, but fields of `Own` may not be.
+        command.args(["-g", "-fsanitize=address,undefined", "-fno-sanitize=alignment", "-fno-sanitize-recover=undefined"]);
+        if cc == "clang" {
+            command.arg("-fno-sanitize=function");
+        }
+    }
+    command.arg("-o").arg(to).args(["-x", "c", "-", "-lm"]);
+    let mut child = command.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    child.stdin.take().unwrap().write_all(code.as_bytes()).map_err(|e| e.to_string())?;
+    let done = child.wait_with_output().map_err(|e| e.to_string())?;
+    if done.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&done.stderr).into_owned()) }
+}
+
+fn native_code(src: &str) -> Result<String, String> {
+    let (analysis, code) = aetherc::native(&[("test".into(), src)], &["test".into()]);
+    let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();
+    code.ok_or(format!("no native code: {}", messages.join("\n")))
+}
+
+/// How the interpreter stops a program that takes too long, or that does
+/// something which only it can't do
+const UNFINISHED: [&str; 5] = ["no function `main`", "steps", "waiting this long", "in the interpreter yet", "memory"];
+
+/// How many programs ran both ways
+static RAN: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns what is different, if anything.
+fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String> {
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("file.txt").display().to_string();
+    let options = Options { output: Output::Captured, steps };
+    let (_, outcome) = aetherc::run(&[("test".into(), src)], vec!["test".into(), file.clone()], options);
+    let Some(wanted) = outcome else { return steps.is_none().then(|| "doesn't compile".into()) };
+    if steps.is_some() && wanted.trap.as_ref().is_some_and(|t| t.internal || UNFINISHED.iter().any(|m| t.message.contains(m))) {
+        return None;
+    }
+    let code = match native_code(src) {
+        Ok(code) => code,
+        Err(problem) => return Some(problem),
+    };
+    let program = dir.join("program");
+    if let Err(e) = compile(cc, &code, &program) {
+        return Some(format!("the C compiler says:\n{e}"));
+    }
+    let _ = fs::remove_file(&file);
+    // A program that goes on forever is a difference, too.
+    let got = Command::new("timeout")
+        .arg("20")
+        .arg(&program)
+        .arg(&file)
+        .current_dir(dir)
+        .env("ASAN_OPTIONS", "detect_leaks=0:detect_stack_use_after_return=0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    RAN.fetch_add(1, Ordering::Relaxed);
+    let (stdout, stderr) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
+    if got.status.code() != Some(wanted.status) {
+        return Some(format!("status {:?} instead of {}\n{stderr}", got.status.code(), wanted.status));
+    }
+    if stdout != wanted.stdout {
+        let line = stdout.lines().zip(wanted.stdout.lines()).position(|(a, b)| a != b);
+        let line = line.unwrap_or(stdout.lines().count().min(wanted.stdout.lines().count()));
+        let show = |s: &str| s.lines().nth(line).unwrap_or("<nothing>").to_string();
+        return Some(format!("output line {}\n  got    {}\n  wanted {}\n{stderr}", line + 1, show(&stdout), show(&wanted.stdout)));
+    }
+    match &wanted.trap {
+        Some(t) if !stderr.contains(&format!("stopped: {}\n", t.message)) => Some(format!("stops with\n{stderr}instead of {}", t.message)),
+        None if !stderr.contains(&wanted.stderr) => Some(format!("prints this as an error:\n{stderr}")),
+        _ => None,
+    }
+}
+
+/// Compares many programs, as many at a time as there are processors.
+fn compare_all(group: &str, programs: Vec<(String, String)>) {
+    let Some(cc) = compiler() else {
+        eprintln!("skipped: there is no C compiler");
+        return;
+    };
+    let base: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native-{group}-{}", std::process::id()));
+    let (next, wrong) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some((name, src)) = programs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let dir = base.join(name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+                    if let Some(problem) = compare(cc, src, &dir, None) {
+                        wrong.lock().unwrap().push(format!("==== {name}\n{problem}"));
+                    }
+                }
+            });
+        }
+    });
+    let _ = fs::remove_dir_all(&base);
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+fn cases(file: &str) -> Vec<(String, String)> {
+    let text = fs::read_to_string(format!("{HERE}/tests/run/{file}.ae")).unwrap();
+    let cases = text.split("//// ").skip(1).map(|c| c.split_once('\n').unwrap());
+    cases.map(|(name, src)| (name.to_string(), src.to_string())).collect()
+}
+
+#[test]
+fn language() {
+    compare_all("language", cases("language"));
+}
+
+#[test]
+fn programs_that_stop() {
+    compare_all("traps", cases("traps"));
+}
+
+#[test]
+fn tasks_and_files() {
+    compare_all("tasks", [cases("tasks"), cases("files")].concat());
+}
+
+#[test]
+fn programs() {
+    compare_all("programs", cases("programs"));
+}
+
+#[test]
+fn examples() {
+    let names = ["01_hello", "02_variables", "03_functions", "04_types", "05_generics", "06_errors", "07_patterns", "08_ownership"];
+    let more = ["09_files", "10_threads", "12_simd", "15_allocator"];
+    let read = |n: &str| (n.to_string(), fs::read_to_string(format!("{HERE}/../examples/{n}.ae")).unwrap());
+    compare_all("examples", names.iter().chain(&more).map(|n| read(n)).collect());
+}
+
+/// These need a network, so they are only compiled.
+#[test]
+fn network_examples_compile() {
+    let Some(cc) = compiler() else { return };
+    for name in ["11_async_net", "14_http_server"] {
+        let src = fs::read_to_string(format!("{HERE}/../examples/{name}.ae")).unwrap();
+        let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        compile(cc, &native_code(&src).unwrap(), &to).unwrap();
+        let _ = fs::remove_file(to);
+    }
+}
+
+/// Changes programs at random. Those that are still accepted have to do the
+/// same in both. `NATIVE_ROUNDS` sets how many are tried by each worker.
+#[test]
+fn changed_programs() {
+    let Some(cc) = compiler() else { return };
+    let sources: Vec<_> = [cases("language"), cases("tasks"), cases("programs"), cases("traps")]
+        .concat()
+        .into_iter()
+        // These use files or the time, or need too long.
+        .filter(|(_, src)| !["std.fs", "std.{env, fs", "Instant", "std.{fs"].iter().any(|w| src.contains(w)))
+        .map(|(_, src)| tokens(&src))
+        .collect();
+    let (rounds, seed) = (number("NATIVE_ROUNDS", 25), number("FUZZ_SEED", 0));
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native-changed-{}", std::process::id()));
+    let wrong = Mutex::new(Vec::new());
+    let before = RAN.load(Ordering::Relaxed);
+    std::thread::scope(|s| {
+        for worker in 0..8u64 {
+            let (sources, base, wrong) = (&sources, &base, &wrong);
+            s.spawn(move || {
+                let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (seed * 8 + worker + 1));
+                for round in 0..rounds {
+                    let mut t = sources[rng.below(sources.len())].clone();
+                    for _ in 0..1 + rng.below(2) {
+                        change(&mut t, &mut rng);
+                    }
+                    let src: String = t.into_iter().map(|t| t.1).collect();
+                    if let Some(problem) = compare(cc, &src, &base.join(worker.to_string()), Some(200_000)) {
+                        if let Ok(dir) = std::env::var("NATIVE_SAVE") {
+                            fs::write(format!("{dir}/{seed}_{worker}_{round}.ae"), &src).unwrap();
+                        }
+                        wrong.lock().unwrap().push(format!("==== {seed}_{worker}_{round}\n{problem}"));
+                    }
+                }
+            });
+        }
+    });
+    let _ = fs::remove_dir_all(&base);
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} programs differ\n{}", wrong.len(), wrong.join("\n"));
+    let ran = RAN.load(Ordering::Relaxed) - before;
+    println!("{ran} of {} changed programs ran", rounds * 8);
+    assert!(ran as u64 >= rounds, "too few programs were accepted: {ran}");
+}
