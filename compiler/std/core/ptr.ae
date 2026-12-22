@@ -1,4 +1,8 @@
 from_address[T](address: usize): *var T uses trust
+// The address of a variable. It must not be used after the variable is gone.
+of[T](edit place: T): *var T uses trust
+// Copies text that C gives out, up to the zero at its end.
+text(from: *u8): String uses trust
 
 [T] *var T has {
     read(self): T uses trust

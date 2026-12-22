@@ -68,6 +68,19 @@ pub struct FnDecl {
     pub uses_trust: bool,
     pub body: Option<Body>,
     pub subscript: bool,
+    /// Declared in `extern "c"`
+    pub foreign: Option<Rc<Foreign>>,
+}
+
+/// `extern "c" from "SDL3"`
+#[derive(Debug)]
+pub struct Foreign {
+    pub abi: String,
+    pub library: Option<Name>,
+    /// What C calls the function, if it has another name here:
+    /// `init() = "SDL_Init"`
+    pub symbol: Option<Name>,
+    pub span: Span,
 }
 
 #[derive(Debug)]
@@ -110,6 +123,8 @@ pub struct TypeDecl {
     pub tag: Option<TypeExpr>,
     pub def: TypeDef,
     pub can: Vec<TypeExpr>,
+    /// `@repr(C)`, or declared in `extern "c"`
+    pub like_c: bool,
 }
 
 #[derive(Debug)]

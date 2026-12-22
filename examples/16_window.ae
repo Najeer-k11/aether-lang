@@ -1,0 +1,73 @@
+// A window through the C library SDL3: a box that follows the mouse.
+// Close it, or press Escape, to end.
+import core.ptr
+import std.env
+
+extern "c" from "SDL3" {
+    // Only SDL knows what is in these.
+    type Window
+    type Renderer
+
+    type Rect { x: f32, y: f32, w: f32, h: f32 }
+    // The parts of SDL's events that are used here. An event has 128 bytes.
+    type Event {
+        kind: u32, unused: u32, time: u64, window: u32, which: u32
+        code: u32, x: f32, y: f32, more: [u32; 23]
+    }
+
+    init(what: u32): bool = "SDL_Init"
+    quit() = "SDL_Quit"
+    problem(): *u8 = "SDL_GetError"
+    create(title: str, width: i32, height: i32, flags: u64,
+           edit window: *var Window, edit renderer: *var Renderer): bool = "SDL_CreateWindowAndRenderer"
+    next_event(edit event: Event): bool = "SDL_PollEvent"
+    set_color(on: *var Renderer, r: u8, g: u8, b: u8, a: u8): bool = "SDL_SetRenderDrawColor"
+    clear(on: *var Renderer): bool = "SDL_RenderClear"
+    fill(on: *var Renderer, edit rect: Rect): bool = "SDL_RenderFillRect"
+    show(on: *var Renderer): bool = "SDL_RenderPresent"
+    delay(ms: u32) = "SDL_Delay"
+}
+
+const Video: u32 = 0x20
+const Quit: u32 = 0x100
+const KeyDown: u32 = 0x300
+const MouseMoved: u32 = 0x400
+const Escape: u32 = 41
+
+main() {
+    // With a number, it ends by itself after so many frames.
+    var most = 0
+    for a in env.args().skip(1) { most = a.parse[i32]() else 0 }
+    trust "SDL is only used here, and everything exists until `quit`" {
+        var window: *var Window = null
+        var renderer: *var Renderer = null
+        if not init(Video) or not create("AETHER", 640, 400, 0, edit window, edit renderer) {
+            print("no window: {ptr.text(problem())}")
+            return
+        }
+        var box = Rect(270.0, 150.0, 100.0, 100.0)
+        var event = Event(0, 0, 0, 0, 0, 0, 0.0, 0.0, [0; 23])
+        var frames = 0
+        var open = true
+        while open {
+            while next_event(edit event) {
+                if event.kind == Quit { open = false }
+                if event.kind == KeyDown and event.code == Escape { open = false }
+                if event.kind == MouseMoved {
+                    box.x = event.x - 50.0
+                    box.y = event.y - 50.0
+                }
+            }
+            set_color(renderer, 24, 26, 33, 255)
+            clear(renderer)
+            set_color(renderer, 255, 140, 60, 255)
+            fill(renderer, edit box)
+            show(renderer)
+            frames += 1
+            if frames == most { open = false }
+            delay(8)
+        }
+        quit()
+        print("{frames} frames")
+    }
+}

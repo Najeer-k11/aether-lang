@@ -142,9 +142,24 @@ impl<'a> Lower<'a> {
                     let mut fns = self.children(n, Kind::FnDecl);
                     if let Some(list) = self.child(n, Kind::MemberList) {
                         fns.extend(self.children(list, Kind::FnDecl));
+                        for t in self.children(list, Kind::TypeDecl) {
+                            let mut decl = self.type_decl(t);
+                            if let Some(d) = Rc::get_mut(&mut decl) {
+                                d.like_c = true;
+                            }
+                            module.items.push(Item::Type(decl));
+                        }
                     }
                     for f in fns {
-                        let decl = self.fn_decl(f);
+                        let mut decl = self.fn_decl(f);
+                        let mut foreign = self.foreign(n);
+                        if let Some(d) = Rc::get_mut(&mut decl) {
+                            if self.child(f, Kind::StringExpr).is_some() {
+                                foreign.symbol = self.quoted(f);
+                                d.body = None;
+                            }
+                            d.foreign = Some(Rc::new(foreign));
+                        }
                         module.items.push(Item::Fn(decl));
                     }
                 }
@@ -152,6 +167,23 @@ impl<'a> Lower<'a> {
             }
         }
         module
+    }
+
+    fn foreign(&self, n: NodeId) -> Foreign {
+        let abi = self.quoted(n);
+        Foreign {
+            span: abi.as_ref().map_or(self.span(n), |a| a.span),
+            abi: abi.map_or(String::new(), |a| a.text.to_string()),
+            library: self.child(n, Kind::FromClause).and_then(|c| self.quoted(c)),
+            symbol: None,
+        }
+    }
+
+    /// The text between the quotes of a string in `n`
+    fn quoted(&self, n: NodeId) -> Option<Name> {
+        let s = self.child(n, Kind::StringExpr)?;
+        let text = self.tokens(s).find(|t| t.kind == Kind::StrText).map_or("", |t| self.text(t));
+        Some(Name { text: text.into(), span: self.span(s) })
     }
 
     fn import(&self, n: NodeId) -> Import {
@@ -246,7 +278,25 @@ impl<'a> Lower<'a> {
             uses_trust,
             body,
             subscript,
+            foreign: None,
         })
+    }
+
+    /// All tokens inside a node
+    fn words(&self, n: NodeId) -> Vec<&str> {
+        let mut out = Vec::new();
+        for child in &self.tree.node(n).children {
+            match *child {
+                Element::Token(t) => {
+                    let t = self.tree.tokens[t as usize];
+                    if !t.kind.is_trivia() {
+                        out.push(self.text(t));
+                    }
+                }
+                Element::Node(i) => out.extend(self.words(i)),
+            }
+        }
+        out
     }
 
     fn attributes(&self, n: NodeId) -> Vec<Name> {
@@ -298,6 +348,10 @@ impl<'a> Lower<'a> {
             tag,
             def,
             can: self.child(n, Kind::CanClause).map(|c| self.types(c)).unwrap_or_default(),
+            like_c: self.children(n, Kind::Attribute).into_iter().any(|a| {
+                let words: Vec<&str> = self.words(a);
+                words == ["@", "repr", "(", "C", ")"]
+            }),
         })
     }
 

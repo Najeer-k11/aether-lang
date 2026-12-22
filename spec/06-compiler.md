@@ -85,6 +85,7 @@ Limits:
 - It is a reference, not a fast way to run code: about 100 ns for each simple operation.
 - Tasks take turns on one thread. `par for`, `ThreadPerCore` and the like give the right results but no speed. Data races and memory orderings can't be observed.
 - Not available yet: `select`, waiting (such as `sleep` or `recv`) inside a closure that a library function calls, addresses of devices, and `u128` values above `i128.MAX`. A program that gets there is stopped with a message.
+- It can't call C functions. `aetherc run` builds a program that declares some, and runs the native program instead.
 - Code after the `yield` of a `subscript` doesn't run.
 - The arguments of `x?.f(a)` are evaluated even if `x` is `None`.
 
@@ -98,6 +99,7 @@ Limits:
 - **Memory** of up to 512 bytes comes from an allocator of its own, without locks; the rest comes from `malloc`. An optional `Own[T]` or `^T` is a plain pointer.
 - **Recursion**: small functions that call themselves more than once get copies of themselves put into them. Recursion may also become a loop. A function that calls itself forever then runs forever, instead of stopping when the stack is full.
 - **Tasks** have their own stacks and take turns on one thread. A task that waits gives the thread to another one, and `epoll` waits for sockets and timers.
+- **C functions** ([02 §4.4](02-syntax.md#44-c-functions)) are called directly. Libraries are linked with `-l`; `LIBRARY_PATH` adds places to look for them. While a C function waits, all tasks wait.
 - **Agreement**: the tests run each program both ways and compare the output, the exit status and the message. They do the same with randomly changed programs, and `AETHER_SANITIZE=1 cargo test --test native` adds the memory checks of the C compiler.
 
 Limits:

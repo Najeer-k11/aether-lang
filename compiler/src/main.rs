@@ -86,6 +86,9 @@ fn run(path: &Path, args: Vec<String>) -> ExitCode {
         }
     };
     let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
+    if aetherc::uses_c(&borrowed) {
+        return run_native(path, &args);
+    }
     // As for every process, the first argument is the program itself.
     let arguments = std::iter::once(path.display().to_string()).chain(args).collect();
     let options = Options { output: Output::Direct, steps: None };
@@ -110,6 +113,32 @@ fn run(path: &Path, args: Vec<String>) -> ExitCode {
         }
     }
     ExitCode::from(outcome.status as u8)
+}
+
+/// Only native code can call C functions, so a program that has some is built
+/// and then run.
+fn run_native(path: &Path, args: &[String]) -> ExitCode {
+    let name = format!("aether-run-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    if let Err(e) = std::fs::create_dir(&dir) {
+        eprintln!("error: {}: {e}", dir.display());
+        return ExitCode::from(2);
+    }
+    let program = dir.join(module_name(path));
+    let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()]);
+    if program.exists() {
+        use std::os::unix::process::ExitStatusExt;
+        status = match std::process::Command::new(&program).args(args).status() {
+            Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)) as u8),
+            Err(e) => {
+                eprintln!("error: {}: {e}", program.display());
+                ExitCode::from(2)
+            }
+        };
+    }
+    let _ = std::fs::remove_file(&program);
+    let _ = std::fs::remove_dir(&dir);
+    status
 }
 
 fn build(args: &[String]) -> ExitCode {
@@ -151,7 +180,7 @@ fn build(args: &[String]) -> ExitCode {
     // `src/hello.ae` becomes `hello` in the current directory.
     let name = path.canonicalize().ok().and_then(|p| p.file_stem().map(PathBuf::from)).unwrap_or("program".into());
     let to = to.unwrap_or_else(|| if emit { name.with_extension("c") } else { name });
-    let done = if emit { std::fs::write(&to, code).map_err(|e| e.to_string()) } else { compile(&code, &to) };
+    let done = if emit { std::fs::write(&to, &code.code).map_err(|e| e.to_string()) } else { compile(&code, &to) };
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -162,21 +191,25 @@ fn build(args: &[String]) -> ExitCode {
 }
 
 /// Runs the first C compiler that exists.
-fn compile(code: &str, to: &Path) -> Result<(), String> {
+fn compile(native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let chosen = std::env::var("CC").ok().filter(|c| !c.is_empty());
     let compilers = chosen.map_or(vec!["clang".to_string(), "gcc".into(), "cc".into()], |c| vec![c]);
     for c in &compilers {
-        let child = Command::new(c).args(aetherc::native::FLAGS).arg("-o").arg(to).args(["-x", "c", "-", "-lm"]).stdin(Stdio::piped()).spawn();
+        let child = Command::new(c).args(aetherc::native::FLAGS).arg("-o").arg(to).args(["-x", "c", "-", "-lm"]).args(native.links()).stdin(Stdio::piped()).spawn();
         let mut child = match child {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             r => r.map_err(|e| format!("{c}: {e}"))?,
         };
         // If the compiler gives up early, its status says so.
-        let _ = child.stdin.take().map(|mut pipe| pipe.write_all(code.as_bytes()));
+        let _ = child.stdin.take().map(|mut pipe| pipe.write_all(native.code.as_bytes()));
         let status = child.wait().map_err(|e| format!("{c}: {e}"))?;
-        return if status.success() { Ok(()) } else { Err(format!("{c} couldn't compile the generated code; this is a mistake in aetherc")) };
+        let why = match native.libraries.is_empty() {
+            true => "this is a mistake in aetherc".to_string(),
+            false => format!("check that these libraries are installed: {}", native.libraries.join(", ")),
+        };
+        return if status.success() { Ok(()) } else { Err(format!("{c} couldn't build the generated code; {why}")) };
     }
     Err(format!("no C compiler was found (tried {})", compilers.join(", ")))
 }

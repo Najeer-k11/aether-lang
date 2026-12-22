@@ -525,6 +525,9 @@ impl Interp {
         if self.options.steps.is_some() && outside {
             return trap(format!("`{name}` isn't allowed here"));
         }
+        if self.p.func(f).decl.foreign.is_some() {
+            return trap(format!("`{name}` is a C function, and calling those isn't available in the interpreter yet"));
+        }
         let Some(found) = found else {
             return trap(format!("the library function `{name}` isn't available in the interpreter yet"));
         };

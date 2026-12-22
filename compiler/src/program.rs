@@ -920,7 +920,7 @@ impl Program {
             params,
             ret,
             errors,
-            uses_trust: decl.uses_trust,
+            uses_trust: decl.uses_trust || decl.foreign.is_some() && decl.body.is_none(),
             projects: decl.attributes.iter().any(|a| &*a.text == "projects"),
             exported: decl.exported || interface || matches!(owner, Owner::Ability(_)),
         };

@@ -772,3 +772,79 @@ main() { yield 1 }
 //// builtin_name
 f16(x: i32): i32 = x
 // error 1: `f16` is the name of a built-in type
+
+//// c_types
+type Plain { x: i32 }
+type Mode = Fast | Slow
+@repr(C)
+type Bad { name: String }
+extern "c" from "-Wl,x" { a() }
+extern "rust" { b() }
+extern "c" {
+    c(p: Plain)
+    d(m: Mode)
+    e(b: Bad)
+    f[T](x: T)
+    g(): i32 ! Mode
+    h(move x: i32)
+    i(c: char)
+    j(f: (i32) -> i32)
+    k(): str
+    l(p: *u8?)
+    m(n: i128)
+    n(x: i32 = 3)
+    o(edit s: str)
+    q(p: *Plain, n: usize, v: [u8]): *var Plain
+    r(v: [String])
+}
+extern "c" s(x: i32): i32 { x }
+main() { q(null, 1, [1]) }
+// error 5: `-Wl,x` isn't the name of a library [write only its name: `"SDL3"` for `libSDL3.so`]
+// error 6: there is no ABI named `rust` [write `extern "c"`]
+// error 8: the C function `c` can't use the type `Plain` [write `@repr(C)` before the type to lay it out as C does]
+// error 9: the C function `d` can't use the type `Mode` [use an integer such as `i32` for a C `enum`]
+// error 10: the C function `e` can't use the type `String` [C doesn't know the types of AETHER's library; `str` and slices can be passed to C]
+// error 11: C has no type parameters, so `f` can't have them
+// error 12: C has no errors, so `g` can't have them
+// error 13: a C function can't take over a value [write `x` without `move`]
+// error 14: the C function `i` can't use the type `char` [C's `char` is `u8`]
+// error 15: the C function `j` can't use the type `(i32) -> i32` [functions that C can call aren't available yet]
+// error 16: the C function `k` can't use the type `str` [use a pointer such as `*u8`; `ptr.text` turns C text into a `String`]
+// error 17: the C function `l` can't use the type `*u8?` [a raw pointer can be `null`, so it needs no `?`]
+// error 18: the C function `m` can't use the type `i128` [C has integers of 8, 16, 32 and 64 bits, `f32` and `f64`]
+// error 19: a parameter of the C function `n` can't have a default value
+// error 20: the C function `o` can't use the type `str` [use a pointer such as `*u8`; `ptr.text` turns C text into a `String`]
+// error 22: the C function `r` can't use the type `String` [C doesn't know the types of AETHER's library; `str` and slices can be passed to C]
+// error 24: functions that C can call aren't available yet [remove `extern "c"`]
+// error 25: calling `q` is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+
+//// c_names
+extern "c" {
+    SDL_Init(what: u32): bool
+}
+main() { }
+// error 2: function names start with a lowercase letter [give it another name: `init() = "SDL_Init"`]
+
+//// c_symbols
+extern "c" {
+    init(what: u32): bool = "SDL Init"
+    type Window
+    show(w: Window)
+}
+main() { }
+// error 2: `SDL Init` can't be the name of a C function
+// error 4: the C function `show` can't use the type `Window`
+
+//// c_needs_trust
+extern "c" { abs(n: i32): i32 }
+main() { print(abs(-1))
+    let f = abs
+    print(f(-1)) }
+// error 2: calling `abs` is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+// error 3: using `abs` as a value is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+
+//// c_unknown_type
+extern "c" { type Thing
+    calloc(n: usize, size: usize): *var Thing }
+main() { trust "test" { let t = *calloc(1, 8) } }
+// error 3: only C knows what is in a `Thing`, so it can't be read here

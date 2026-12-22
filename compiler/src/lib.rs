@@ -80,7 +80,7 @@ pub fn run(sources: &[(String, &str)], args: Vec<String>, options: interp::Optio
 /// Turns a program without errors into C code. `files` are the names that
 /// messages of the program use for its files. What can't be compiled yet is
 /// reported like any other error.
-pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option<String>) {
+pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option<native::Compiled>) {
     with_stack(|| {
         let mut code = ownership::Code::default();
         let (mut analysis, program) = analyze_here(sources, Some(&mut code));
@@ -101,6 +101,12 @@ pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option
             }
         }
     })
+}
+
+/// Whether a program calls C functions, which only native code can
+pub fn uses_c(sources: &[(String, &str)]) -> bool {
+    let is_extern = |t: &syntax::Tree| (0..t.nodes.len()).any(|n| t.nodes[n].kind == syntax::Kind::ExternDecl);
+    with_stack(|| sources.iter().any(|(_, src)| src.contains("extern") && is_extern(&parse(src).tree)))
 }
 
 fn with_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {

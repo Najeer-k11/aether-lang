@@ -524,6 +524,15 @@ static bool ae_is_text(ae_slice s) {
     return skip == 0;
 }
 
+/* Text for a C function, which ends with a zero */
+static char* ae_c_text(ae_slice s, char* small, size_t room, const char* at) {
+    if (s.len && memchr(s.ptr, 0, s.len)) ae_trap(at, "text for a C function can't contain a zero byte");
+    char* p = s.len < room ? small : ae_alloc(s.len + 1);
+    if (s.len) memcpy(p, s.ptr, s.len);
+    p[s.len] = 0;
+    return p;
+}
+
 static ae_vec ae_lossy(ae_slice s) {
     ae_vec out = {0};
     const unsigned char* p = s.ptr;
@@ -1819,6 +1828,7 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_argc = argc;
     ae_argv = argv;
     ae_out.lines = isatty(1);
+    atexit(ae_flush); // a C function may end the program
     clock_gettime(CLOCK_MONOTONIC, &ae_started);
     signal(SIGPIPE, SIG_IGN);
     static char spare[1 << 16];

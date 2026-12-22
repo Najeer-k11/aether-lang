@@ -90,6 +90,8 @@ struct Parser<'s> {
     depth: u32,
     labels: Vec<&'s str>,
     interface: bool,
+    /// Inside `extern "c" { ... }`
+    foreign: bool,
 }
 
 fn is_open(k: Kind) -> bool {
@@ -176,6 +178,7 @@ impl<'s> Parser<'s> {
             depth: 0,
             labels: Vec::new(),
             interface: false,
+            foreign: false,
         }
     }
 
@@ -463,7 +466,9 @@ impl<'s> Parser<'s> {
         if self.at(wanted) {
             self.leaf(Kind::Name);
         } else if self.at(wrong_case) {
-            self.error(format!("{what} names start with {case} letter"));
+            let named = format!("give it another name: `init() = \"{}\"`", self.text_at(self.pos));
+            let help = (self.foreign && what == "function").then_some(named.as_str());
+            self.error_help(format!("{what} names start with {case} letter"), help);
             self.leaf(Kind::Name);
         } else if self.cur().is_keyword() && !self.nl() && !is_open(self.nth(1)) {
             let text = self.text_at(self.pos);
@@ -660,16 +665,29 @@ impl<'s> Parser<'s> {
         if self.at(Kind::StrStart) {
             self.string();
         } else {
-            self.error("expected an ABI name such as `\"C\"`");
+            self.error("expected the name of an ABI, such as `\"c\"`");
+        }
+        // The library that has the functions: `extern "c" from "SDL3" { ... }`
+        if self.word_here("from") {
+            self.start(Kind::FromClause);
+            self.bump();
+            if self.at(Kind::StrStart) {
+                self.string();
+            } else {
+                self.error("expected the name of a library, such as `\"SDL3\"`");
+            }
+            self.finish();
         }
         if self.at(Kind::LBrace) {
             self.start(Kind::MemberList);
+            let outer = std::mem::replace(&mut self.foreign, true);
             self.braced(|p| {
                 let mark = p.mark();
                 p.attributes();
                 p.visibility();
-                p.fn_decl(mark, false);
+                if p.at(Kind::Type) { p.type_decl(mark) } else { p.fn_decl(mark, false) }
             });
+            self.foreign = outer;
             self.finish();
         } else {
             let mark = self.mark();
@@ -895,7 +913,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.ty();
             }
-        } else if !self.interface {
+        } else if !self.interface && !self.foreign {
             self.error("expected `{`, `(` or `=` and the definition of this type");
         }
         self.can_clause();

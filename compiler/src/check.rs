@@ -1791,6 +1791,14 @@ impl<'p, 'l> Checker<'p, 'l> {
                 match self.i.shape_of(t) {
                     TyKind::RawPtr(_, to) => {
                         self.needs_trust(e.span, "reading a raw pointer");
+                        if let TyKind::Adt(id, _) = self.i.shape_of(to)
+                            && self.i.p.adt(id).decl.like_c
+                            && matches!(self.i.p.shape(id), Shape::Opaque)
+                        {
+                            let shown = self.i.show(to);
+                            self.error(e.span, format!("only C knows what is in a `{shown}`, so it can't be read here"));
+                            return Ty::ERROR;
+                        }
                         to
                     }
                     TyKind::RegionPtr(to) => to,
@@ -2296,6 +2304,10 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// A function used as a value.
     fn function_value(&mut self, f: FnId, mut map: Map, explicit: &[Ty], e: &Expr) -> Ty {
         let sig = self.i.p.func(f).sig.clone();
+        if sig.uses_trust {
+            // Whoever calls it later doesn't know that it is unsafe.
+            self.needs_trust(e.span, &format!("using `{}` as a value", sig.name));
+        }
         self.generic_arguments(&sig, &mut map, explicit, e.span);
         self.facts.resolved.insert(e.id, Global::Fn(f, type_args(&map)));
         let (ret, errors) = self.result_of(f);

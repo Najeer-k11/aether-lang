@@ -43,6 +43,19 @@ pub struct Problem {
     pub message: String,
 }
 
+/// The C code of a program, and the libraries that it needs
+pub struct Compiled {
+    pub code: String,
+    pub libraries: Vec<String>,
+}
+
+impl Compiled {
+    /// What the C compiler needs to know about the libraries
+    pub fn links(&self) -> impl Iterator<Item = String> {
+        self.libraries.iter().map(|l| format!("-l{l}"))
+    }
+}
+
 /// Where the modules are, to say where a program stopped
 pub struct Source<'a> {
     pub module: ModId,
@@ -147,10 +160,12 @@ struct Gen<'a> {
     title: Rc<str>,
     problems: Vec<Problem>,
     seen: HashSet<(ModId, u32, String)>,
+    /// From `extern "c" from "..."`, for the functions that are used
+    libraries: Vec<String>,
 }
 
 /// The C code of a program, or what stands in the way
-pub fn generate(p: Program, code: Code, sources: &[Source]) -> Result<String, Vec<Problem>> {
+pub fn generate(p: Program, code: Code, sources: &[Source]) -> Result<Compiled, Vec<Problem>> {
     fn shared<K: std::hash::Hash + Eq>(m: HashMap<K, Body>) -> HashMap<K, Rc<Body>> {
         m.into_iter().map(|(k, b)| (k, Rc::new(b))).collect()
     }
@@ -182,13 +197,16 @@ pub fn generate(p: Program, code: Code, sources: &[Source]) -> Result<String, Ve
         title: "main".into(),
         problems: Vec::new(),
         seen: HashSet::new(),
+        libraries: Vec::new(),
     };
     g.find_waits();
     g.program();
     if !g.problems.is_empty() {
         return Err(g.problems);
     }
-    Ok(format!("{RUNTIME}\n{}\n{}\n{}", g.types, g.heads, g.code))
+    let links: String = g.libraries.iter().map(|l| format!(" -l{l}")).collect();
+    let note = if links.is_empty() { String::new() } else { format!("/* Needs{links} */\n") };
+    Ok(Compiled { code: format!("{note}{RUNTIME}\n{}\n{}\n{}", g.types, g.heads, g.code), libraries: g.libraries })
 }
 
 /// A string literal of C
@@ -672,6 +690,11 @@ impl Gen<'_> {
                             }
                         }
                         self.define(t, r + "} u; }")
+                    }
+                    _ if self.p.adt(id).decl.like_c => {
+                        let shown = self.p.show(t);
+                        self.problem(format!("only C knows what is in a `{shown}`, so it can only be used through a pointer"));
+                        "ae_unit".into()
                     }
                     _ => {
                         let shown = self.p.show(t);

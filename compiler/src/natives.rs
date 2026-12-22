@@ -835,6 +835,7 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
             m.heap.set(&p, y)?;
             Ok(Value::Unit)
         },
+        ("core.ptr", "of" | "text") => |_, n, _| trap(format!("`ptr.{}` is for C functions, and those aren't available in the interpreter yet", n.name)),
         ("core.ptr", "from_address") => |_, _, _| trap("the interpreter has no device memory, so an address can't become a pointer"),
         ("std.env", "args") => |m, _, _| {
             let args = m.args.clone();

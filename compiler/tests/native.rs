@@ -23,7 +23,7 @@ fn compiler() -> Option<&'static str> {
     ["clang", "gcc"].into_iter().find(works)
 }
 
-fn compile(cc: &str, code: &str, to: &Path) -> Result<(), String> {
+fn compile(cc: &str, native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> {
     let mut command = Command::new(cc);
     command.args(aetherc::native::FLAGS).arg("-O1");
     if std::env::var_os("AETHER_SANITIZE").is_some() {
@@ -33,14 +33,14 @@ fn compile(cc: &str, code: &str, to: &Path) -> Result<(), String> {
             command.arg("-fno-sanitize=function");
         }
     }
-    command.arg("-o").arg(to).args(["-x", "c", "-", "-lm"]);
+    command.arg("-o").arg(to).args(["-x", "c", "-", "-lm"]).args(native.links());
     let mut child = command.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    child.stdin.take().unwrap().write_all(code.as_bytes()).map_err(|e| e.to_string())?;
+    child.stdin.take().unwrap().write_all(native.code.as_bytes()).map_err(|e| e.to_string())?;
     let done = child.wait_with_output().map_err(|e| e.to_string())?;
     if done.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&done.stderr).into_owned()) }
 }
 
-fn native_code(src: &str) -> Result<String, String> {
+fn native_code(src: &str) -> Result<aetherc::native::Compiled, String> {
     let (analysis, code) = aetherc::native(&[("test".into(), src)], &["test".into()]);
     let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();
     code.ok_or(format!("no native code: {}", messages.join("\n")))
@@ -170,6 +170,29 @@ fn examples() {
     let more = ["09_files", "10_threads", "12_simd", "15_allocator"];
     let read = |n: &str| (n.to_string(), fs::read_to_string(format!("{HERE}/../examples/{n}.ae")).unwrap());
     compare_all("examples", names.iter().chain(&more).map(|n| read(n)).collect());
+}
+
+/// The interpreter can't call C, so the output is written here.
+#[test]
+fn c_functions() {
+    let Some(cc) = compiler() else { return };
+    let src = fs::read_to_string(format!("{HERE}/tests/programs/c_functions.ae")).unwrap();
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c-functions-{}", std::process::id()));
+    compile(cc, &native_code(&src).unwrap(), &to).unwrap();
+    let got = Command::new(&to).output().unwrap();
+    let _ = fs::remove_file(&to);
+    let wanted = "5 6 0 1.5\nQuotient(quot: 3, rem: 2)\n0.625 6\n[7, 7, 7, 1, 1]\n0\n800\nfalse 0\n66\n0 -1\n2 9\nSome(\"it works\") None\n";
+    assert_eq!(String::from_utf8_lossy(&got.stdout), wanted);
+    let message = String::from_utf8_lossy(&got.stderr).into_owned();
+    assert!(message.contains("stopped: text for a C function can't contain a zero byte"), "{message}");
+    assert_eq!(got.status.code(), Some(101));
+}
+
+/// SDL may not be installed, so this only makes the C code.
+#[test]
+fn window_example() {
+    let src = fs::read_to_string(format!("{HERE}/../examples/16_window.ae")).unwrap();
+    assert_eq!(native_code(&src).unwrap().libraries, ["SDL3"]);
 }
 
 /// These need a network, so they are only compiled.

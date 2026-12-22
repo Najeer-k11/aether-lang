@@ -18,6 +18,129 @@ pub fn check_items(p: &mut Program, modules: &[ModId]) {
             check_impl(p, ImplId(i));
         }
     }
+    for f in (0..p.fns.len() as u32).map(FnId) {
+        if modules.contains(&p.func(f).env.module) {
+            check_foreign(p, f);
+        }
+    }
+}
+
+/// A function in `extern "c"` can only use what C knows as well.
+fn check_foreign(p: &mut Program, f: FnId) {
+    let info = p.func(f);
+    let (sig, decl, m) = (info.sig.clone(), info.decl.clone(), info.env.module);
+    let Some(foreign) = &decl.foreign else { return };
+    let name = &decl.name.text;
+    if foreign.abi != "c" {
+        let help = "write `extern \"c\"`".to_string();
+        p.error(m, foreign.span, format!("there is no ABI named `{}`", foreign.abi), Some(help));
+        return;
+    }
+    if let Some(l) = &foreign.library {
+        let good = |c: char| c.is_ascii_alphanumeric() || "_+-.".contains(c);
+        if l.text.is_empty() || l.text.starts_with('-') || !l.text.chars().all(good) {
+            let help = "write only its name: `\"SDL3\"` for `libSDL3.so`".to_string();
+            p.error(m, l.span, format!("`{}` isn't the name of a library", l.text), Some(help));
+            return;
+        }
+    }
+    if let Some(s) = &foreign.symbol {
+        let good = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if s.text.is_empty() || s.text.starts_with(|c: char| c.is_ascii_digit()) || !s.text.chars().all(good) {
+            p.error(m, s.span, format!("`{}` can't be the name of a C function", s.text), None);
+            return;
+        }
+    }
+    if decl.body.is_some() {
+        let help = "remove `extern \"c\"`".to_string();
+        p.error(m, decl.name.span, "functions that C can call aren't available yet", Some(help));
+        return;
+    }
+    if !decl.generics.is_empty() || !matches!(decl.errors, ErrorSpec::None) || sig.self_convention.is_some() {
+        let what = if !decl.generics.is_empty() {
+            "type parameters"
+        } else if sig.self_convention.is_some() {
+            "`self`"
+        } else {
+            "errors"
+        };
+        p.error(m, decl.name.span, format!("C has no {what}, so `{name}` can't have them"), None);
+        return;
+    }
+    for (param, written) in sig.params.iter().zip(&decl.params) {
+        let edits = matches!(param.convention, Convention::Edit | Convention::Out);
+        if let Some(d) = &written.default {
+            p.error(m, d.span, format!("a parameter of the C function `{name}` can't have a default value"), None);
+        }
+        if param.convention == Convention::Move {
+            let help = format!("write `{}` without `move`", param.name);
+            p.error(m, written.name.span, "a C function can't take over a value", Some(help));
+            continue;
+        }
+        let ty = match *p.types.kind(param.ty) {
+            // Text gets a zero at the end; a slice is a pointer to its first element.
+            TyKind::Str if !edits => continue,
+            TyKind::Slice(e) => e,
+            _ => param.ty,
+        };
+        let span = written.ty.as_ref().map_or(written.name.span, |t| t.span);
+        not_in_c(p, m, span, ty, name);
+    }
+    if let (Some(t), Some(written)) = (sig.ret, &decl.ret)
+        && t != Ty::UNIT
+        && t != Ty::NEVER
+    {
+        not_in_c(p, m, written.span, t, name);
+    }
+}
+
+/// Reports a type that C doesn't know.
+fn not_in_c(p: &mut Program, m: ModId, span: Span, t: Ty, name: &str) {
+    let Some((t, help)) = foreign_part(p, t, 0) else { return };
+    let message = format!("the C function `{name}` can't use the type `{}`", p.show(t));
+    p.error(m, span, message, help);
+}
+
+/// The part of a type that C doesn't know, if there is one
+fn foreign_part(p: &mut Program, t: Ty, depth: u32) -> Option<(Ty, Option<String>)> {
+    let help = |s: &str| Some((t, Some(s.to_string())));
+    match p.types.kind(t).clone() {
+        TyKind::Error | TyKind::Bool | TyKind::RawPtr(..) => None,
+        TyKind::Int(i) if matches!(i.bits, 0 | 8 | 16 | 32 | 64) => None,
+        TyKind::Float(32 | 64) => None,
+        TyKind::Int(_) | TyKind::Float(_) => help("C has integers of 8, 16, 32 and 64 bits, `f32` and `f64`"),
+        TyKind::Char => help("C's `char` is `u8`"),
+        TyKind::Str | TyKind::Slice(_) => help("use a pointer such as `*u8`; `ptr.text` turns C text into a `String`"),
+        TyKind::Fn(..) => help("functions that C can call aren't available yet"),
+        TyKind::Refined(..) => help("nothing makes sure that C keeps to this range"),
+        TyKind::Array(e, _) if depth > 0 => foreign_part(p, e, depth + 1),
+        TyKind::Array(..) => help("C can't pass a list like this; use a slice or put it into a record"),
+        TyKind::Adt(id, args) => {
+            if Infer::new(p, p.adt(id).env.clone()).is_option(t).is_some() {
+                return help("a raw pointer can be `null`, so it needs no `?`");
+            }
+            if p.module(p.adt(id).env.module).interface {
+                return help("C doesn't know the types of AETHER's library; `str` and slices can be passed to C");
+            }
+            match p.shape(id) {
+                Shape::Distinct(t) => foreign_part(p, t, depth),
+                Shape::Record(_) if !p.adt(id).decl.like_c => help("write `@repr(C)` before the type to lay it out as C does"),
+                Shape::Record(fs) if fs.is_empty() => Some((t, None)),
+                Shape::Record(_) if depth > 20 => None,
+                Shape::Record(_) => {
+                    let map: Map = p.adt(id).env.params.iter().copied().zip(args.iter().copied()).collect();
+                    let fields = field_types(p, id);
+                    fields.into_iter().find_map(|f| {
+                        let f = p.types.subst(f, &map);
+                        foreign_part(p, f, depth + 1)
+                    })
+                }
+                Shape::Variants(_) => help("use an integer such as `i32` for a C `enum`"),
+                _ => Some((t, None)),
+            }
+        }
+        _ => Some((t, None)),
+    }
 }
 
 /// `Sorted[T]` needs `T` to have the abilities that `Sorted` asks for.

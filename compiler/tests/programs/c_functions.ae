@@ -1,0 +1,69 @@
+// Calls functions of the C library. `tests/native.rs` has the output.
+import core.ptr
+
+@repr(C)
+type Pixel { r: u8, g: u8, b: u8, a: u8, scale: [f32; 3], next: *Pixel }
+type Descriptor = distinct i32
+
+extern "c" {
+    abs(n: i32): i32
+    strlen(text: str): usize
+    getenv(name: str): *u8
+    setenv(name: str, value: str, replace: i32): i32
+    type Quotient { quot: i32, rem: i32 } can Debug
+    type Unknown
+    calloc(n: usize, size: usize): *var Unknown
+    free(p: *var Unknown)
+    div(a: i32, b: i32): Quotient
+    memset(edit place: [u8], value: i32, size: usize): *var u8
+    memcmp(a: [i32], b: [i32], size: usize): i32
+    strtol(text: *u8, edit end: *u8, base: i32): i64
+    dup(from: Descriptor): Descriptor
+    close(d: Descriptor): i32
+    srand(seed: u32)
+    upper(c: i32): i32 = "toupper"
+}
+extern "c" from "m" {
+    frexp(x: f64, edit exponent: i32): f64
+    sqrtf(x: f32): f32
+}
+
+// A safe function around an unsafe one
+variable(name: str): String? {
+    trust "the text is copied at once" {
+        let found = getenv(name)
+        if found.is_null() { None } else { Some(ptr.text(found)) }
+    }
+}
+
+main() {
+    trust "these only look at what they are given" {
+        print("{abs(-5)} {strlen("héllo")} {strlen("")} {sqrtf(2.25)}")
+        print("{div(17, 5):?}")
+        var e: i32 = 0
+        let part = frexp(40.0, edit e)
+        print("{part} {e}")
+        var bytes = Vec[u8].filled(1, len: 5)
+        memset(edit bytes, 7, 3)
+        print("{bytes:?}")
+        print(memcmp([1, 2, 3], [1, 2, 3], 12))
+        let long = String.from("ab").repeat(400)
+        print(strlen(long))
+        srand(1)
+        let block = calloc(1, 16)
+        print("{block.is_null()} {block.cast[u64]().read()}")
+        free(block)
+        let up = [upper(97)].map(n => n + 1)
+        for u in up { print(u) }
+        let other = dup(Descriptor(1))
+        print("{close(other)} {close(other)}")
+        setenv("AETHER_TEST", "it works", 1)
+        var p = Pixel(1, 2, 3, 4, [0.5, 1.0, 2.0], null)
+        let to = ptr.of(edit p)
+        let more = ptr.of(edit e)
+        more.write(9)
+        print("{to.read().scale[2]} {e}")
+    }
+    print("{variable("AETHER_TEST"):?} {variable("AETHER_MISSING"):?}")
+    trust "stops first" { print(strlen("a\0b")) }
+}

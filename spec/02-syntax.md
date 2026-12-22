@@ -152,6 +152,32 @@ An external label (`by k: f32`) is part of the call and must be written: `scale(
 
 `f(x, y)` ≡ `x.f(y)` when `f` is in scope and `x` has no method `f`. When the first parameter is `edit` or `move`, the receiver isn't marked: `v.push(1)`, not `(edit v).push(1)`. This is the one place where a mutation has no word at the call site. The language server highlights such receivers.
 
+### 4.4 C functions
+
+```aether
+extern "c" from "SDL3" {
+    type Window                                    // only SDL knows what is in it
+    type Rect { x: f32, y: f32, w: f32, h: f32 }   // laid out as in C
+
+    init(what: u32): bool = "SDL_Init"             // the name in C, if it is another one
+    set_title(window: *var Window, title: str): bool = "SDL_SetWindowTitle"
+    next_event(edit event: Event): bool = "SDL_PollEvent"
+}
+```
+
+`from` names the library to link with; without it, the function comes from the C library. Types written outside the block need `@repr(C)`. Nothing checks these declarations against the header, so calling such a function needs `trust`. Usually a module keeps the C functions private and exports safe ones.
+
+| AETHER | C |
+|---|---|
+| `i8` to `i64`, `u8` to `u64`, `usize`, `f32`, `f64`, `bool` | the same |
+| `str` | `const char*`; a copy with a zero at the end, which is gone after the call |
+| `[T]` | a pointer to the first element; the length is a parameter of its own |
+| `edit x: T`, `out x: T` | `T*` |
+| `*T`, `*var T` | a pointer, which may be `null` |
+| a record | the `struct`, passed by value |
+
+`ptr.text(p)` copies text that C returns into a `String`, and `ptr.of(edit x)` gives the address of a variable. Not available yet: functions that C can call back, functions with any number of arguments such as `printf`, `union`, and `import c "zlib.h"`.
+
 ## 5. Statements and expressions
 
 ### 5.1 Bindings and construction
@@ -324,7 +350,7 @@ attribute   = "@" path [ "(" args ")" ] ;
 
 const_decl  = "const" uident [ ":" type ] "=" expr ;
 static_decl = "static" [ "var" ] uident ":" type "=" expr ;
-extern_decl = "extern" string ( "{" { fn_sig nl } "}" | fn_decl ) ;
+extern_decl = "extern" string [ "from" string ] ( "{" { fn_sig [ "=" string ] nl | type_decl } "}" | fn_decl ) ;
 
 fn_decl     = [ "comptime" ] fn_sig ( block | "=" expr ) ;
 fn_sig      = lident [ generics ] "(" [ params ] ")"

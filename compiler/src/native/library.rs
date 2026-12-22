@@ -7,7 +7,7 @@
 use std::fmt::Write;
 
 use super::*;
-use crate::ast::BinaryOp;
+use crate::ast::{BinaryOp, Foreign};
 
 /// A call of a library function
 struct Call {
@@ -71,7 +71,9 @@ impl Gen<'_> {
         head.push(')');
         let ability = matches!(self.p.func(f).sig.owner, Owner::Ability(_));
         let here = self.at();
-        let body = if ability { self.of_ability(&owner, &name, &call) } else { self.function_body(&owner, &name, &call, &map) };
+        let body = if let Some(foreign) = self.p.func(f).decl.foreign.clone() {
+            Some(self.foreign(&name, &foreign, &sig, &call))
+        } else if ability { self.of_ability(&owner, &name, &call) } else { self.function_body(&owner, &name, &call, &map) };
         let Some(mut body) = body else {
             self.missing(format!("`{owner}.{name}`"));
             return func;
@@ -84,6 +86,51 @@ impl Gen<'_> {
         let _ = writeln!(self.heads, "{head};");
         let _ = writeln!(self.code, "{head} {{\n    {body}\n}}");
         func
+    }
+
+    /// Calls a C function. It gets a name of its own here, because the runtime
+    /// may already know it with other types.
+    fn foreign(&mut self, name: &str, foreign: &Foreign, sig: &Sig, call: &Call) -> String {
+        if let Some(l) = &foreign.library
+            && !self.libraries.iter().any(|k| **k == *l.text)
+        {
+            self.libraries.push(l.text.to_string());
+        }
+        let (mut types, mut args) = (Vec::new(), Vec::new());
+        let (mut before, mut after) = (String::new(), String::new());
+        for (i, (c, t)) in sig.params.iter().enumerate() {
+            let a = &call.a[i];
+            let edits = matches!(c, Convention::Edit | Convention::Out);
+            match self.kind(*t) {
+                TyKind::Str => {
+                    let _ = write!(before, "char s{i}[256]; char* c{i} = ae_c_text({a}, s{i}, sizeof s{i}, at); ");
+                    let _ = write!(after, "if (c{i} != s{i}) ae_free(c{i}); ");
+                    types.push("const char*".into());
+                    args.push(format!("c{i}"));
+                }
+                TyKind::Slice(_) => {
+                    types.push("void*".into());
+                    args.push(format!("{a}.ptr"));
+                }
+                _ => {
+                    let c = self.c(*t);
+                    types.push(if edits { format!("{c}*") } else { c });
+                    args.push(if edits { format!("&{a}") } else { a.clone() });
+                }
+            }
+        }
+        let nothing = self.is_unit(sig.result) || sig.result == Ty::NEVER;
+        let result = if nothing { "void".to_string() } else { self.c(sig.result) };
+        let own = self.fresh("c_");
+        let symbol = foreign.symbol.as_ref().map_or(name, |s| &*s.text);
+        let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
+        let _ = writeln!(self.heads, "extern {result} {own}({types}) __asm__(\"{symbol}\");");
+        let args = args.join(", ");
+        if nothing {
+            format!("{before}{own}({args}); {after}return ($R){{}};")
+        } else {
+            format!("{before}{result} r_ = {own}({args}); {after}return r_;")
+        }
     }
 
     /// The type or module that a function belongs to, and its name
@@ -848,6 +895,10 @@ impl Gen<'_> {
             ("core.mem", "replace") => "$R r_ = $0; $0 = $1; return r_;".into(),
             ("core.mem", "swap") => format!("{} t_ = $0; $0 = $1; $1 = t_; return ($R){{}};", self.c(t?)),
             ("core.ptr", "from_address") => "return (void*)$0;".into(),
+            ("core.ptr", "of") => "return (void*)&$0;".into(),
+            ("core.ptr", "text") => {
+                "char* p_ = ae_not_null($0, at); return ae_lossy((ae_slice){p_, strlen(p_)});".into()
+            }
             ("std.env", "args") => self.new_generator(
                 "int i;",
                 "",

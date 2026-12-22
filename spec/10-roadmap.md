@@ -18,6 +18,27 @@ Each phase ends with an **exit test**: something that either passes or doesn't. 
 
 Phases 4 to 7 overlap. A realistic total is **4 to 6 years to 1.0**. Rust, Swift and Zig all needed years to stabilize, and there is no reason to expect less here.
 
+### Apps with a user interface
+
+AETHER is also meant for building apps. Linux on the desktop comes first. The steps:
+
+1. Calling C libraries (done).
+2. A window with mouse, keyboard and simple shapes.
+3. Text, through existing libraries.
+4. Layout on the CPU; the GPU only draws.
+5. Widgets and state. UI code is plain functions that run for every frame, without callbacks:
+
+```aether
+counter(edit count: i32) {
+    column(gap: 12) {
+        text("Clicked {count} times")
+        if button("Add one") { count += 1 }
+    }
+}
+```
+
+This is a sketch, not final syntax.
+
 ## 2. Go or no-go gates
 
 | After | Question | If the answer is no |
