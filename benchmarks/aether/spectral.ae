@@ -1,0 +1,37 @@
+a(i: usize, j: usize): f64 = 1.0 / f64((i + j) * (i + j + 1) / 2 + i + 1)
+
+times(v: [f64], edit into: [f64]) {
+    for i in 0..<v.len {
+        var sum = 0.0
+        for j in 0..<v.len { sum += a(i, j) * v[j] }
+        into[i] = sum
+    }
+}
+
+times_transposed(v: [f64], edit into: [f64]) {
+    for i in 0..<v.len {
+        var sum = 0.0
+        for j in 0..<v.len { sum += a(j, i) * v[j] }
+        into[i] = sum
+    }
+}
+
+main() {
+    let n: usize = 2000
+    var u = Vec[f64].filled(1.0, len: n)
+    var v = Vec[f64].filled(0.0, len: n)
+    var t = Vec[f64].filled(0.0, len: n)
+    for _ in 0..<10 {
+        times(u, edit t)
+        times_transposed(t, edit v)
+        times(v, edit t)
+        times_transposed(t, edit u)
+    }
+    var uv = 0.0
+    var vv = 0.0
+    for i in 0..<n {
+        uv += u[i] * v[i]
+        vv += v[i] * v[i]
+    }
+    print("{(uv / vv).sqrt():.9}")
+}

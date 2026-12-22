@@ -1,6 +1,6 @@
 # 09: Benchmark Methodology
 
-There are **no results in this document**, because there is no compiler to measure. It defines what will be measured, how, and which outcome would count as failure.
+There are **no results in this document**. It defines what will be measured, how, and which outcome would count as failure. First results from one laptop, which don't meet all of these rules yet, are in [`benchmarks/`](../benchmarks/README.md).
 
 ## 1. Rules
 

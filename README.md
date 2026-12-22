@@ -28,7 +28,7 @@ main() {
 }
 ```
 
-**Status: specification draft 0.2.** Programs are parsed, type-checked, checked for ownership, and then either run by an interpreter or compiled to a native program through C ([what is checked today](spec/04-types.md#11-what-the-compiler-checks-today), [the interpreter](spec/06-compiler.md#the-interpreter-today), [native code](spec/06-compiler.md#native-code-today)). Tasks still take turns on one thread. Performance statements in the specification are goals to be tested, not results.
+**Status: specification draft 0.2.** Programs are parsed, type-checked, checked for ownership, and then either run by an interpreter or compiled to a native program through C ([what is checked today](spec/04-types.md#11-what-the-compiler-checks-today), [the interpreter](spec/06-compiler.md#the-interpreter-today), [native code](spec/06-compiler.md#native-code-today)). Tasks still take turns on one thread. Performance statements in the specification are goals to be tested, not results; the [first benchmarks](benchmarks/README.md) compare AETHER with C, Rust, Zig, Dart and JavaScript.
 
 ```sh
 cd compiler

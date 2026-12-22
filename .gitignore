@@ -12,3 +12,6 @@ GEMINI.md
 .windsurfrules
 .aider*
 .github/copilot-instructions.md
+
+# Built benchmarks
+benchmarks/build/

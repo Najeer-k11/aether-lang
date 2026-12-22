@@ -1,0 +1,17 @@
+main() {
+    var x: i64 = 42
+    var m = Map[i32, i32].new()
+    for _ in 0..<5_000_000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let key = i32(x / 64 % 500_000)
+        let old = m.get(key) else 0
+        let count = old + 1
+        m.insert(key, count)
+    }
+    var h: i64 = 0
+    for key in 0..<500_000 {
+        let count = m.get(key) else 0
+        h = (h * 31 + i64(count)) % 1_000_000_007
+    }
+    print("{m.len} {h}")
+}

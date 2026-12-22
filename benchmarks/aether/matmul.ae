@@ -1,0 +1,21 @@
+main() {
+    let n: usize = 700
+    var a = Vec[f64].filled(0.0, len: n * n)
+    var b = Vec[f64].filled(0.0, len: n * n)
+    var c = Vec[f64].filled(0.0, len: n * n)
+    for i in 0..<n {
+        for j in 0..<n {
+            a[i * n + j] = f64(i * j % 7 + 1)
+            b[i * n + j] = f64((i + j) % 5 + 1)
+        }
+    }
+    for i in 0..<n {
+        for k in 0..<n {
+            let x = a[i * n + k]
+            for j in 0..<n { c[i * n + j] += x * b[k * n + j] }
+        }
+    }
+    var sum = 0.0
+    for x in c { sum += x }
+    print("{sum:.0}")
+}

@@ -1,0 +1,20 @@
+type Tree { left: Own[Tree]?, right: Own[Tree]? }
+
+build(depth: i32): Tree =
+    if depth == 0 { Tree(None, None) } else { Tree(Some(Own.new(build(depth - 1))), Some(Own.new(build(depth - 1)))) }
+
+count(t: Tree): i32 {
+    var n = 1
+    if t.left is Some(l) { n += count(l) }
+    if t.right is Some(r) { n += count(r) }
+    n
+}
+
+main() {
+    var total = 0
+    for _ in 0..<60 {
+        let t = build(16)
+        total += count(t)
+    }
+    print(total)
+}
