@@ -73,14 +73,106 @@ AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(cons
     _exit(101);
 }
 
-static void* ae_alloc(size_t n) {
+// ---- Memory ---------------------------------------------------------------
+
+// Blocks of up to 512 bytes come from pages that hold only one size. All pages
+// are in one range of addresses, so freeing a block needs no size. A freed
+// block is used again for the same size. Larger blocks come from `malloc`.
+// There are no locks, because tasks take turns on one thread.
+#define AE_SMALL 512
+#define AE_PAGE ((size_t)1 << 16)
+#define AE_PAGES ((size_t)1 << 20)
+
+#if defined(__SANITIZE_ADDRESS__)
+#define AE_ONLY_MALLOC
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define AE_ONLY_MALLOC // so that it can watch every block
+#endif
+#endif
+
+typedef struct { void* free; char *next, *end; } ae_blocks;
+static ae_blocks ae_sizes[AE_SMALL / 16 + 1];
+static char* ae_small;
+static size_t ae_small_used;
+static uint8_t ae_page_size[AE_PAGES]; // in units of 16 bytes
+
+__attribute__((noinline, malloc)) static void* ae_alloc_more(size_t n) {
+#ifndef AE_ONLY_MALLOC
+    if (n <= AE_SMALL) {
+        if (!ae_small) {
+            char* m = mmap(0, AE_PAGE * AE_PAGES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            ae_small = m == MAP_FAILED ? (char*)1 : m;
+        }
+        if (ae_small != (char*)1 && ae_small_used < AE_PAGE * AE_PAGES) {
+            size_t c = (n + 15) / 16 + !n, size = c * 16;
+            char* page = ae_small + ae_small_used;
+            ae_page_size[ae_small_used / AE_PAGE] = (uint8_t)c;
+            ae_small_used += AE_PAGE;
+            ae_sizes[c].next = page + size;
+            ae_sizes[c].end = page + AE_PAGE / size * size;
+            return page;
+        }
+    }
+#endif
     void* p = malloc(n ? n : 1);
     if (AE_UNLIKELY(!p)) ae_trap("memory", "there is no memory for %zu bytes", n);
     return p;
 }
 
+static inline void* ae_alloc(size_t n) {
+#ifndef AE_ONLY_MALLOC
+    if (AE_LIKELY(n <= AE_SMALL)) {
+        size_t c = (n + 15) / 16 + !n;
+        ae_blocks* b = &ae_sizes[c];
+        void* p = b->free;
+        if (AE_LIKELY(p != 0)) {
+            b->free = *(void**)p;
+            return p;
+        }
+        if (AE_LIKELY(b->next != b->end)) {
+            p = b->next;
+            b->next += c * 16;
+            return p;
+        }
+    }
+#endif
+    return ae_alloc_more(n);
+}
+
+// Also takes blocks that `malloc` gave.
+static inline void ae_free(void* p) {
+#ifndef AE_ONLY_MALLOC
+    size_t at = (size_t)((uintptr_t)p - (uintptr_t)ae_small);
+    if (AE_LIKELY(at < ae_small_used)) {
+        ae_blocks* b = &ae_sizes[ae_page_size[at / AE_PAGE]];
+        *(void**)p = b->free;
+        b->free = p;
+        return;
+    }
+#endif
+    free(p);
+}
+
+// The result is 0 if there is no memory.
+static void* ae_resize(void* p, size_t n) {
+#ifndef AE_ONLY_MALLOC
+    size_t at = (size_t)((uintptr_t)p - (uintptr_t)ae_small);
+    if (at < ae_small_used) {
+        size_t size = (size_t)ae_page_size[at / AE_PAGE] * 16;
+        if (n <= size && n > size / 2) return p;
+        void* to = ae_alloc(n);
+        memcpy(to, p, n < size ? n : size);
+        ae_free(p);
+        return to;
+    }
+#endif
+    return realloc(p, n ? n : 1);
+}
+
 static void* ae_zeroed(size_t n) {
-    void* p = calloc(1, n ? n : 1);
+    if (n <= AE_SMALL) return memset(ae_alloc(n), 0, n);
+    void* p = calloc(1, n);
     if (AE_UNLIKELY(!p)) ae_trap("memory", "there is no memory for %zu bytes", n);
     return p;
 }
@@ -93,13 +185,13 @@ static void* ae_box(const void* value, size_t n) {
 
 // ---- Vectors and text -----------------------------------------------------
 
-AE_COLD static void ae_grow(ae_vec* v, size_t more, size_t size) {
+__attribute__((noinline)) static void ae_grow(ae_vec* v, size_t more, size_t size) {
     size_t need = v->len + more, cap = v->cap * 2 < 4 ? 4 : v->cap * 2;
     if (size == 1 && cap < 16) cap = 16;
     if (cap < need) cap = need;
     size_t bytes;
     if (need < more || __builtin_mul_overflow(cap, size, &bytes)) ae_trap("memory", "there is no memory for %zu elements", need);
-    void* data = v->cap ? realloc(v->data, bytes ? bytes : 1) : malloc(bytes ? bytes : 1);
+    void* data = !v->cap ? bytes <= AE_SMALL ? ae_alloc(bytes) : malloc(bytes) : ae_resize(v->data, bytes);
     if (!data) ae_trap("memory", "there is no memory for %zu elements", cap);
     if (!v->cap && v->len) memcpy(data, v->data, v->len * size);
     v->data = data;
@@ -113,7 +205,7 @@ static inline void ae_reserve(ae_vec* v, size_t more, size_t size) {
 }
 
 static inline void ae_free_vec(ae_vec* v) {
-    if (v->cap) free(v->data);
+    if (v->cap) ae_free(v->data);
 }
 
 static inline void ae_put(ae_vec* b, const void* p, size_t n) {
@@ -140,7 +232,7 @@ static void ae_print(ae_slice s) {
         ae_flush();
         if (s.len + 1 > ae_out.cap) {
             ae_out.cap = s.len + 1 < 1 << 16 ? 1 << 16 : s.len + 1;
-            free(ae_out.data);
+            ae_free(ae_out.data);
             ae_out.data = ae_alloc(ae_out.cap);
         }
     }
@@ -159,8 +251,32 @@ static void ae_print_error(ae_slice s) {
     ae_free_vec(&b);
 }
 
+static inline uint64_t ae_load_8(const char* p) {
+    uint64_t x;
+    memcpy(&x, p, 8);
+    return x;
+}
+
+static inline uint32_t ae_load_4(const char* p) {
+    uint32_t x;
+    memcpy(&x, p, 4);
+    return x;
+}
+
+// 1 to 8 bytes as one number. Texts of the same length give the same number
+// only if they are the same.
+static inline uint64_t ae_load_few(const char* p, size_t n) {
+    if (n >= 4) return ae_load_4(p) | (uint64_t)ae_load_4(p + n - 4) << 32;
+    return (uint8_t)p[0] | (uint64_t)(uint8_t)p[n / 2] << 8 | (uint64_t)(uint8_t)p[n - 1] << 16;
+}
+
 static inline bool ae_same(ae_slice a, ae_slice b) {
-    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+    const char *p = a.ptr, *q = b.ptr;
+    size_t n = a.len;
+    if (n != b.len) return false;
+    if (n > 16) return memcmp(p, q, n) == 0;
+    if (n > 8) return ae_load_8(p) == ae_load_8(q) && ae_load_8(p + n - 8) == ae_load_8(q + n - 8);
+    return n == 0 || ae_load_few(p, n) == ae_load_few(q, n);
 }
 
 static inline int ae_order(ae_slice a, ae_slice b) {
@@ -600,7 +716,7 @@ static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
     }
     *out = narrow ? strtof(text, &end) : strtod(text, &end);
     ok = ok && digits && *end == 0 && end != text;
-    if (s.len >= 64) free(text);
+    if (s.len >= 64) ae_free(text);
     return ok;
 }
 
@@ -648,7 +764,7 @@ static void ae_region_end(ae_region* r) {
     }
     while (r->chunks) {
         ae_chunk* next = r->chunks->next;
-        free(r->chunks);
+        ae_free(r->chunks);
         r->chunks = next;
     }
 }
@@ -672,7 +788,7 @@ static inline ae_fn ae_keep_fn(ae_fn f) {
 static inline void ae_drop_fn(ae_fn* f) {
     if (f->env && --f->env->count == 0) {
         if (f->env->drop) f->env->drop(f->env);
-        free(f->env);
+        ae_free(f->env);
     }
 }
 
@@ -712,7 +828,7 @@ static inline void ae_drop_gen(ae_gen** at) {
     ae_gen* g = *at;
     if (g && --g->count == 0) {
         if (g->end) g->end(g);
-        free(g);
+        ae_free(g);
     }
 }
 
@@ -779,6 +895,50 @@ static bool ae_turn(ae_gen* head, const char* at) {
     return true;
 }
 
+// ---- Sorting --------------------------------------------------------------
+
+// Sorts numbers by one byte after another, starting with the lowest. That
+// takes the same few steps for each number, however many there are. `flip` is
+// the sign bit, or 0.
+#define AE_SORT(name, T)                                                                       \
+    static void name(T* x, size_t n, T flip) {                                                 \
+        size_t up = 1, down = 1;                                                               \
+        while (up < n && (T)(x[up - 1] ^ flip) <= (T)(x[up] ^ flip)) up++;                     \
+        if (up == n) return;                                                                   \
+        while (down < n && (T)(x[down - 1] ^ flip) >= (T)(x[down] ^ flip)) down++;             \
+        if (down == n) {                                                                       \
+            for (size_t i = 0; i < n / 2; i++) { T t = x[i]; x[i] = x[n - 1 - i]; x[n - 1 - i] = t; } \
+            return;                                                                            \
+        }                                                                                      \
+        if (n < 128) {                                                                         \
+            for (size_t i = 1; i < n; i++) {                                                   \
+                T v = x[i];                                                                    \
+                size_t j = i;                                                                  \
+                for (; j && (T)(x[j - 1] ^ flip) > (T)(v ^ flip); j--) x[j] = x[j - 1];        \
+                x[j] = v;                                                                      \
+            }                                                                                  \
+            return;                                                                            \
+        }                                                                                      \
+        size_t count[sizeof(T)][256] = {{0}};                                                  \
+        for (size_t i = 0; i < n; i++)                                                         \
+            for (size_t k = 0; k < sizeof(T); k++) count[k][(T)(x[i] ^ flip) >> (k * 8) & 255]++; \
+        T *from = x, *other = ae_alloc(n * sizeof *x), *to = other;                            \
+        for (size_t k = 0; k < sizeof(T); k++) {                                               \
+            size_t* c = count[k];                                                              \
+            if (c[(T)(from[0] ^ flip) >> (k * 8) & 255] == n) continue;                        \
+            size_t at = 0;                                                                     \
+            for (int b = 0; b < 256; b++) { size_t m = c[b]; c[b] = at; at += m; }             \
+            for (size_t i = 0; i < n; i++) to[c[(T)(from[i] ^ flip) >> (k * 8) & 255]++] = from[i]; \
+            T* t = from; from = to; to = t;                                                    \
+        }                                                                                      \
+        if (from != x) memcpy(x, from, n * sizeof *x);                                         \
+        ae_free(other);                                                                        \
+    }
+AE_SORT(ae_sort_8, uint8_t)
+AE_SORT(ae_sort_16, uint16_t)
+AE_SORT(ae_sort_32, uint32_t)
+AE_SORT(ae_sort_64, uint64_t)
+
 // ---- Hashing --------------------------------------------------------------
 
 static inline uint64_t ae_mix(uint64_t h, uint64_t x) {
@@ -787,25 +947,24 @@ static inline uint64_t ae_mix(uint64_t h, uint64_t x) {
     return h ^ h >> 32;
 }
 
-static uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
+static inline uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
     const char* p = s.ptr;
     size_t n = s.len;
     h = ae_mix(h, n);
-    for (; n >= 8; n -= 8, p += 8) {
-        uint64_t x;
-        memcpy(&x, p, 8);
-        h = ae_mix(h, x);
+    if (n > 8) {
+        const char* last = p + n - 8;
+        for (; p < last; p += 8) h = ae_mix(h, ae_load_8(p));
+        return ae_mix(h, ae_load_8(last));
     }
-    uint64_t x = 0;
-    if (n) memcpy(&x, p, n);
-    return n ? ae_mix(h, x) : h;
+    return n ? ae_mix(h, ae_load_few(p, n)) : h;
 }
 
 // ---- Maps and pools -------------------------------------------------------
 
 // Entries are in the order in which they were added, and begin with their
 // hash, which is 0 for one that was removed. `index` has the number of an
-// entry plus one, at the place that its hash leads to.
+// entry plus one, at the place that its hash leads to. The bits above are from
+// the hash, so that most wrong entries needn't be looked at.
 typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; } ae_table;
 typedef struct { size_t len; ae_table* table; } ae_map;
 typedef struct { size_t len; ae_vec slots, free; } ae_pool;
@@ -816,9 +975,9 @@ typedef struct { size_t len; ae_vec slots, free; } ae_pool;
 
 static void ae_free_table(ae_table* t) {
     if (!t) return;
-    free(t->index);
-    free(t->entries);
-    free(t);
+    ae_free(t->index);
+    ae_free(t->entries);
+    ae_free(t);
 }
 
 // Makes room for one more, and leaves out what was removed.
@@ -837,7 +996,7 @@ AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
         memcpy(t->entries + t->used * size, e, size);
         size_t at = (hash >> 7) & t->mask;
         while (t->index[at]) at = (at + 1) & t->mask;
-        t->index[at] = (uint32_t)++t->used;
+        t->index[at] = (uint32_t)++t->used | ((uint32_t)(hash >> 32) & ~(uint32_t)t->mask);
     }
     ae_free_table(old);
     m->table = t;
@@ -851,7 +1010,7 @@ static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
     memcpy(e, &hash, 8);
     size_t at = (hash >> 7) & t->mask;
     while (t->index[at]) at = (at + 1) & t->mask;
-    t->index[at] = (uint32_t)++t->used;
+    t->index[at] = (uint32_t)++t->used | ((uint32_t)(hash >> 32) & ~(uint32_t)t->mask);
     m->len++;
     return e;
 }
@@ -930,7 +1089,7 @@ static int ae_open(ae_slice path, int flags) {
     do fd = open(p, flags | O_CLOEXEC, 0666);
     while (fd < 0 && errno == EINTR);
     int e = errno;
-    free(p);
+    ae_free(p);
     errno = e;
     return fd;
 }
@@ -969,8 +1128,8 @@ static bool ae_write_atomic(ae_slice path, ae_slice s) {
     if (asprintf(&part, "%s.%d.part", to, (int)getpid()) < 0) ae_trap("memory", "there is no memory for a path");
     bool good = ae_write_path((ae_slice){part, strlen(part)}, s) && rename(part, to) == 0;
     int e = errno;
-    free(part);
-    free(to);
+    ae_free(part);
+    ae_free(to);
     errno = e;
     return good;
 }
@@ -997,7 +1156,7 @@ static bool ae_exists(ae_slice path) {
     char* p = ae_path(path);
     struct stat info;
     bool found = p && stat(p, &info) == 0;
-    free(p);
+    ae_free(p);
     return found;
 }
 
@@ -1006,7 +1165,7 @@ static bool ae_unlink(ae_slice path) {
     if (!p) return false;
     bool good = unlink(p) == 0;
     int e = errno;
-    free(p);
+    ae_free(p);
     errno = e;
     return good;
 }
@@ -1086,7 +1245,7 @@ static ae_heap ae_round, ae_next_round, ae_timers;
 static ae_task** ae_heap_room(ae_heap* h) {
     if (h->len == h->cap) {
         h->cap = h->cap ? h->cap * 2 : 64;
-        h->items = realloc(h->items, h->cap * sizeof *h->items);
+        h->items = ae_resize(h->items, h->cap * sizeof *h->items);
         if (!h->items) ae_trap("memory", "there is no memory for %zu tasks", h->cap);
     }
     return &h->items[h->len++];
@@ -1331,7 +1490,7 @@ static void ae_release(ae_task* t, const char* at, bool quiet) {
         ae_trap(at, "a task failed, but nobody joined it: %.*s", (int)text.len, (char*)text.data);
     }
     if (t->has && t->kind->drop) t->kind->drop(t->result);
-    free(t);
+    ae_free(t);
 }
 
 static void ae_task_main(void) {
@@ -1427,7 +1586,7 @@ static bool ae_wait_for(ae_task** tasks, size_t n, bool* failed, const char* at)
         stopped = !ae_wait(0, AE_NEVER, at);
     }
     for (size_t i = 0; i < n; i++) ae_dequeue(&w[i]);
-    free(w);
+    ae_free(w);
     return !stopped;
 }
 

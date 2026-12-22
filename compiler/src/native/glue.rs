@@ -53,6 +53,11 @@ impl Gen<'_> {
         b
     }
 
+    /// Code in which `P` and `Q` stand for the variants of `p` and `q`
+    fn tags(&mut self, code: &str, t: Ty) -> String {
+        code.replace('P', &self.tag("(*p)", t)).replace('Q', &self.tag("(*q)", t))
+    }
+
     pub(super) fn has_glue(&mut self, g: Glue, t: Ty) -> bool {
         match g {
             Glue::Drop | Glue::Parts => self.drops(t),
@@ -162,7 +167,7 @@ impl Gen<'_> {
                         }
                     }
                     if !cases.is_empty() {
-                        out = format!("switch (p->tag) {{ {cases}default: break; }}");
+                        out = format!("switch ({}) {{ {cases}default: break; }}", self.tag("(*p)", t));
                     }
                 }
                 _ => return None,
@@ -351,7 +356,7 @@ impl Gen<'_> {
         match parts {
             Some(parts) => {
                 let tag = matches!(self.kind(t), TyKind::Adt(id, _) if matches!(self.p.adt(*id).shape, Shape::Variants(_)));
-                format!("{}{parts} return true;", if tag { "if (p->tag != q->tag) return false; " } else { "" })
+                format!("{}{parts} return true;", if tag { self.tags("if (P != Q) return false; ", t) } else { String::new() })
             }
             None => {
                 let shown = self.p.show(t);
@@ -411,7 +416,7 @@ impl Gen<'_> {
         match parts {
             Some(parts) => {
                 let tag = matches!(self.kind(t), TyKind::Adt(id, _) if matches!(self.p.adt(*id).shape, Shape::Variants(_)));
-                let tag = if tag { "if (p->tag != q->tag) return p->tag < q->tag ? -1 : 1; " } else { "" };
+                let tag = if tag { self.tags("if (P != Q) return P < Q ? -1 : 1; ", t) } else { String::new() };
                 format!("{tag}{parts} return 0;")
             }
             None => {
@@ -462,7 +467,7 @@ impl Gen<'_> {
         match parts {
             Some(parts) => {
                 let tag = matches!(self.kind(t), TyKind::Adt(id, _) if matches!(self.p.adt(*id).shape, Shape::Variants(_)));
-                format!("{}{parts} return h;", if tag { "h = ae_mix(h, p->tag); " } else { "" })
+                format!("{}{parts} return h;", if tag { self.tags("h = ae_mix(h, P); ", t) } else { String::new() })
             }
             None => {
                 let shown = self.p.show(t);
@@ -675,7 +680,7 @@ impl Gen<'_> {
             return self.debug_fields(t, "");
         };
         let Some(vs) = self.variants(id) else { return self.debug_fields(t, &name) };
-        let mut out = String::from("switch (p->tag) { ");
+        let mut out = self.tags("switch (P) { ", t);
         for (v, info) in vs.iter().enumerate() {
             let parts = self.parts_of(id, &args, Some(v as u32));
             let one = self.debug_list(&info.name, &format!("p->u.v{v}."), &parts);
@@ -857,6 +862,10 @@ impl Gen<'_> {
         }
         if ca == cb && !ca.starts_with('T') {
             return "return v;".into();
+        }
+        // A value that nobody uses
+        if self.is_unit(to) && !self.drops(from) {
+            return "return (ae_unit){};".into();
         }
         let (x, y) = (self.p.show(from), self.p.show(to));
         self.missing(format!("turning `{x}` into `{y}`"));

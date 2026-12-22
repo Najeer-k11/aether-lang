@@ -73,8 +73,9 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
     }
     let _ = fs::remove_file(&file);
     // A program that goes on forever is a difference, too.
+    let endless = wanted.trap.as_ref().is_some_and(|t| t.message.contains("the stack is full"));
     let got = Command::new("timeout")
-        .arg("20")
+        .arg(if endless { "3" } else { "20" })
         .arg(&program)
         .arg(&file)
         .current_dir(dir)
@@ -85,14 +86,20 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
     RAN.fetch_add(1, Ordering::Relaxed);
     let (stdout, stderr) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
     // The C compiler may turn endless recursion into an endless loop.
-    let endless = wanted.trap.as_ref().is_some_and(|t| t.message.contains("the stack is full"));
     if endless && got.status.code() == Some(124) {
         return None;
     }
     if got.status.code() != Some(wanted.status) {
         return Some(format!("status {:?} instead of {}\n{stderr}", got.status.code(), wanted.status));
     }
-    if stdout != wanted.stdout {
+    // Tasks that wake up at the same time may do so in any order.
+    let lines = |s: &str| {
+        let mut lines: Vec<String> = s.lines().map(String::from).collect();
+        lines.sort();
+        lines
+    };
+    let any_order = steps.is_some() && src.contains("sleep") && lines(&stdout) == lines(&wanted.stdout);
+    if stdout != wanted.stdout && !any_order {
         let line = stdout.lines().zip(wanted.stdout.lines()).position(|(a, b)| a != b);
         let line = line.unwrap_or(stdout.lines().count().min(wanted.stdout.lines().count()));
         let show = |s: &str| s.lines().nth(line).unwrap_or("<nothing>").to_string();

@@ -4,15 +4,19 @@ Nine small programs, each written the usual way in six languages, with the same 
 
 ## Where AETHER loses
 
-- **`fib`: 1.5 times slower than C.** This is the price of overflow and stack checks. Rust with overflow checks and safe Zig are slightly slower than AETHER here.
 - **`spectral`: 1.3 times slower than C**, 1.15 times slower than Rust with overflow checks. The checks on its index arithmetic can't be proven unnecessary; without them it is as fast as C.
-- **`nbody`: 1.3 times slower than C**, 1.1 times slower than Rust. C knows that there are exactly 5 bodies. Without knowing it, C needs about 137 ms, more than AETHER.
-- **`words`: 1.3 times slower than C**, 1.2 times slower than Rust.
-- **`map`: 1.2 times slower than C**, 1.1 times slower than Rust.
-- **`sort`: 2.6 times slower than Rust**, whose sort is far more refined than the plain merge sort of AETHER. C is slower because `qsort` calls a function for each comparison.
-- **`trees`: Dart is twice as fast**, because a garbage collector allocates small objects very cheaply. AETHER is ahead of Rust and close to C, which use the same `malloc`.
+- **`nbody`: 1.3 times slower than C**, 1.1 times slower than Rust. The checks cost nothing here. clang does two calculations at a time with SIMD, and it finds more such pairs in the C program than in the code that AETHER generates. Without SIMD both take 140 ms, and C built with gcc takes about 135 ms.
+- **`words`: 1.3 times slower than Zig**, and about as fast as C and Rust.
 
-`sort` flatters AETHER in the average: without it, AETHER takes 1.19 times as long as C.
+`matmul`, `sieve` and `map` are as fast as in C.
+
+## Where AETHER wins, and why
+
+- **`sort`: 10 times faster than C.** Numbers are sorted byte by byte (radix sort) instead of by comparing them. This works for lists of numbers and `char`. Anything else uses a merge sort, which is much closer to the others.
+- **`trees`: 3 times faster than C.** Small blocks come from an allocator without locks, because tasks take turns on one thread. It will need changes when they don't. An optional `Own` is stored as a plain pointer.
+- **`fib`: 1.6 times faster than clang's C.** `aetherc` puts copies of small recursive functions into themselves. gcc does this too: with it, the C program needs about 98 ms, less than AETHER.
+
+`sort` counts for much in the average: without it, AETHER takes 0.87 times as long as C. An expert could make the C programs faster in the same ways; these compare what each language does by itself.
 
 ## Results
 
@@ -20,32 +24,32 @@ Time in milliseconds, median:
 
 |  | C | AETHER | Rust | Rust checked | Zig safe | Zig fast | Dart | Node |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| hello | 0.5 | 0.8 | 0.6 | 0.6 | 0.5 | 0.5 | 2.0 | 20.3 |
-| fib | 205 | 317 | 238 | 335 | 355 | 210 | 463 | 637 |
-| nbody | 98 | 124 | 112 | 112 | 101 | 102 | 151 | 226 |
-| spectral | 133 | 171 | 133 | 148 | 151 | 133 | 168 | 242 |
-| matmul | 63 | 64 | 62 | 62 | 131 | 98 | 246 | 355 |
-| sieve | 163 | 151 | 166 | 166 | 159 | 156 | 180 | 213 |
-| sort | 201 | 102 | 39 | 40 | 183 | 156 | 154 | 153 |
-| map | 68 | 81 | 74 | 76 | 69 | 64 | 136 | 205 |
-| words | 116 | 155 | 127 | 128 | 98 | 91 | 196 | 273 |
-| trees | 145 | 157 | 186 | 185 | 162 | 116 | 78 | 122 |
-| **compared to C** | **1.00x** | **1.08x** | **0.90x** | **0.95x** | **1.15x** | **0.97x** | **1.44x** | **1.96x** |
+| hello | 0.6 | 0.8 | 0.7 | 0.6 | 0.5 | 0.5 | 2.0 | 20.2 |
+| fib | 202 | 125 | 238 | 334 | 354 | 210 | 462 | 621 |
+| nbody | 98 | 124 | 111 | 111 | 101 | 101 | 150 | 225 |
+| spectral | 132 | 170 | 133 | 147 | 150 | 132 | 167 | 239 |
+| matmul | 57 | 56 | 56 | 56 | 128 | 97 | 244 | 352 |
+| sieve | 179 | 183 | 180 | 180 | 180 | 175 | 196 | 224 |
+| sort | 200 | 21 | 39 | 39 | 182 | 155 | 154 | 152 |
+| map | 68 | 67 | 73 | 74 | 68 | 64 | 135 | 203 |
+| words | 112 | 117 | 126 | 127 | 95 | 89 | 192 | 270 |
+| trees | 144 | 46 | 186 | 184 | 161 | 115 | 74 | 122 |
+| **compared to C** | **1.00x** | **0.69x** | **0.90x** | **0.95x** | **1.17x** | **0.98x** | **1.45x** | **1.97x** |
 
 Peak memory in MB:
 
 |  | C | AETHER | Rust | Rust checked | Zig safe | Zig fast | Dart | Node |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | hello | 2 | 4 | 2 | 2 | 1 | 1 | 8 | 49 |
-| fib | 2 | 4 | 2 | 2 | 1 | 1 | 8 | 56 |
-| nbody | 2 | 4 | 2 | 2 | 1 | 1 | 8 | 59 |
-| spectral | 2 | 4 | 2 | 2 | 1 | 1 | 8 | 59 |
-| matmul | 13 | 16 | 13 | 13 | 12 | 12 | 22 | 70 |
-| sieve | 40 | 42 | 40 | 40 | 39 | 39 | 46 | 95 |
-| sort | 17 | 20 | 18 | 18 | 10 | 10 | 16 | 67 |
-| map | 14 | 20 | 16 | 16 | 14 | 14 | 32 | 85 |
-| words | 13 | 14 | 10 | 10 | 6 | 5 | 50 | 87 |
-| trees | 6 | 10 | 6 | 6 | 3 | 3 | 48 | 94 |
+| fib | 2 | 6 | 2 | 2 | 1 | 1 | 7 | 56 |
+| nbody | 2 | 6 | 2 | 2 | 1 | 1 | 8 | 59 |
+| spectral | 2 | 6 | 2 | 2 | 1 | 1 | 8 | 59 |
+| matmul | 13 | 18 | 13 | 13 | 12 | 12 | 22 | 71 |
+| sieve | 40 | 44 | 40 | 40 | 39 | 39 | 46 | 95 |
+| sort | 17 | 22 | 18 | 18 | 10 | 10 | 16 | 67 |
+| map | 14 | 22 | 16 | 16 | 14 | 14 | 32 | 85 |
+| words | 13 | 15 | 10 | 10 | 6 | 5 | 50 | 88 |
+| trees | 6 | 6 | 6 | 6 | 3 | 3 | 48 | 94 |
 
 Size of the hello program in KB, without symbols:
 
@@ -53,21 +57,26 @@ Size of the hello program in KB, without symbols:
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | hello | 14 | 14 | 329 | 329 | 588 | 491 | 6410 | - |
 
-Widest 95% confidence interval: 12.1% of the median.
+Widest 95% confidence interval: 8.2% of the median.
 
 "Compared to C" is the geometric mean over the nine programs, without `hello`. Differences below about 10% on `sieve` and `matmul` mean nothing: they depend on memory speed and vary the most between runs.
 
-## What changed since the first run
+## What changed
 
-The first run, earlier on the same day, had AETHER at 1.45 times C. Two changes to the compiler, neither made for one program:
+All on the same day, in milliseconds. None of the changes was made for one program only.
 
-| | first | now | why |
-|---|---:|---:|---|
-| matmul | 231 | 64 | Loops count in a form that lets the C compiler prove the checks unnecessary and use SIMD |
-| spectral | 458 | 171 | `aetherc` passes `-O3` instead of `-O2` |
-| nbody | 147 | 124 | both |
-
-The effect on `matmul` doesn't depend on a size that is known in advance: with one read at run time, AETHER and Rust both take about 60 ms.
+| | first | loops, `-O3` | library, recursion |
+|---|---:|---:|---:|
+| fib | 316 | 317 | 125 |
+| nbody | 147 | 124 | 124 |
+| spectral | 458 | 171 | 170 |
+| matmul | 231 | 64 | 56 |
+| sieve | 180 | 151 | 183 |
+| sort | 101 | 102 | 21 |
+| map | 80 | 81 | 67 |
+| words | 154 | 155 | 117 |
+| trees | 153 | 157 | 46 |
+| **compared to C** | **1.45x** | **1.08x** | **0.69x** |
 
 ## What the columns mean
 

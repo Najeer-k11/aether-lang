@@ -54,8 +54,9 @@ enum Special {
     Index(Ty),
     /// What a `subscript` gave
     Element(Ty),
-    /// Counts through a range of these numbers.
-    Count(Ty),
+    /// Counts through a range of these numbers. `true` if it ends before the
+    /// last number of the type.
+    Count(Ty, bool),
     /// Counts elements.
     Start,
     Tasks,
@@ -108,6 +109,8 @@ struct Frame {
     stops: bool,
     /// What happens right before the function returns
     ends: String,
+    /// Temporaries with a range `a..<b`
+    plain: HashSet<Local>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -271,7 +274,42 @@ impl Gen<'_> {
         let head = self.head(&name, &sig, subscript);
         let mut f = self.frame(Source::Fn(body), map, &sig, &[], is_drop);
         self.blocks(&mut f);
-        self.finish(f, head, String::new());
+        let before = self.code.len();
+        self.finish(f, head.clone(), String::new());
+        self.unroll(&name, &head, before);
+    }
+
+    /// A small function that calls itself more than once gets copies of itself
+    /// put into it, so that there are fewer calls. C compilers do that for
+    /// other functions only. The function starts at `before` in the code.
+    fn unroll(&mut self, name: &str, head: &str, before: usize) {
+        // Statements in all copies together
+        const MOST: usize = 900;
+        let call = format!("{name}(");
+        let text = &self.code[before + head.len()..];
+        let calls = text.matches(&call).count();
+        let size = text.lines().filter(|l| l.starts_with("    {")).count();
+        if calls < 2 {
+            return;
+        }
+        let (mut levels, mut copies, mut all) = (0, 1, size);
+        while levels < 4 && all + copies * calls * size <= MOST {
+            copies *= calls;
+            all += copies * size;
+            levels += 1;
+        }
+        let text = text.to_string();
+        self.code.truncate(before);
+        for level in (0..=levels).rev() {
+            // The innermost copy calls the function itself.
+            let own = if level == 0 { call.clone() } else { format!("{name}_{level}(") };
+            let next = if level == levels { call.clone() } else { format!("{name}_{}(", level + 1) };
+            if level > 0 {
+                self.code += "__attribute__((always_inline)) inline ";
+            }
+            self.code += &head.replace(&call, &own);
+            self.code += &text.replace(&call, &next);
+        }
     }
 
     pub(super) fn closure_body(&mut self, job: ClosureJob) {
@@ -382,7 +420,7 @@ impl Gen<'_> {
         let result = slots[0].ty;
         let views = |k: &TyKind| matches!(k, TyKind::Str | TyKind::Slice(_) | TyKind::RegionPtr(_));
         let gives_views = slots[0].view || body.subscript || self.p.types.contains(result, &views);
-        Frame { source, map, slots, out: String::new(), is_drop, gives_views, stops, ends: String::new() }
+        Frame { source, map, slots, out: String::new(), is_drop, gives_views, stops, ends: String::new(), plain: HashSet::new() }
     }
 
     fn finish(&mut self, f: Frame, head: String, start: String) {
@@ -392,7 +430,8 @@ impl Gen<'_> {
                 Special::No => l.c.clone(),
                 Special::Index(t) => self.c(t),
                 Special::Element(_) => "void*".into(),
-                Special::Count(t) => format!("struct {{ {} next, end; bool more; }}", self.c(t)),
+                Special::Count(t, true) => format!("struct {{ {} next, end; }}", self.c(t)),
+                Special::Count(t, false) => format!("struct {{ {} next, end; bool more; }}", self.c(t)),
                 Special::Start => "size_t".into(),
                 Special::Tasks => "ae_scope".into(),
             };
@@ -766,9 +805,9 @@ impl Gen<'_> {
                     if let Some(to) = self.std_args(ty, "Own").map(|a| a[0]) {
                         let c = self.c(to);
                         let one = self.drop_rest(f, l, &format!("(*({c}*){e})"), to, &deeper(Proj::Deref(Pointer::Own)));
-                        format!("{one}free({e}); ")
+                        format!("{one}ae_free({e}); ")
                     } else if let Some(vs) = self.variants(id) {
-                        let mut out = format!("switch ({e}.tag) {{ ");
+                        let mut out = format!("switch ({}) {{ ", self.tag(e, ty));
                         for v in 0..vs.len() as u32 {
                             let _ = write!(out, "case {v}: ");
                             for (i, (_, t)) in self.parts_of(id, &args, Some(v)).into_iter().enumerate() {
@@ -954,7 +993,13 @@ impl Gen<'_> {
                     let shown = self.p.show(ty);
                     return self.missing(format!("a loop over `{shown}`"));
                 };
-                f.slots[*state as usize].special = Special::Count(elem);
+                let plain = range.proj.is_empty() && f.plain.contains(&range.local);
+                f.slots[*state as usize].special = Special::Count(elem, plain);
+                if plain {
+                    let c = self.c(elem);
+                    let _ = write!(f.out, "l{state}.next = ({c}){e}.lo; l{state}.end = ({c}){e}.hi; ");
+                    return;
+                }
                 let (c, most) = (self.c(elem), self.int(elem).map_or(i128::MAX, IntTy::max));
                 let at = self.at();
                 let _ = write!(
@@ -1287,6 +1332,9 @@ impl Gen<'_> {
             }
             Op::Range { start, end, inclusive } => {
                 let r = self.fresh("t");
+                if whole && start.is_some() && end.is_some() && !inclusive && f.source.body().locals[p.local as usize].kind == LocalKind::Temp {
+                    f.plain.insert(p.local);
+                }
                 let _ = write!(f.out, "ae_range {r} = {{}}; ");
                 for (p, name) in [(start, "lo"), (end, "hi")] {
                     let Some(p) = p else { continue };
@@ -1556,6 +1604,9 @@ impl Gen<'_> {
         let out = self.fresh("t");
         let _ = write!(f.out, "ae_vec {out} = {{}}; ");
         let to = format!("&{out}");
+        // Most of the time, one block is enough.
+        let guess = pieces.iter().map(|p| if let Piece::Text(t) = p { t.len() } else { 8 }).sum::<usize>();
+        let _ = write!(f.out, "ae_reserve({to}, {}, 1); ", guess.next_multiple_of(16));
         let mut values = from.iter();
         for p in pieces {
             let (ty, spec) = match p {
@@ -1983,6 +2034,11 @@ impl Gen<'_> {
                 }
             }
             Test::Number { state, item } => {
+                if let Special::Count(_, true) = f.slots[*state as usize].special {
+                    let _ = write!(f.out, "if (l{state}.next < l{state}.end) l{item} = l{state}.next++; else goto b{}; ", b.next[1]);
+                    let _ = write!(f.out, "goto b{}; ", b.next[0]);
+                    return;
+                }
                 let _ = write!(
                     f.out,
                     "if (l{state}.next < l{state}.end) l{item} = l{state}.next++; \
@@ -2062,7 +2118,8 @@ impl Gen<'_> {
                     _ => {}
                 }
                 if let Some(i) = tag {
-                    all.insert(0, format!("{e}.tag == {i}"));
+                    let tag = self.tag(&e, ty);
+                    all.insert(0, format!("{tag} == {i}"));
                 }
                 if all.is_empty() { "true".into() } else { format!("({})", all.join(" && ")) }
             }

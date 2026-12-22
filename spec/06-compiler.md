@@ -95,7 +95,8 @@ Limits:
 - **Generics** are copied for every type they are used with. A closure is a code pointer and an environment.
 - **Checks** stay: overflow, bounds, division, stack depth. A failed one ends the program with status 101 and names the position. The interpreter also prints the calls that led there; native programs don't.
 - **Loops** over a range count in a form that lets the C compiler prove many checks unnecessary, and use SIMD where they are gone.
-- **Recursion** may become a loop. A function that calls itself forever then runs forever, instead of stopping when the stack is full.
+- **Memory** of up to 512 bytes comes from an allocator of its own, without locks; the rest comes from `malloc`. An optional `Own[T]` or `^T` is a plain pointer.
+- **Recursion**: small functions that call themselves more than once get copies of themselves put into them. Recursion may also become a loop. A function that calls itself forever then runs forever, instead of stopping when the stack is full.
 - **Tasks** have their own stacks and take turns on one thread. A task that waits gives the thread to another one, and `epoll` waits for sockets and timers.
 - **Agreement**: the tests run each program both ways and compare the output, the exit status and the message. They do the same with randomly changed programs, and `AETHER_SANITIZE=1 cargo test --test native` adds the memory checks of the C compiler.
 

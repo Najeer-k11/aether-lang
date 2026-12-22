@@ -160,18 +160,18 @@ impl Gen<'_> {
                 if d.is_empty() {
                     return Some("ae_free_vec(p);".into());
                 }
-                format!("if (p->cap) {{ {c}* x = p->data; for (size_t i = 0; i < p->len; i++) {d} free(x); }}")
+                format!("if (p->cap) {{ {c}* x = p->data; for (size_t i = 0; i < p->len; i++) {d} ae_free(x); }}")
             }
             "Own" => {
                 let of = self.std_args(t, "Own")?[0];
                 if matches!(self.kind(of), TyKind::Any(..)) {
                     self.need_kinds();
-                    return Some("if (ae_kinds[p->type].drop) ae_kinds[p->type].drop(p->ptr); free(p->ptr);".into());
+                    return Some("if (ae_kinds[p->type].drop) ae_kinds[p->type].drop(p->ptr); ae_free(p->ptr);".into());
                 }
                 let c = self.c(of);
-                format!("{}free(*p);", self.drop_at(&format!("(*({c}*)*p)"), of))
+                format!("{}ae_free(*p);", self.drop_at(&format!("(*({c}*)*p)"), of))
             }
-            "RegionCell" | "Atomic" => "free(*p);".into(),
+            "RegionCell" | "Atomic" => "ae_free(*p);".into(),
             "File" | "TcpStream" | "TcpListener" => "close(*p);".into(),
             "Task" => "ae_release(*p, (*p)->at, false);".into(),
             "Sender" | "Receiver" => {
@@ -182,7 +182,7 @@ impl Gen<'_> {
                 } else {
                     format!("{c}* x = (*p)->items.data; for (size_t i = (*p)->first; i < (*p)->items.len; i++) {{ {one}}} ")
                 };
-                format!("if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); free(*p);")
+                format!("if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);")
             }
             "Mutex" | "RwLock" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
@@ -205,7 +205,7 @@ impl Gen<'_> {
                 format!("{last}{}ae_free_vec(&p->buffer);", self.drop_at("p->to", args[0]))
             }
             "Generator" | "Stream" => "ae_drop_gen(p);".into(),
-            "Region" => "ae_region_end(*p); free(*p);".into(),
+            "Region" => "ae_region_end(*p); ae_free(*p);".into(),
             "Map" | "Set" => {
                 let (e, k, v) = self.entry(t)?;
                 let one = self.drop_at("e->k", k) + &self.drop_at("e->v", v);
@@ -338,7 +338,7 @@ impl Gen<'_> {
                 self.code,
                 "{head} {{\n    uint64_t h = {hash} | 1;\n    *hash = h;\n    ae_table* t = m->table;\n    if (!t) return 0;\n    \
                  for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {{\n        uint32_t n = t->index[i];\n        \
-                 if (!n) return 0;\n        struct {e}* e = (struct {e}*)t->entries + (n - 1);\n        \
+                 if (!n) return 0;\n        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;\n        n &= (uint32_t)t->mask;\n        struct {e}* e = (struct {e}*)t->entries + (n - 1);\n        \
                  if (e->hash == h && {equal}) return e;\n    }}\n}}"
             );
         }
@@ -856,7 +856,7 @@ impl Gen<'_> {
                 "false",
             ),
             ("std.env", "get") => format!(
-                "char* n = strndup($0.ptr, $0.len); char* v = getenv(n); free(n); if (!v) {NONE} {}",
+                "char* n = strndup($0.ptr, $0.len); char* v = getenv(n); ae_free(n); if (!v) {NONE} {}",
                 some("((ae_slice){v, strlen(v)})")
             ),
             ("std.log", _) => format!(
@@ -1175,7 +1175,7 @@ impl Gen<'_> {
         let owned = if call.owned { "true" } else { "false" };
         let payload = "$0.u.v1.f0";
         Some(match name {
-            "is_some" => "return $0.tag == 1;".into(),
+            "is_some" => "return $0.tag != 0;".into(),
             "is_none" => "return $0.tag == 0;".into(),
             "take" => "$R r_ = $0; $0 = ($R){}; return r_;".into(),
             "unwrap" | "expect" => {
@@ -1441,22 +1441,33 @@ impl Gen<'_> {
                 let (copy, old) = (self.copy_at("n_", "$1", ty), self.drop_at("x[i]", ty));
                 format!("{x}for (size_t i = 0; i < $0.len; i++) {{ {c} n_; {copy}{old}x[i] = n_; }} return ($R){{}};")
             }
+            "sort" if self.int(ty).is_some_and(|i| i.bits <= 64) || ty == Ty::CHAR => {
+                let i = self.int(ty).unwrap_or(IntTy { signed: false, bits: 32, overflow: Overflow::Trap });
+                let bits = if i.bits == 0 { 64 } else { i.bits as u32 };
+                let sign = if i.signed { 1u64 << (bits - 1) } else { 0 };
+                format!("ae_sort_{bits}($0.ptr, $0.len, {sign}u); return ($R){{}};")
+            }
             "sort" | "sort_by" => {
-                let less = if name == "sort" {
-                    format!("{} < 0", self.compare_at("from[j]", "from[i]", ty))
-                } else {
-                    format!("{}.tag == 0", self.call_value("$1", call.t[1], &["from[j]", "from[i]"]))
+                let mut less = |a: &str, b: &str| match name {
+                    "sort" => format!("{} < 0", self.compare_at(a, b, ty)),
+                    _ => format!("{}.tag == 0", self.call_value("$1", call.t[1], &[a, b])),
                 };
-                // Pairs of sorted runs are merged until there is only one.
+                let (small, next, less) = (less("t_", "x[j - 1]"), less("from[mid]", "from[mid - 1]"), less("from[j]", "from[i]"));
+                // Runs of 8 are sorted by moving each item to its place. Then
+                // pairs of runs are merged until there is only one.
                 format!(
-                    "{x}size_t n = $0.len; if (n < 2) return ($R){{}}; {c}* from = x; {c}* other = ae_alloc(n * sizeof *x); {c}* to = other; \
-                     for (size_t w = 1; w < n; w = w > n / 2 ? n : w * 2) {{ for (size_t a = 0; a < n;) {{ \
+                    "{x}size_t n = $0.len; if (n < 2) return ($R){{}}; \
+                     for (size_t i = 1; i < n; i++) {{ {c} t_ = x[i]; size_t j = i; \
+                     for (; j > (i & ~(size_t)7) && {small}; j--) x[j] = x[j - 1]; x[j] = t_; }} \
+                     if (n <= 8) return ($R){{}}; {c}* from = x; {c}* other = ae_alloc(n * sizeof *x); {c}* to = other; \
+                     for (size_t w = 8; w < n; w = w > n / 2 ? n : w * 2) {{ for (size_t a = 0; a < n;) {{ \
                      size_t mid = n - a < w ? n : a + w, end = n - mid < w ? n : mid + w, i = a, j = mid, k = a; \
+                     if (mid == end || !({next})) {{ memcpy(to + a, from + a, (end - a) * sizeof *x); a = end; continue; }} \
                      while (i < mid && j < end) {{ if ({less}) to[k++] = from[j++]; else to[k++] = from[i++]; }} \
                      if (i < mid) memcpy(to + k, from + i, (mid - i) * sizeof *x); \
                      if (j < end) memcpy(to + k, from + j, (end - j) * sizeof *x); a = end; }} \
                      {c}* t_ = from; from = to; to = t_; }} \
-                     if (from != x) memcpy(x, from, n * sizeof *x); free(other); return ($R){{}};"
+                     if (from != x) memcpy(x, from, n * sizeof *x); ae_free(other); return ($R){{}};"
                 )
             }
             "contains" => {

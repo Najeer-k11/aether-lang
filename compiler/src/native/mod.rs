@@ -557,6 +557,25 @@ impl Gen<'_> {
         name
     }
 
+    /// Whether this is an optional pointer that is never null. It needs no tag:
+    /// in C, `tag` is the pointer itself, and 0 is `None`.
+    fn is_bare(&mut self, t: Ty) -> bool {
+        let Some(inner) = self.infer().is_option(t) else { return false };
+        let to = match self.kind(inner) {
+            TyKind::RegionPtr(to) => *to,
+            _ => match self.std_args(inner, "Own") {
+                Some(a) => a[0],
+                None => return false,
+            },
+        };
+        !matches!(self.kind(to), TyKind::Any(..))
+    }
+
+    /// The number of the variant that `e` has
+    fn tag(&mut self, e: &str, t: Ty) -> String {
+        if self.is_bare(t) { format!("({e}.tag != 0)") } else { format!("{e}.tag") }
+    }
+
     fn record(&mut self, parts: &[Ty], prefix: &str) -> String {
         let mut out = String::from("struct { ");
         for (i, t) in parts.iter().enumerate() {
@@ -638,6 +657,9 @@ impl Gen<'_> {
                         }
                         let r = self.record(&parts, "f");
                         self.define(t, r)
+                    }
+                    Shape::Variants(_) if self.is_bare(t) => {
+                        self.define(t, "union { uintptr_t tag; union { struct { void* f0; } v1; } u; }".into())
                     }
                     Shape::Variants(vs) => {
                         let tag = if vs.len() > 256 { "uint32_t" } else { "uint8_t" };

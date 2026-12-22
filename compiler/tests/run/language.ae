@@ -566,3 +566,183 @@ main() {
 //> 3
 //> lowest
 //> -inf
+
+//// sorting, keys, blocks and optional pointers
+type Pair { key: i32, at: i32 }
+type Node { value: i32, next: Own[Node]? }
+type Tree { left: Own[Tree]?, right: Own[Tree]?, n: i32 } can Debug, Eq, Ord, Hash
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("drop {self.n}") } }
+next(edit x: i64): i64 {
+    x = (x * 1103515245 + 12345) % 2147483648
+    x / 8
+}
+sorted[T: Ord + Copy](v: [T]): bool {
+    for i in 1..<v.len { if v[i] < v[i - 1] { return false } }
+    true
+}
+numbers(count: usize) {
+    var x: i64 = 7
+    var a = Vec[i8].new()
+    var b = Vec[u16].new()
+    var c = Vec[i32].new()
+    var d = Vec[u64].new()
+    var e = Vec[i64].new()
+    var f = Vec[char].new()
+    for _ in 0..<count {
+        let n = next(edit x)
+        a.push(i8(n % 256 - 128))
+        b.push(u16(n % 65536))
+        c.push(i32(n % 2000001 - 1000000))
+        d.push(u64(n) * 34359738368 + 5)
+        e.push((n - 100000000) * 40000000000)
+        f.push(if n % 3 == 0 { 'a' } else if n % 3 == 1 { 'é' } else { 'Z' })
+    }
+    let sum = c.sum()
+    a.sort()
+    b.sort()
+    c.sort()
+    d.sort()
+    e.sort()
+    f.sort()
+    print("{count}: {sorted(a)} {sorted(b)} {sorted(c)} {sorted(d)} {sorted(e)} {sorted(f)} {c.sum() == sum}")
+    c.reverse()
+    c.sort()
+    print(sorted(c))
+}
+stable(count: usize) {
+    var x: i64 = 3
+    var v = Vec[Pair].new()
+    for i in 0..<count { v.push(Pair(i32(next(edit x) % 10), i32(i))) }
+    v.sort_by((a, b) => a.key.cmp(b.key))
+    var good = true
+    for i in 1..<v.len {
+        if v[i].key < v[i - 1].key { good = false }
+        if v[i].key == v[i - 1].key and v[i].at < v[i - 1].at { good = false }
+    }
+    print("stable {count} {good}")
+}
+build(depth: i32, edit n: i32): Tree {
+    n += 1
+    let me = n
+    if depth == 0 { return Tree(None, None, me) }
+    let left = build(depth - 1, edit n)
+    let right = build(depth - 1, edit n)
+    Tree(Some(Own.new(move left)), Some(Own.new(move right)), me)
+}
+total(t: Tree): i32 {
+    var n = t.n
+    if t.left is Some(l) { n += total(l) }
+    if t.right is Some(r) { n += total(r) }
+    n
+}
+ways(n: i32, k: i32): i32 {
+    if n < 0 or k < 1 { return 0 }
+    if n == 0 { return 1 }
+    ways(n - k, k) + ways(n, k - 1)
+}
+main() {
+    for n in [0, 1, 2, 7, 8, 9, 127, 128, 129, 700] { numbers(n) }
+    for n in [2, 8, 9, 16, 17, 100] { stable(n) }
+    var words = Vec[String].new()
+    for i in 0..<300 { words.push("{i * 7919 % 1000}") }
+    words.sort()
+    print("{sorted(words)} {words[0]} {words[299]}")
+    // Texts of all lengths as keys
+    var m = Map[String, i32].new()
+    for n in 0..<40 {
+        let text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqr"
+        m.insert(String.from(text[..<n]), i32(n))
+        if n > 0 { m.insert(String.from(text[1..<n + 1]), -i32(n)) }
+    }
+    print(m.len)
+    for word in ["abc", "bcd", "abcdefghi", "bcdefghij", "abcdefghijklmnopq", ""] {
+        let key = String.from(word)
+        print(m[key])
+    }
+    var many = Map[i32, i32].new()
+    for i in 0..<600 { many.insert(i * 65536, i) }
+    for i in 0..<600 { if i % 3 != 0 { many.remove(i * 65536) } }
+    for i in 0..<100 { many.insert(-i - 1, i) }
+    var found = 0
+    for i in 0..<600 { if many.contains(i * 65536) { found += 1 } }
+    print("{many.len} {found} {many[-100]}")
+    // Blocks of all sizes, freed in another order
+    var blocks = Vec[Vec[u8]].new()
+    for i in 0..<560 { blocks.push(Vec[u8].filled(u8(i % 251), len: i)) }
+    for i in 0..<200 { blocks.remove(i) }
+    for i in 0..<150 { blocks.push(Vec[u8].filled(u8(i % 7), len: i * 5)) }
+    var good = true
+    for b in blocks { for x in b { if x != b[0] { good = false } } }
+    print("{blocks.len} {good}")
+    var text = String.new()
+    for i in 0..<2000 { text.push(if i % 2 == 0 { 'x' } else { 'y' }) }
+    print("{text.len} {text.contains("xyxy")}")
+    // Optional pointers
+    var n = 0
+    let t = build(5, edit n)
+    print("{n} {total(t)}")
+    let one = Tree(Some(Own.new(Tree(None, None, 1))), None, 2)
+    let two = Tree(None, Some(Own.new(Tree(None, None, 1))), 2)
+    print("{one == one} {one == two} {one < two} {one:?}")
+    var list: Own[Node]? = None
+    for i in 0..<5 { list = Some(Own.new(Node(i, list.take()))) }
+    var sum = 0
+    while move list is Some(node) {
+        sum = sum * 10 + node.value
+        list = move node.next
+    }
+    print(sum)
+    let o: Own[Loud]? = Some(Own.new(Loud(1)))
+    var p: Own[Loud]? = None
+    print("{o.is_some()} {p.is_some()}")
+    p = Some(Own.new(Loud(2)))
+    p = None
+    print("cleared")
+    print(ways(30, 8))
+}
+//> 0: true true true true true true true
+//> true
+//> 1: true true true true true true true
+//> true
+//> 2: true true true true true true true
+//> true
+//> 7: true true true true true true true
+//> true
+//> 8: true true true true true true true
+//> true
+//> 9: true true true true true true true
+//> true
+//> 127: true true true true true true true
+//> true
+//> 128: true true true true true true true
+//> true
+//> 129: true true true true true true true
+//> true
+//> 700: true true true true true true true
+//> true
+//> stable 2 true
+//> stable 8 true
+//> stable 9 true
+//> stable 16 true
+//> stable 17 true
+//> stable 100 true
+//> true 0 996
+//> 79
+//> 3
+//> -3
+//> 9
+//> -9
+//> 17
+//> 0
+//> 300 200 99
+//> 510 true
+//> 2000 true
+//> 63 2016
+//> true false false Tree(left: Some(Tree(left: None, right: None, n: 1)), right: None, n: 2)
+//> 43210
+//> true false
+//> drop 2
+//> cleared
+//> 2462
+//> drop 1
