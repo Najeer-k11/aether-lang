@@ -1119,6 +1119,10 @@ impl<'a, 'p> Builder<'a, 'p> {
                 self.emit(StmtKind::Assign(Place::of(out), rv), span);
                 out
             }
+            ExprKind::Unary(UnaryOp::Neg, a) if matches!(a.kind, ExprKind::Int(..)) => {
+                let ExprKind::Int(v, _) = a.kind else { unreachable!() };
+                self.make(ty, Vec::new(), None, Op::Lit(Lit::Neg(v)), span)
+            }
             ExprKind::Unary(op, a) => {
                 let place = self.read(a);
                 self.make(ty, Vec::new(), None, Op::Unary { op: *op, place, ty }, span)
@@ -1997,7 +2001,7 @@ impl<'a, 'p> Builder<'a, 'p> {
             } else {
                 self.emit(StmtKind::Read(p.clone()), span);
                 let state = self.temp(Ty::USIZE, span);
-                self.run(Run::Count { state, range: p }, span);
+                self.run(Run::Count { state, range: p, ty: inner }, span);
                 Items::Numbers(state)
             }
         };

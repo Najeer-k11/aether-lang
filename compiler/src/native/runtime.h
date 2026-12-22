@@ -759,11 +759,12 @@ static bool ae_next_number(ae_gen* head, void* out) {
     return true;
 }
 
-static ae_gen* ae_count_up(ae_range r, int size, const char* at) {
+// A range without an end stops after `most`, the last number of the type.
+static ae_gen* ae_count_up(ae_range r, int size, i128 most, const char* at) {
     if (!r.has_lo) ae_trap(at, "this range has no start");
     ae_counter* g = ae_new_gen(sizeof *g, ae_next_number, 0, false);
     g->next = r.lo;
-    g->last = r.has_hi ? r.hi - 1 : (((i128)1 << 126) - 1) * 2 + 1;
+    g->last = r.has_hi ? r.hi - 1 : most;
     g->size = size;
     g->endless = !r.has_hi;
     return (ae_gen*)g;

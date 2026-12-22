@@ -469,3 +469,100 @@ main() {
 //> one! two
 //> stale three 2
 //> [5, 4, 2] Some(1) Some(5) None
+
+//// edges of ranges
+show(name: str, from: i32, to: i32) {
+    var n = 0
+    var sum = 0
+    for i in from..<to {
+        n += 1
+        sum += i
+    }
+    for i in from..=to {
+        n += 100
+        sum += i
+    }
+    print("{name}: {n} {sum}")
+}
+main() {
+    show("some", 1, 4)
+    show("one", 3, 3)
+    show("backwards", 5, 2)
+    show("negative", -3, 2)
+    var n = 0
+    for b in 0u8..=255 { n += i32(b) }
+    print("all bytes {n}")
+    n = 0
+    for b in 250u8.. {
+        n += 1
+        if b == 255 { print("last byte") }
+    }
+    print("open {n}")
+    for i in 2147483645..=2147483647 { print(i) }
+    for i in 2147483645..<2147483647 { print(i) }
+    for i in -128i8..=-126 { print(i) }
+    n = 0
+    for i in -128i8..=127 { n += i32(i) }
+    print("all i8 {n}")
+    for i in 18446744073709551613u64.. { print(i) }
+    for i in 9223372036854775806i64..=9223372036854775807 { print(i) }
+    n = 0
+    for i in 0u8..=255 {
+        if i % 2 == 0 { continue }
+        if i > 100 { break }
+        n += 1
+    }
+    print("odd {n}")
+    let r = 3..<6
+    for i in r { for j in i..=5 { print("{i} {j}") } }
+}
+//> some: 403 16
+//> one: 100 3
+//> backwards: 0 0
+//> negative: 605 -8
+//> all bytes 32640
+//> last byte
+//> open 6
+//> 2147483645
+//> 2147483646
+//> 2147483647
+//> 2147483645
+//> 2147483646
+//> -128
+//> -127
+//> -126
+//> all i8 -128
+//> 18446744073709551613
+//> 18446744073709551614
+//> 18446744073709551615
+//> 9223372036854775806
+//> 9223372036854775807
+//> odd 50
+//> 3 3
+//> 3 4
+//> 3 5
+//> 4 4
+//> 4 5
+//> 5 5
+
+//// smallest numbers and open ranges
+const LOW: i8 = -128
+main() {
+    let a: i8 = -128
+    let b = -9223372036854775808i64
+    let c: f64 = -5
+    let d: i32 = -2147483648
+    print("{a} {b} {c} {d} {LOW} {-1.5} {- 3} {-(-4)}")
+    print((250u8..).count())
+    print((-128i8..).map(x => i32(x)).sum())
+    print((250u8..).take(3).collect().len)
+    when a { -128 -> print("lowest"), _ -> print("other") }
+    let zero: f64 = -0
+    print(1.0 / zero)
+}
+//> -128 -9223372036854775808 -5 -2147483648 -128 -1.5 -3 4
+//> 6
+//> -128
+//> 3
+//> lowest
+//> -inf

@@ -388,7 +388,8 @@ impl Gen<'_> {
         let (e, t) = self.peel("v".into(), from);
         if let Some(a) = self.std_args(t, "Range") {
             let c = self.c(a[0]);
-            return Some(format!("return ae_count_up({e}, sizeof({c}), at);"));
+            let most = wide(self.int(a[0]).map_or(i128::MAX, IntTy::max));
+            return Some(format!("return ae_count_up({e}, sizeof({c}), {most}, at);"));
         }
         if matches!(self.kind(t), TyKind::Array(..)) {
             return None;

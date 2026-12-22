@@ -1597,13 +1597,21 @@ impl Interp {
                 };
                 *self.heap.slot_mut(base + to) = v;
             }
-            Count { state, range } => {
+            Count { state, range, ty } => {
                 let Value::Parts(range) = self.load(inst, base, range)? else { return Err(Fault::Shape.into()) };
                 let (Value::Int(from), to) = (&range[0], &range[1]) else {
                     return trap("this range has no start");
                 };
-                let to = if let Value::Int(to) = to { *to } else { i128::MAX };
-                *self.heap.slot_mut(base + state) = Value::tuple([Value::Int(*from), Value::Int(to)]);
+                let from = *from;
+                // Without an end, it stops after the last number of the type.
+                let to = if let Value::Int(to) = to {
+                    *to
+                } else {
+                    let ty = self.ty(inst, *ty);
+                    let item = self.item_type(ty);
+                    natives::int_type(self, item)?.max().saturating_add(1)
+                };
+                *self.heap.slot_mut(base + state) = Value::tuple([Value::Int(from), Value::Int(to)]);
             }
             Start { index } => *self.heap.slot_mut(base + index) = Value::Int(-1),
             Fail { value, from, to } => {
@@ -2081,6 +2089,10 @@ impl Interp {
                         Ok(n) => Value::Int(n),
                         Err(_) => return trap("integers above `i128.MAX` aren't available in the interpreter yet"),
                     },
+                },
+                Lit::Neg(n) => match self.kind(to) {
+                    TyKind::Float(_) => Value::Float(-(*n as f64)),
+                    _ => Value::Int((*n as i128).wrapping_neg()),
                 },
                 Lit::Float(f) => Value::Float(self.round(*f, to)),
                 Lit::Bool(b) => Value::Bool(*b),

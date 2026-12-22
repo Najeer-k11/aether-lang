@@ -19,7 +19,6 @@ ALL = ["hello", *WORK]
 BUILD = {
     "C": ["clang", "-O3", "-o", "{out}", "{src}.c", "-lm"],
     "AETHER": [str(AETHERC), "build", "{src}.ae", "-o", "{out}"],
-    "AETHER O3": [str(AETHERC), "build", "{src}.ae", "--emit-c", "-o", "{out}.c"],
     "Rust": ["rustc", "--edition=2024", "-Copt-level=3", "-Ccodegen-units=1", "-o", "{out}", "{src}.rs"],
     "Rust checked": ["rustc", "--edition=2024", "-Copt-level=3", "-Ccodegen-units=1", "-Coverflow-checks=on", "-o", "{out}", "{src}.rs"],
     "Zig safe": ["zig", "build-exe", "-OReleaseSafe", "-mcpu=x86_64", "-femit-bin={out}", "{src}.zig"],
@@ -45,19 +44,14 @@ def build(lang, name):
         return
     out = Path(command(lang, name)[0])
     src = HERE / folder(lang) / name
-    newest = max(p.stat().st_mtime for p in [*src.parent.glob(name + ".*"), Path(__file__), *([AETHERC] if lang.startswith("AETHER") else [])])
+    newest = max(p.stat().st_mtime for p in [*src.parent.glob(name + ".*"), Path(__file__), *([AETHERC] if lang == "AETHER" else [])])
     if out.exists() and out.stat().st_mtime > newest:
         return
     out.parent.mkdir(parents=True, exist_ok=True)
     args = [a.format(out=out, src=src) for a in BUILD[lang]]
-    steps = [args]
-    if lang == "AETHER O3":
-        # What `aetherc build` does, but with the level that C and Rust get
-        steps.append(["clang", "-std=gnu2x", "-O3", "-fwrapv", "-fno-strict-aliasing", "-w", "-o", str(out), f"{out}.c", "-lm"])
-    for args in steps:
-        r = subprocess.run(args, capture_output=True, text=True, cwd=out.parent)
-        if r.returncode:
-            sys.exit(f"{lang} {name} doesn't build:\n{r.stderr or r.stdout}")
+    r = subprocess.run(args, capture_output=True, text=True, cwd=out.parent)
+    if r.returncode:
+        sys.exit(f"{lang} {name} doesn't build:\n{r.stderr or r.stdout}")
 
 
 def measure(lang, name):

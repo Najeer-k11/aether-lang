@@ -392,7 +392,7 @@ impl Gen<'_> {
                 Special::No => l.c.clone(),
                 Special::Index(t) => self.c(t),
                 Special::Element(_) => "void*".into(),
-                Special::Count(t) => format!("struct {{ {} next, last; bool done; }}", self.c(t)),
+                Special::Count(t) => format!("struct {{ {} next, end; bool more; }}", self.c(t)),
                 Special::Start => "size_t".into(),
                 Special::Tasks => "ae_scope".into(),
             };
@@ -947,7 +947,7 @@ impl Gen<'_> {
                 let _ = write!(f.out, "l{to} = {call}); ");
                 self.check_stop(f, info);
             }
-            Run::Count { state, range } => {
+            Run::Count { state, range, .. } => {
                 let loc = self.place(f, range);
                 let (e, ty) = self.peel(loc.e, loc.ty);
                 let Some(elem) = self.std_args(ty, "Range").map(|a| a[0]) else {
@@ -959,8 +959,9 @@ impl Gen<'_> {
                 let at = self.at();
                 let _ = write!(
                     f.out,
-                    "if (!{e}.has_lo) ae_trap({at}, \"this range has no start\"); i128 hi = {e}.has_hi ? {e}.hi : (i128){} + 1; \
-                     l{state}.next = ({c}){e}.lo; l{state}.last = ({c})(hi - 1); l{state}.done = {e}.lo >= hi; ",
+                    "if (!{e}.has_lo) ae_trap({at}, \"this range has no start\"); i128 hi = {e}.has_hi ? {e}.hi : (i128){0} + 1; \
+                     l{state}.next = ({c}){e}.lo; l{state}.more = {e}.lo < hi && hi > {0}; \
+                     l{state}.end = l{state}.more ? ({c}){0} : {e}.lo < hi ? ({c})hi : l{state}.next; ",
                     wide(most.min(i128::MAX - 1))
                 );
             }
@@ -1162,6 +1163,10 @@ impl Gen<'_> {
                 _ if *n > i128::MAX as u128 => format!("(((u128){}ull << 64) | {}ull)", (n >> 64) as u64, *n as u64),
                 _ => format!("({c}){}", wide(*n as i128)),
             },
+            Lit::Neg(n) => match self.kind(to) {
+                TyKind::Float(_) => format!("({c})-{n}.0"),
+                _ => format!("({c}){}", wide((*n as i128).wrapping_neg())),
+            },
             Lit::Float(x) => match self.kind(to) {
                 TyKind::Float(32) => format!("(float){:?}", *x as f32),
                 _ if x.is_infinite() => "(1.0 / 0.0)".into(),
@@ -1192,7 +1197,8 @@ impl Gen<'_> {
         let plain = match (self.kind(to), l) {
             (TyKind::Str, Lit::Str(s)) => return Some(format!("{{(void*){}, {}}}", literal(s.as_bytes()), s.len())),
             (TyKind::Int(i), Lit::Int(n)) => *n <= i.max() as u128,
-            (TyKind::Float(_), Lit::Int(_) | Lit::Float(_)) | (TyKind::Bool, Lit::Bool(_)) | (TyKind::Char, Lit::Char(_)) => true,
+            (TyKind::Int(i), Lit::Neg(n)) => (*n as i128).wrapping_neg() >= i.min(),
+            (TyKind::Float(_), Lit::Int(_) | Lit::Neg(_) | Lit::Float(_)) | (TyKind::Bool, Lit::Bool(_)) | (TyKind::Char, Lit::Char(_)) => true,
             _ => false,
         };
         plain.then(|| self.literal_of(l, to))
@@ -1979,8 +1985,8 @@ impl Gen<'_> {
             Test::Number { state, item } => {
                 let _ = write!(
                     f.out,
-                    "if (l{state}.done) goto b{}; l{item} = l{state}.next; \
-                     if (l{state}.next == l{state}.last) l{state}.done = true; else l{state}.next++; ",
+                    "if (l{state}.next < l{state}.end) l{item} = l{state}.next++; \
+                     else if (l{state}.more) {{ l{state}.more = false; l{item} = l{state}.end; }} else goto b{}; ",
                     b.next[1]
                 );
                 "true".into()

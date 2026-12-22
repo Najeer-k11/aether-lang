@@ -123,7 +123,13 @@ impl Interp {
                 (Value::Int(a), Value::Int(b)) => {
                     Ok(Rc::new(Object::Generator(RefCell::new(Generator::Range(*a, *b)))))
                 }
-                (Value::Int(a), _) => Ok(Rc::new(Object::Generator(RefCell::new(Generator::Range(*a, i128::MAX))))),
+                // Without an end, it stops after the last number of the type.
+                (Value::Int(a), _) => {
+                    let a = *a;
+                    let item = self.item_type(ty);
+                    let end = int_type(self, item)?.max().saturating_add(1);
+                    Ok(Rc::new(Object::Generator(RefCell::new(Generator::Range(a, end)))))
+                }
                 _ => trap("this range has no start"),
             },
             _ => {
@@ -144,7 +150,7 @@ impl Interp {
         Ok(out)
     }
 
-    fn item_type(&mut self, t: Ty) -> Ty {
+    pub(crate) fn item_type(&mut self, t: Ty) -> Ty {
         for name in ["Generator", "Stream", "Range"] {
             if let Some(a) = self.std_args(t, name) {
                 return a[0];
@@ -600,7 +606,7 @@ fn whole_number(m: &Interp, n: &Native, value: Option<i128>, what: String) -> Ru
     }
 }
 
-fn int_type(m: &Interp, t: Ty) -> Run<IntTy> {
+pub(crate) fn int_type(m: &Interp, t: Ty) -> Run<IntTy> {
     match m.kind(t) {
         TyKind::Int(i) => Ok(*i),
         TyKind::Refined(t, ..) => int_type(m, *t),

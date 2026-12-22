@@ -34,7 +34,7 @@ pub const RUNTIME: &str = include_str!("runtime.h");
 
 /// What the C compiler has to be told: signed numbers wrap around where the
 /// generated code doesn't check, and memory may be seen as other types.
-pub const FLAGS: &[&str] = &["-std=gnu2x", "-O2", "-fwrapv", "-fno-strict-aliasing", "-w"];
+pub const FLAGS: &[&str] = &["-std=gnu2x", "-O3", "-fwrapv", "-fno-strict-aliasing", "-w"];
 
 /// Something that can't be compiled yet, and where it is
 pub struct Problem {

@@ -174,6 +174,9 @@ pub struct CallInfo {
 pub enum Lit {
     Unit,
     Int(u128),
+    /// A number with `-` before it, such as `-128i8`, whose `128` alone
+    /// doesn't fit
+    Neg(u128),
     Float(f64),
     Bool(bool),
     Char(char),
@@ -285,8 +288,8 @@ pub enum Run {
     Load { to: Local, from: Place },
     /// Finds the element that a `subscript` gives.
     Subscript { to: Local, base: Place, args: Vec<Place>, info: Rc<CallInfo> },
-    /// Starts to count through a range.
-    Count { state: Local, range: Place },
+    /// Starts to count through a range of type `ty`.
+    Count { state: Local, range: Place, ty: Ty },
     /// Starts before the first element.
     Start { index: Local },
     /// The error of a fallible value, or this value itself, is the result.

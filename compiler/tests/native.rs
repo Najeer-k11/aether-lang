@@ -84,6 +84,11 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
         .unwrap();
     RAN.fetch_add(1, Ordering::Relaxed);
     let (stdout, stderr) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
+    // The C compiler may turn endless recursion into an endless loop.
+    let endless = wanted.trap.as_ref().is_some_and(|t| t.message.contains("the stack is full"));
+    if endless && got.status.code() == Some(124) {
+        return None;
+    }
     if got.status.code() != Some(wanted.status) {
         return Some(format!("status {:?} instead of {}\n{stderr}", got.status.code(), wanted.status));
     }
