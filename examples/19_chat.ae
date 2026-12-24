@@ -1,0 +1,62 @@
+// A chat with 100,000 messages. Nothing here has a position: rows and columns
+// find their places, and texts wrap when the window gets narrow. The list only
+// builds the messages that can be seen. Escape closes it.
+import std.ui
+import std.ui.{Font, rgb, window, column, row, list, text, button, spacer, paint}
+
+const Bar: ui.Color = rgb(0x17212B)
+const Gray: ui.Color = rgb(0x8899AA)
+const Light: ui.Color = rgb(0x5B9BFF)
+
+type Message { from: String, words: String }
+
+message(m: Message, number: usize) {
+    let mine = m.from == "Me"
+    row(width: Fill, gap: 10, align: End) {
+        if mine { spacer() } else {
+            column(width: Exact(36), height: Exact(36), color: Light, radius: 18, align: Middle) {
+                spacer()
+                text(m.from[0..<1], ui.White, Font(weight: 600))
+                spacer()
+            }
+        }
+        column(max_width: 460, pad_x: 12, pad_y: 7, gap: 2, radius: 14, color: if mine { rgb(0x2B5278) } else { rgb(0x182533) }) {
+            if not mine { text(m.from, Light, Font(size: 14, weight: 600)) }
+            text(m.words, ui.White)
+            row(width: Fill) {
+                spacer()
+                text("{number}", Gray, Font(size: 12))
+            }
+        }
+    }
+}
+
+chat(edit messages: Vec[Message]) {
+    ui.background(rgb(0x0E1621))
+    column(width: Fill, height: Fill) {
+        row(width: Fill, color: Bar, pad: 12, gap: 14, align: Middle) {
+            paint(Exact(40), Exact(40)) { area => ui.circle(area.center(), 20, rgb(0xE06C9F)) }
+            column {
+                text("Family", ui.White, Font(size: 16, weight: 600))
+                text("{messages.len} messages", Gray, Font(size: 12))
+            }
+            spacer()
+            if button("Say hello") {
+                messages.push(Message(String.from("Me"), String.from("Hello number {messages.len} 👋")))
+            }
+        }
+        list(messages.len, pad: 12, gap: 8, from_end: true) { i => message(messages[i], i + 1) }
+    }
+    if ui.key_pressed(Escape) { ui.close() }
+}
+
+main() ! ui.WindowError {
+    var messages = Vec[Message].new()
+    for i in 0..<25_000 {
+        messages.push(Message(String.from("Asha"), String.from("Is everyone coming on day {i + 1}?")))
+        messages.push(Message(String.from("Ravi"), String.from("Yes! నమస్కారం, नमस्ते, مرحبا. This one is longer, so it needs more lines when the window gets narrow.")))
+        messages.push(Message(String.from("Me"), String.from("See you at seven")))
+        messages.push(Message(String.from("Asha"), String.from("👍")))
+    }
+    try window("Chat", 720, 520) { chat(edit messages) }
+}

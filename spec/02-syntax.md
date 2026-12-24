@@ -256,7 +256,7 @@ The arrows have separate jobs: `=>` makes a closure, and `->` maps a pattern to 
 
 The body of a closure or a `when` arm may be an assignment, as in the last example.
 
-**Trailing blocks.** A block after a call's argument list is passed as a final closure: `rt.Local.run() { serve() }`. If the closure has parameters, the block starts with them: `list(count) { i => row(i) }` or `each(pairs) { (key, value) => ... }`. In the head of `if`, `while`, `for` or `when`, a `{` always opens the body, so a trailing block there must be put in parentheses.
+**Trailing blocks.** A block after a call's argument list is passed as a final closure: `rt.Local.run() { serve() }`. If the closure has parameters, the block starts with them: `list(count) { i => row(i) }` or `each(pairs) { (key, value) => ... }`. Without other arguments, the parentheses can be left out: `column { ... }`. In the head of `if`, `while`, `for` or `when`, a `{` always opens the body, so a trailing block there must be put in parentheses.
 
 A function type says how each parameter is passed: `(edit State) -> ()` takes a closure that may change its argument. Where a type argument is expected, `T ! E` stands for a value that may be an error, as in `Generator[str ! io.Error]`.
 
@@ -419,7 +419,8 @@ expr        = literal | path | block | "(" [ args ] ")" | "[" [ args ] "]" | "["
 loop        = [ "comptime" | "simd" ] for | "while" expr block | "repeat" block ;
 for         = "for" [ "edit" ] pattern "in" expr block ;
 arm         = ( pattern [ "if" expr ] | "else" ) "->" ( expr | assign ) ;
-call        = expr "(" [ args ] ")" [ block | "{" lparam_list "=>" { stmt ( newline | ";" ) } "}" ] ;
+call        = expr "(" [ args ] ")" [ call_block ] | expr call_block ;          (* the second only after a name *)
+call_block  = block | "{" lparam_list "=>" { stmt ( newline | ";" ) } "}" ;
 arg         = [ lident ":" ] [ "edit" | "move" | "out" ] expr | ".." expr ;
 args        = arg { "," arg } [ "," ] ;
 lparam_list = [ "edit" | "move" ] ident | "(" [ lparams ] ")" ;

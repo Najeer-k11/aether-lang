@@ -1,7 +1,7 @@
 // The part of `std.ui` that talks to SDL and the graphics card. Apps use
 // `std.ui` instead.
 import core.{mem, ptr}
-import std.ui.{shaders, text}
+import std.ui.{shaders, glyphs}
 
 // What the graphics card gets for each shape; see shape.vert
 @repr(C)
@@ -12,6 +12,20 @@ export type Shape {
     export radius: f32, export border: f32, export blur: f32, export kind: f32
     export clip: [f32; 4]
 } can Copy
+
+Shape has {
+    export moved(self, x: f32, y: f32): Shape {
+        var s = self
+        s.x += x
+        s.y += y
+        if s.kind == 1.0 { // a line has two points
+            s.w += x
+            s.h += y
+        }
+        s.clip = [s.clip[0] + x, s.clip[1] + y, s.clip[2] + x, s.clip[3] + y]
+        s
+    }
+}
 
 extern "c" from "SDL3" {
     export type Window
@@ -305,26 +319,26 @@ Screen has {
     }
 
     // Sends the rows of the glyph picture that the card doesn't have yet.
-    send_glyphs(edit self, copying: *var Copying, atlas: text.Atlas) {
+    send_glyphs(edit self, copying: *var Copying, atlas: glyphs.Atlas) {
         trust "the picture has as many rows as it says" {
             var (from, to) = (atlas.changed_from, atlas.changed_to)
             if self.glyph_rows != atlas.height {
                 if not self.glyphs.is_null() { release_texture(self.device, self.glyphs) }
-                var info = TextureInfo(0, Rgba8, 1, u32(text.AtlasWidth), u32(atlas.height), 1, 1, 0, 0)
+                var info = TextureInfo(0, Rgba8, 1, u32(glyphs.AtlasWidth), u32(atlas.height), 1, 1, 0, 0)
                 self.glyphs = create_texture(self.device, edit info)
                 self.glyph_rows = atlas.height
                 from = 0
                 to = atlas.height
             }
             if to <= from { return }
-            let row = usize(text.AtlasWidth * 4)
+            let row = usize(glyphs.AtlasWidth * 4)
             let size = usize(to - from) * row
             var info = BufferInfo(0, u32(size), 0)
             let buffer = create_transfer(self.device, edit info)
             copy_pixels(map(self.device, buffer, false), atlas.pixels[usize(from) * row..<usize(to) * row], size)
             unmap(self.device, buffer)
             var source = TextureTransfer(buffer, 0, 0, 0)
-            var part = TexturePart(self.glyphs, 0, 0, 0, u32(from), 0, u32(text.AtlasWidth), u32(to - from), 1)
+            var part = TexturePart(self.glyphs, 0, 0, 0, u32(from), 0, u32(glyphs.AtlasWidth), u32(to - from), 1)
             upload_texture(copying, edit source, edit part, false)
             release_transfer(self.device, buffer)
         }
@@ -362,7 +376,7 @@ Screen has {
                 var from = TransferPlace(self.upload, 0)
                 var to = BufferPart(self.shapes, 0, u32(size))
                 upload(copying, edit from, edit to, true)
-                text.with_atlas(atlas => self.send_glyphs(copying, atlas))
+                glyphs.with_atlas(atlas => self.send_glyphs(copying, atlas))
                 end_copy(copying)
             }
             var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
@@ -371,8 +385,8 @@ Screen has {
                 bind_pipeline(drawing, self.pipeline)
                 var place = BufferPlace(self.shapes, 0)
                 bind_buffers(drawing, 0, edit place, 1)
-                var glyphs = TextureSampler(self.glyphs, self.sampler)
-                bind_samplers(drawing, 0, edit glyphs, 1)
+                var letters = TextureSampler(self.glyphs, self.sampler)
+                bind_samplers(drawing, 0, edit letters, 1)
                 set_uniforms(commands, 0, [width, height, scale, 0.0], 16)
                 draw_shapes(drawing, 4, u32(shapes.len), 0, 0)
             }

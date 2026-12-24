@@ -105,10 +105,11 @@ pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option
 
 /// Modules of the library that are written in AETHER: path, file, code. They
 /// are compiled together with the programs that import them.
-const WRITTEN: [(&str, &str, &str); 4] = [
+const WRITTEN: [(&str, &str, &str); 5] = [
     ("std.ui", "std/ui.ae", include_str!("../std/std/ui.ae")),
     ("std.ui.gpu", "std/ui/gpu.ae", include_str!("../std/std/ui/gpu.ae")),
-    ("std.ui.text", "std/ui/text.ae", include_str!("../std/std/ui/text.ae")),
+    ("std.ui.glyphs", "std/ui/glyphs.ae", include_str!("../std/std/ui/glyphs.ae")),
+    ("std.ui.layout", "std/ui/layout.ae", include_str!("../std/std/ui/layout.ae")),
     ("std.ui.shaders", "std/ui/shaders.ae", include_str!("../std/std/ui/shaders.ae")),
 ];
 

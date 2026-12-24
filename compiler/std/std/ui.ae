@@ -6,9 +6,9 @@
 //
 // A frame is only drawn when something happened, unless `ui.animate()` asks
 // for the next one. Needs SDL3 and a graphics card with Vulkan.
-import core.ptr
+import core.{mem, ptr}
 import std.time
-import std.ui.{gpu, text}
+import std.ui.{gpu, glyphs, layout}
 
 // ---- Points, rectangles and colors
 
@@ -39,6 +39,7 @@ Color has {
 }
 
 export const White: Color = Color(1.0, 1.0, 1.0)
+export const Clear: Color = Color(0.0, 0.0, 0.0, 0.0)
 export const Black: Color = Color(0.0, 0.0, 0.0)
 
 // `rgb(0xFF8000)` is orange.
@@ -120,6 +121,19 @@ Fingers has {
 
 const FingerDelay: f64 = 0.005
 const MostGuessed: f64 = 0.02
+
+// What `column`, `row` and the like leave behind until the frame is drawn
+type Plan {
+    tree: layout.Tree
+    painted: Vec[gpu.Shape]                      // made in `paint`
+    places: Map[u64, Rect], older: Map[u64, Rect] // where things are, and were in the last frame
+    pressed: u64                                 // the button on which the mouse went down
+    lists: Map[u64, ListState], older_lists: Map[u64, ListState]
+    window: [f32; 4]                             // where the list that is being built can be seen
+}
+
+static var Page: Plan = Plan(layout.Tree.new(), Vec[gpu.Shape].new(), Map[u64, Rect].new(), Map[u64, Rect].new(), 0,
+    Map[u64, ListState].new(), Map[u64, ListState].new(), [0.0; 4])
 
 type Frame {
     active: bool, closing: bool
@@ -250,10 +264,19 @@ run_frame(body: () -> ()) {
         Now.shapes.clear()
         Now.background = White
         Now.clip = [0.0, 0.0, Now.size.x, Now.size.y]
-        text.start_frame()
+        glyphs.start_frame()
+        Page.tree.start()
+        Page.painted.clear()
+        mem.swap(edit Page.places, edit Page.older)
+        Page.places = Map[u64, Rect].new()
+        mem.swap(edit Page.lists, edit Page.older_lists)
+        Page.lists = Map[u64, ListState].new()
+        Page.window = Now.clip
         body()
+        draw_page()
+        if not Now.input.held { Page.pressed = 0 }
         // Some glyphs had no room. The next frame starts with an empty picture.
-        if text.is_full() { redraw() }
+        if glyphs.is_full() { redraw() }
         forget()
     }
 }
@@ -264,6 +287,8 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         let Some(screen) = gpu.open(title, width, height) else {
             fail WindowError(gpu.problem())
         }
+        Page.places = Map[u64, Rect].new()
+        Page.lists = Map[u64, ListState].new()
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card())
         screen
     }
@@ -405,8 +430,9 @@ export clip(area: Rect, body: () -> ()) {
 // Whether the mouse is over a place, and not over a part that `clip` hides
 export hovered(place: Rect): bool {
     trust "one window, used by one task" {
-        let (m, c) = (Now.input.mouse, Now.clip)
-        place.contains(m) and m.x >= c[0] and m.y >= c[1] and m.x < c[2] and m.y < c[3]
+        let m = Now.input.mouse
+        let seen = (c: [f32; 4]) => m.x >= c[0] and m.y >= c[1] and m.x < c[2] and m.y < c[3]
+        place.contains(m) and seen(Now.clip) and seen(Page.window)
     }
 }
 
@@ -566,14 +592,14 @@ export scroll(edit s: Scroll, area: Rect, body: (f32) -> f32) {
 export type Font {
     export size: f32 = 15.0
     export weight: i32 = 400 // 700 is bold
-    export family: text.Family = text.Family.Sans
+    export family: glyphs.Family = glyphs.Family.Sans
     export italic: bool = false
 } can Copy, Debug
 
-style_of(font: Font): text.Style {
+style_of(font: Font): glyphs.Style {
     trust "one window, used by one task" {
         let pixels = (font.size * Now.scale).max(1.0).min(4000.0)
-        text.Style(font.family, font.weight, font.italic, i32((pixels * 64.0).round()))
+        glyphs.Style(font.family, font.weight, font.italic, i32((pixels * 64.0).round()))
     }
 }
 
@@ -583,7 +609,7 @@ export draw_text(content: str, at: Point, color: Color = Black, font: Font = Fon
     trust "one window, used by one task" {
         let scale = Now.scale
         if at.y >= Now.clip[3] or Now.clip[2] <= Now.clip[0] { return }
-        text.each_glyph(content, style_of(font), width * scale, at.x * scale, at.y * scale, (s, x, y) => {
+        glyphs.each_glyph(content, style_of(font), width * scale, at.x * scale, at.y * scale, (s, x, y) => {
             let place = Rect(x / scale, y / scale, f32(s.w) / scale, f32(s.h) / scale)
             let shape = gpu.Shape(
                 place.x, place.y, place.w, place.h, [color.r, color.g, color.b, color.a],
@@ -597,7 +623,7 @@ export draw_text(content: str, at: Point, color: Color = Black, font: Font = Fon
 // The size that text will have: the widest line, and the height of all lines
 export measure(content: str, font: Font = Font(), width: f32 = 0.0): Point {
     trust "one window, used by one task" {
-        let (w, h) = text.measure(content, style_of(font), width * Now.scale)
+        let (w, h) = glyphs.measure(content, style_of(font), width * Now.scale)
         Point(w / Now.scale, h / Now.scale)
     }
 }
@@ -606,6 +632,361 @@ export measure(content: str, font: Font = Font(), width: f32 = 0.0): Point {
 export draw_label(content: str, place: Rect, color: Color = Black, font: Font = Font()) {
     let size = measure(content, font)
     draw_text(content, Point(place.x + (place.w - size.x) / 2.0, place.y + (place.h - size.y) / 2.0), color, font)
+}
+
+// ---- Layout: things that find their place by themselves
+//
+//     ui.column(gap: 12, pad: 16) {
+//         ui.text("Clicked {count} times")
+//         ui.row(gap: 8) {
+//             if ui.button("Add one") { count += 1 }
+//             if ui.button("Reset") { count = 0 }
+//         }
+//     }
+//
+// They are drawn at the end of the frame, over everything that is drawn
+// directly. To draw something of your own among them, use `paint`.
+
+// How wide or high something is: as much as what is inside needs, everything
+// that is left, or a number
+export type Size = Fit | Fill | Exact(f32)
+Size can Eq, Copy, Debug
+
+// Where things are in a row that is higher, or a column that is wider
+export type Align = Start | Middle | End
+Align can Eq, Copy, Debug
+
+// A number for something that is in the same place of the app in every frame
+id_of(parent: u64, name: str, number: usize): u64 {
+    var id = (parent ^ u64(number)).wrapping_mul(0x100000001B3)
+    for b in name.bytes() { id = (id ^ u64(b)).wrapping_mul(0x100000001B3) }
+    id = (id ^ id >> 32).wrapping_mul(0x9E3779B97F4A7C15)
+    if id == 0 { 1 } else { id } // 0 is for things without a number
+}
+
+next_id(name: str): u64 {
+    trust "one window, used by one task" {
+        let parent = Page.tree.nodes[Page.tree.parent()]
+        // Something with a name keeps its number when other things come before it.
+        id_of(parent.id, name, if name.is_empty() { parent.count + 1 } else { 0 })
+    }
+}
+
+put_box(node: layout.Node, body: () -> ()) {
+    trust "one window, used by one task" {
+        var node = node
+        node.id = next_id("")
+        let me = Page.tree.add(node)
+        Page.tree.enter(me)
+        body()
+        Page.tree.leave()
+    }
+}
+
+// Things below each other. `pad` is the room around them, `gap` between them.
+export column(
+    gap: f32 = 0.0, pad: f32 = 0.0, pad_x: f32 = 0.0, pad_y: f32 = 0.0, width: Size = Fit, height: Size = Fit,
+    max_width: f32 = f32.MAX, align: Align = Start, color: Color = Clear, border: Color = Clear, radius: f32 = 0.0,
+    body: () -> ()
+) {
+    put_box(layout.Node(
+        Column, width: width, height: height, most: max_width, gap: gap, pad_x: pad + pad_x, pad_y: pad + pad_y,
+        align: align, color: color, border: border, radius: radius
+    ), body)
+}
+
+// Things next to each other
+export row(
+    gap: f32 = 0.0, pad: f32 = 0.0, pad_x: f32 = 0.0, pad_y: f32 = 0.0, width: Size = Fit, height: Size = Fit,
+    max_width: f32 = f32.MAX, align: Align = Start, color: Color = Clear, border: Color = Clear, radius: f32 = 0.0,
+    body: () -> ()
+) {
+    put_box(layout.Node(
+        Row, width: width, height: height, most: max_width, gap: gap, pad_x: pad + pad_x, pad_y: pad + pad_y,
+        align: align, color: color, border: border, radius: radius
+    ), body)
+}
+
+// Text wraps if there isn't enough room for it.
+export text(content: str, color: Color = Black, font: Font = Font(), width: Size = Fit) {
+    trust "one window, used by one task" {
+        let words = Page.tree.words.len
+        Page.tree.words.push(String.from(content))
+        Page.tree.add(layout.Node(Words, width: width, color: color, font: font, words: words))
+    }
+}
+
+// Takes all the room that is left in a row or column, and so moves what comes
+// after it to the end.
+export spacer() {
+    trust "one window, used by one task" {
+        let row = Page.tree.nodes[Page.tree.parent()].part == Row
+        Page.tree.add(layout.Node(Space, width: if row { Fill } else { Fit }, height: if row { Fit } else { Fill }))
+    }
+}
+
+// Where something was in the last frame. Its first frame has no such place.
+last_place(id: u64): Rect? {
+    trust "one window, used by one task" { if Page.older.get(id) is Some(r) { Some(r) } else { None } }
+}
+
+// Draws something of its own. `body` gets the area, and can't draw outside of it.
+export paint(width: Size = Fill, height: Size = Fill, body: (Rect) -> ()) {
+    trust "one window, used by one task" {
+        let id = next_id("")
+        let from = Page.painted.len
+        if last_place(id) is Some(area) {
+            // What a list hides is cut off later, when the new place is known.
+            let old = Now.clip
+            Now.clip = [area.x, area.y, area.x + area.w, area.y + area.h]
+            mem.swap(edit Now.shapes, edit Page.painted)
+            body(area)
+            mem.swap(edit Now.shapes, edit Page.painted)
+            Now.clip = old
+        }
+        Page.tree.add(layout.Node(Picture, id: id, width: width, height: height, shapes_from: from, shapes_to: Page.painted.len))
+    }
+}
+
+// Returns whether it was clicked. Two buttons in the same row or column need
+// different names.
+export button(name: str, color: Color = rgb(0x3B82F6), ink: Color = White, width: Size = Fit): bool {
+    trust "one window, used by one task" {
+        let id = next_id(name)
+        let over = if last_place(id) is Some(place) { hovered(place) } else { false }
+        if over and Now.input.pressed { Page.pressed = id }
+        let down = over and Page.pressed == id
+        let shade = if down and Now.input.held { color.mix(Black, 0.15) } else if over { color.mix(White, 0.15) } else { color }
+        let me = Page.tree.add(layout.Node(Column, id: id, width: width, pad_x: 16.0, pad_y: 9.0, align: Middle, color: shade, radius: 8.0))
+        Page.tree.enter(me)
+        text(name, ink, Font(weight: 600))
+        Page.tree.leave()
+        down and Now.input.released
+    }
+}
+
+// ---- Lists
+
+// What a list remembers between frames. It knows which row is at the top, but
+// not how high all rows are together: that would mean to lay them all out.
+type ListState {
+    scroll: Scroll = Scroll()
+    first: usize = 0, offset: f32 = 0.0 // the row at the top, and how much of it is hidden
+    count: usize = 0, width: f32 = 0.0
+    follows: bool = false               // stays at the end when rows are added
+} can Copy
+
+// The rows that were built in this frame
+type Built { id: u64, count: usize, width: f32, gap: f32, pad: f32, nodes: Map[usize, usize] }
+
+// Builds a row if that hasn't happened yet. Returns its height with the room
+// that belongs to it.
+row_height(edit b: Built, i: usize, body: (usize) -> ()): f32 {
+    trust "one window, used by one task" {
+        let me = if b.nodes.get(i) is Some(n) { n } else {
+            let n = Page.tree.enter_loose(layout.Node(Column, id: id_of(b.id, "", i + 1), width: Fill))
+            body(i)
+            Page.tree.leave()
+            Page.tree.height_at(n, b.width)
+            b.nodes.insert(i, n)
+            n
+        }
+        Page.tree.nodes[me].needs + (if i == 0 { b.pad } else { 0.0 }) + (if i + 1 == b.count { b.pad } else { b.gap })
+    }
+}
+
+// Many rows, of which only those are built that can be seen, or soon will be.
+// The wheel, the touchpad, and Home, End, PageUp and PageDown move it. With
+// `from_end`, it starts at the end and stays there when rows are added, like a
+// chat. Two lists in the same row or column need different names.
+export list(
+    count: usize, name: str = "list", gap: f32 = 0.0, pad: f32 = 0.0, pad_x: f32 = 0.0, pad_y: f32 = 0.0,
+    width: Size = Fill, height: Size = Fill, from_end: bool = false, body: (usize) -> ()
+) {
+    trust "one window, used by one task" {
+        let id = next_id(name)
+        let (around_x, around_y) = (pad + pad_x, pad + pad_y)
+        let me = Page.tree.add(layout.Node(Rows, id: id, width: width, height: height, pad_x: around_x))
+        let known = if Page.older_lists.get(id) is Some(s) { Some(s) } else { None }
+        var s = known else ListState(follows: from_end)
+        let Some(area) = last_place(id) else {
+            Page.lists.insert(id, s)
+            return
+        }
+        if count == 0 {
+            Page.lists.insert(id, ListState(follows: from_end))
+            return
+        }
+        var b = Built(id, count, (area.w - around_x * 2.0).max(0.0), gap, around_y, Map[usize, usize].new())
+        let old_view = Page.window
+        let v = old_view
+        Page.window = [v[0].max(area.x), v[1].max(area.y), v[2].min(area.x + area.w), v[3].min(area.y + area.h)]
+
+        // Where are the ends, if they are near?
+        let near = (area.h * 0.5).max(300.0)
+        if s.first >= count { s.first = count - 1; s.offset = 0.0 }
+        let here = hovered(area)
+        // Before anything can be scrolled, it has to be where it starts.
+        let up = here and s.count > 0 and (input().wheel.y > 0.0 or input().swipe.y > 0.0 or key_pressed(PageUp))
+        if up { s.follows = false }
+        if here and key_pressed(Home) { s = ListState(count: s.count, width: s.width) }
+        let end = here and key_pressed(End)
+        if end { s.follows = from_end }
+        var after = room_below(edit b, s, area.h, near, body)
+        // To the end: smoothly when a row was added, at once otherwise
+        let new_rows = s.count > 0 and count > s.count and s.width == area.w
+        if end or s.follows and after > 0.0 and not s.scroll.moving() and (not new_rows or after == f32.MAX) {
+            s.first = count - 1
+            s.offset = row_height(edit b, s.first, body) - area.h
+            s.scroll = Scroll()
+            fill_above(edit s, edit b, body)
+            after = 0.0
+        }
+        var before = s.offset
+        var i = s.first
+        while i > 0 and before <= near {
+            i -= 1
+            before += row_height(edit b, i, body)
+        }
+        if i > 0 { before = f32.MAX }
+        if after != f32.MAX { after = after.max(-before) }
+        if s.follows and after > 0.5 {
+            s.scroll.motion = Stepping
+            s.scroll.left = after
+        }
+        if here and (key_pressed(PageUp) or key_pressed(PageDown)) {
+            if s.scroll.motion != Stepping { s.scroll.left = 0.0 }
+            s.scroll.motion = Stepping
+            s.scroll.left += area.h * (if key_pressed(PageDown) { 0.9 } else { -0.9 })
+        }
+
+        let moved = s.scroll.advance(area, before, after)
+        s.offset += moved
+        fill_above(edit s, edit b, body)
+        while s.first + 1 < count {
+            let h = row_height(edit b, s.first, body)
+            if s.offset < h { break }
+            s.offset -= h
+            s.first += 1
+        }
+        if from_end and not up and after != f32.MAX and after - moved <= 0.5 { s.follows = true }
+
+        // The rows that can be seen, and those near them, so that everything
+        // about them is known when they come into view
+        var y = whole_pixels(-s.offset)
+        var from = s.first
+        while from > 0 and b.nodes.contains(from - 1) {
+            from -= 1
+            y -= row_height(edit b, from, body)
+        }
+        var last = 0usize
+        var shown: f32 = 0.0
+        for i in from..<count {
+            if y > area.h and not b.nodes.contains(i) { break }
+            let h = row_height(edit b, i, body)
+            if y + h > 0.0 and y < area.h { shown += ((y + h).min(area.h) - y.max(0.0)) / h.max(1.0) }
+            let n = b.nodes.get(i) else 0
+            Page.tree.nodes[n].y = y + (if i == 0 { around_y } else { 0.0 })
+            if last == 0 { Page.tree.nodes[me].first = n } else { Page.tree.nodes[last].next = n }
+            last = n
+            y += h
+        }
+
+        // A thin bar shows how far it is.
+        if shown + 0.01 < f32(count) {
+            let high = (area.h * shown / f32(count)).max(28.0).min(area.h)
+            let part = (f32(s.first) + s.offset / row_height(edit b, s.first, body).max(1.0)) / (f32(count) - shown).max(1.0)
+            let bar = Page.tree.enter_loose(layout.Node(Column, color: Color(0.5, 0.55, 0.6, 0.55), radius: 2.0))
+            Page.tree.leave()
+            Page.tree.nodes[bar].w = 4.0
+            Page.tree.nodes[bar].needs = high - 4.0
+            Page.tree.nodes[bar].y = 2.0 + (area.h - high) * part.max(0.0).min(1.0)
+            Page.tree.nodes[bar].x = area.w - 6.0
+            Page.tree.nodes[last].next = bar
+        }
+        s.count = count
+        s.width = area.w
+        Page.window = old_view
+        Page.lists.insert(id, s)
+    }
+}
+
+// How much there is below what can be seen; f32.MAX if it is more than `near`
+room_below(edit b: Built, s: ListState, high: f32, near: f32, body: (usize) -> ()): f32 {
+    var sum = -s.offset - high
+    for i in s.first..<b.count {
+        if sum > near { return f32.MAX }
+        sum += row_height(edit b, i, body)
+    }
+    sum
+}
+
+// Makes an earlier row the first one if there is a gap above.
+fill_above(edit s: ListState, edit b: Built, body: (usize) -> ()) {
+    while s.offset < 0.0 and s.first > 0 {
+        s.first -= 1
+        s.offset += row_height(edit b, s.first, body)
+    }
+}
+
+draw_page() {
+    trust "one window, used by one task" {
+        if Page.tree.nodes.len == 1 { return }
+        Page.tree.arrange(0, 0.0, 0.0, Now.size.x, Now.size.y)
+        draw_node(0)
+    }
+}
+
+draw_node(n: usize) {
+    trust "one window, used by one task" {
+        let node = Page.tree.nodes[n]
+        // Edges are on pixels, so that they are sharp.
+        let (left, top) = (whole_pixels(node.x), whole_pixels(node.y))
+        let place = Rect(left, top, whole_pixels(node.x + node.w) - left, whole_pixels(node.y + node.h) - top)
+        when node.part {
+            Words -> {
+                draw_text(Page.tree.words[node.words], Point(node.x, node.y), node.color, node.font, width: Page.tree.wrap_at(n))
+            }
+            Picture -> {
+                let old = last_place(node.id) else place
+                let (x, y) = (place.x - old.x, place.y - old.y)
+                for i in node.shapes_from..<node.shapes_to {
+                    var shape = Page.painted[i].moved(x, y)
+                    let (a, b) = (shape.clip, Now.clip)
+                    shape.clip = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+                    if shape.clip[2] > shape.clip[0] and shape.clip[3] > shape.clip[1] { Now.shapes.push(shape) }
+                }
+            }
+            else -> {
+                if node.color.a > 0.0 { fill(place, node.color, radius: node.radius) }
+                if node.border.a > 0.0 { outline(place, node.border, radius: node.radius) }
+            }
+        }
+        if node.id != 0 and (node.part == Picture or node.part == Rows or node.color.a > 0.0) {
+            // What was drawn or decided with another place has to be repeated.
+            if last_place(node.id) != Some(place) { animate() }
+            Page.places.insert(node.id, place)
+        }
+        if node.part == Rows {
+            clip(place) {
+                var k = node.first
+                while k != 0 {
+                    let kid = Page.tree.nodes[k]
+                    // The bar has a place of its own.
+                    let left = if kid.id == 0 { kid.x } else { node.pad_x }
+                    Page.tree.settle(k, place.x + left, place.y + kid.y)
+                    draw_node(k)
+                    k = kid.next
+                }
+            }
+            return
+        }
+        var k = node.first
+        while k != 0 {
+            draw_node(k)
+            k = Page.tree.nodes[k].next
+        }
+    }
 }
 
 // ---- Pictures without a window, for tests and for saving

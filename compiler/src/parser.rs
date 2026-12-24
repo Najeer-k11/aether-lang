@@ -1590,6 +1590,12 @@ impl<'s> Parser<'s> {
                     }
                     self.finish();
                 }
+                // `column { ... }`: a call with nothing but a block
+                Kind::LBrace if !self.nl() && !self.cx.head && self.sig[self.pos - 1].kind == Kind::LIdent => {
+                    self.start_at(mark, Kind::CallExpr);
+                    self.block_with(true);
+                    self.finish();
+                }
                 Kind::LBracket if !self.nl() => {
                     self.start_at(mark, Kind::IndexExpr);
                     self.start(Kind::IndexArgs);

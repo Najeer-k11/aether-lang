@@ -159,6 +159,142 @@ scrolls(): () ! ui.WindowError {
     }
 }
 
+show(now: bool, name: str, r: Rect) { if now { print("{name}: {r.x} {r.y} {r.w} {r.h}") } }
+
+// Where things are, seen through `paint`, which gets its area in the second frame
+places(): () ! ui.WindowError {
+    var last = false
+    var frames = 0
+    let p = try ui.picture(400, 300, [Input(), Input(), Input()]) {
+        frames += 1
+        last = frames == 3
+        ui.column(width: Fill, height: Fill, pad: 10, gap: 5, color: ui.Black) {
+            ui.row(width: Fill, gap: 10, align: Middle) {
+                ui.paint(Exact(50), Exact(20)) { r => show(last, "fixed", r) }
+                ui.paint(height: Exact(40)) { r => show(last, "fills", r); ui.fill(Rect(0, 0, 400, 300), Red) }
+                ui.paint(Exact(30), Fill) { r => show(last, "as high as the row", r) }
+            }
+            ui.row(width: Fill) { ui.spacer(); ui.paint(Exact(60), Exact(10)) { r => show(last, "at the end", r) } }
+            ui.column(width: Fill, align: Middle) { ui.paint(Exact(100), Exact(10)) { r => show(last, "middle", r) } }
+            ui.column(pad: 7, pad_x: 3) { ui.paint(Exact(1), Exact(1)) { r => show(last, "room around", r) } }
+            ui.paint(width: Fill) { r => show(last, "the rest", r) }
+            ui.paint(width: Fill) { r => show(last, "shared", r) }
+            // More than there is
+            ui.row(width: Fill) {
+                ui.column(width: Exact(300)) { }
+                ui.column { ui.paint(Exact(60), Exact(5)) { r => show(last, "still fits", r) } }
+                ui.paint(Fill, Exact(5)) { r => show(last, "what is left", r) }
+            }
+        }
+    }
+    print("painted {same(p.at(75, 30), Red)} {same(p.at(65, 30), ui.Black)} {same(p.at(355, 30), ui.Black)} {same(p.at(75, 55), ui.Black)} {frames}")
+
+    // Text gets the width that is left and wraps there, but not without need.
+    let long = "Some words that need more than one line when there is little room"
+    frames = 0
+    try ui.picture(200, 300, [Input(), Input()]) {
+        frames += 1
+        var below: [f32; 2] = [0.0; 2]
+        ui.column(width: Fill) {
+            ui.row(width: Fill, gap: 10) {
+                ui.paint(Exact(40), Exact(10)) { _ => () }
+                ui.column { ui.text(long) }
+            }
+            ui.paint(height: Exact(1)) { r => below[0] = r.y }
+            ui.row(width: Fill) { ui.text("ab"); ui.text(long); ui.text("cd") }
+            ui.paint(height: Exact(1)) { r => below[1] = r.y - below[0] - 1.0 }
+        }
+        if frames == 2 {
+            let sides = measure("ab").x + measure("cd").x
+            print("wraps {below[0] == measure(long, width: 150).y} {below[1] == measure(long, width: 200.0 - sides).y}")
+        }
+    }
+}
+
+clicks(): () ! ui.WindowError {
+    let (on, off) = (Point(20, 15), Point(150, 90))
+    let press = (at: Point) => Input(mouse: at, held: true, pressed: true)
+    let release = (at: Point) => Input(mouse: at, released: true)
+    let count = (inputs: [Input]) => {
+        var clicks = 0
+        var more = false
+        let _ = ui.picture(200, 100, inputs) {
+            ui.column {
+                if more { ui.text("a line that comes later") }
+                if ui.button("Add one") { clicks += 1; more = clicks > 1 }
+                if ui.button("Other") { clicks += 100 }
+            }
+        } catch { e -> { print(e); return 0 } }
+        clicks
+    }
+    let click = [Input(), press(on), release(on), Input(mouse: on)]
+    print("clicks {count(click)} {count([Input(), press(on), release(off)])} {count([Input(), press(off), release(on)])} {count([Input(), press(on), Input(mouse: off, held: true), release(on)])}")
+    // The buttons moved down after the second click.
+    print("moved {count([Input(), press(on), release(on), press(on), release(on), Input(), press(on), release(on)])}")
+}
+
+// The color of each row of a list is its number, so a picture shows which
+// rows can be seen.
+row_at(p: Picture, y: u32): i32 {
+    let c = p.at(5, y)
+    i32((c.r * 255.0).round()) * 65536 + i32((c.g * 255.0).round()) * 256 + i32((c.b * 255.0).round())
+}
+
+listed(name: str, inputs: [Input], count: usize, from_end: bool = false, more: usize = 0, narrow: bool = false) {
+    var (frame, rows, built, most, clicks) = (0usize, count, 0, 0, 0)
+    let p = ui.picture(200, 600, inputs) {
+        frame += 1
+        built = 0
+        if frame > 3 and frame <= 3 + more { rows += 1 }
+        ui.column(width: Fill, height: Fill) {
+            ui.column(width: Fill, height: Exact(50)) { }
+            ui.list(rows, from_end: from_end, width: if narrow and frame > 50 { Exact(100) } else { Fill }) { i =>
+                built += 1
+                ui.column(width: Fill, height: Exact(20.0 + f32(i % 5) * 13.0), color: rgb(u32(i))) {
+                    if i == 1 and ui.button("x") { clicks += 1 }
+                }
+            }
+        }
+        most = most.max(built)
+    } catch { e -> { print(e); return } }
+    print("{name}: {row_at(p, 50)} {row_at(p, 599)} of {rows} {most < 45} {clicks}")
+}
+
+repeated(edit inputs: Vec[Input], input: Input) { for k in 0usize..<20 { inputs[20 + k * 3] = input } }
+
+lists() {
+    let on = Point(50, 300)
+    var inputs = Vec[Input].filled(Input(mouse: on), len: 300)
+    listed("list", inputs, 100_000)
+    listed("from the end", inputs, 100_000, from_end: true)
+    listed("few rows", inputs, 3, from_end: true)
+    listed("no rows", inputs, 0)
+    listed("follows", inputs, 100_000, from_end: true, more: 200)
+    listed("stays", inputs, 100_000, more: 200)
+    listed("narrower", inputs, 100_000, from_end: true, narrow: true)
+    repeated(edit inputs, Input(mouse: on, wheel: Point(0, -1)))
+    listed("wheel down", inputs, 100_000)
+    listed("to the end", inputs, 30)
+    repeated(edit inputs, Input(mouse: on, wheel: Point(0, 1)))
+    listed("wheel up", inputs, 100_000, from_end: true)
+    listed("doesn't follow now", inputs, 100_000, from_end: true, more: 200)
+    repeated(edit inputs, Input(mouse: Point(50, 20), wheel: Point(0, -1)))
+    listed("beside it", inputs, 100_000)
+    repeated(edit inputs, Input(mouse: on))
+    for (key, name) in [(ui.Key.End, "End"), (ui.Key.PageDown, "PageDown")] {
+        inputs[50] = Input(mouse: on, key: Some(KeyPress(key)))
+        listed(name, inputs, 100_000)
+    }
+    inputs[50] = Input(mouse: on, key: Some(KeyPress(ui.Key.Home)))
+    listed("Home", inputs, 100_000, from_end: true)
+    listed("moved at once", Vec[Input].filled(Input(mouse: on, swipe: Point(0, 20)), len: 200), 100_000, from_end: true)
+    // The button is in row 1, from 70 on.
+    let button = Point(20, 80)
+    inputs[50] = Input(mouse: button, held: true, pressed: true)
+    inputs[51] = Input(mouse: button, released: true)
+    listed("a button inside", inputs, 100_000)
+}
+
 main() {
     let p = shapes() catch { e -> { print("no graphics: {e}"); return } }
     print("size {p.width} {p.height} {p.pixels.len}")
@@ -194,4 +330,7 @@ main() {
     texts() catch { e -> print(e) }
     clips() catch { e -> print(e) }
     scrolls() catch { e -> print(e) }
+    places() catch { e -> print(e) }
+    clicks() catch { e -> print(e) }
+    lists()
 }

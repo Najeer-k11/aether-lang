@@ -171,6 +171,23 @@ main() ! ui.WindowError {
 - **Frames only happen when needed:** after input, after `ui.redraw()`, and while `ui.animate()` is called in every frame. In between, other tasks run.
 - **No click is lost.** Each press and release gets a frame of its own, however short it is. Mouse movements are combined.
 - **Drawing:** `background`, `fill`, `outline`, `shadow`, `circle`, `line`. What is drawn later is on top. Positions don't depend on the pixels of the display: on a sharp display, everything is drawn with more pixels.
+- **Layout:** `column` puts things below each other and `row` next to each other, so nothing needs a position:
+
+  ```aether
+  counter(edit count: i32) {
+      ui.column(gap: 12, pad: 16) {
+          ui.text("Clicked {count} times")
+          ui.row(gap: 8) {
+              if ui.button("Add one") { count += 1 }
+              if ui.button("Reset") { count = 0 }
+          }
+      }
+  }
+  ```
+
+  A `width` or `height` is `Fit` (as much as what is inside needs), `Fill` (what is left, shared equally) or `Exact(200)`; `max_width` limits it. `pad` is the room around the content, `gap` the room between things, and `align` places them across. `spacer()` moves what follows to the end. If a row has too little room, the widest things in it get narrower and their text wraps. `color`, `border` and `radius` draw the box itself, and `paint(width, height) { area => ... }` draws anything else.
+- **Lists:** `ui.list(messages.len, gap: 8) { i => message(messages[i]) }` can have any number of rows, because only those that can be seen or are close to it are built. The wheel, the touchpad and the keys Home, End, PageUp and PageDown move it, and a thin bar shows where it is. With `from_end: true` it starts at the end and follows new rows, unless somebody has scrolled up, as in a chat.
+- **Layout comes after the block has run**, once a frame, and is drawn over what is drawn directly. A button and `paint` go by the place in the last frame; if places changed, another frame follows at once. A button counts when the mouse goes down and up on it.
 - **Clipping:** nothing that is drawn in `clip(area) { ... }` can be seen outside of the area, for example a list below a header. Clips inside of clips keep what both have in common. `hovered(place)` says whether the mouse is over a place, without the parts that are hidden this way.
 - **Scrolling:** `scroll(edit s, area) { top => ... }` shows a part of something high. The app keeps the `Scroll`; the block draws from `top` on and returns how high everything is:
 
@@ -188,7 +205,7 @@ main() ! ui.WindowError {
 - **The graphics card draws.** The shapes of a frame are sent to it as one list and drawn with one call. Shapes that can't be seen are left out. A shader computes for each pixel how far it is from the edge, which gives smooth corners at any size. On a laptop with two cards, the one that needs less power is used.
 - **Tests:** `ui.picture(width, height, inputs) { ... }` runs one frame for each `Input` without a window and returns the pixels.
 
-`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, FreeType, HarfBuzz, fontconfig and FriBidi, and hides all `trust`. Limits: one window, Linux with Vulkan, and no typing of text, images, layout or widgets yet, clips have no round corners, and a `scroll` can't be inside of another one. SDL doesn't say when fingers leave a touchpad, so content that was stopped abruptly may still glide a little. A letter can be up to 1000 pixels wide.
+`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, FreeType, HarfBuzz, fontconfig and FriBidi, and hides all `trust`. Limits: one window, Linux with Vulkan, and no typing of text or images yet, a button is the only widget, clips have no round corners, and neither a `scroll` nor a `list` can be inside of another one. The bar of a list can't be dragged. SDL doesn't say when fingers leave a touchpad, so content that was stopped abruptly may still glide a little. A letter can be up to 1000 pixels wide.
 
 ## 13. Package manager and capabilities (tooling-related, but std-adjacent)
 

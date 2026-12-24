@@ -1,0 +1,240 @@
+// The part of `std.ui` that decides where things go. Apps use `std.ui`.
+//
+// While the app runs, its columns, rows and texts become a tree. After that,
+// each part first says how wide it would like to be, then the widths are given
+// out from the outside to the inside, which decides where texts wrap. Heights
+// and places follow from that.
+import std.ui
+import std.ui.{Rect, Point, Color, Font, Size, Align}
+
+export type Part = Column | Row | Words | Space | Picture | Rows
+Part can Eq, Copy, Debug
+
+// Parts are known by their number. 0 is the window, which is inside of nothing,
+// so 0 also stands for "none".
+export type Node {
+    export part: Part
+    export id: u64 = 0 // if the app wants to know the place
+    export width: Size = Fit, export height: Size = Fit, export most: f32 = f32.MAX
+    export gap: f32 = 0.0, export pad_x: f32 = 0.0, export pad_y: f32 = 0.0, export align: Align = Start
+    export color: Color = ui.Clear, export border: Color = ui.Clear, export radius: f32 = 0.0
+    export font: Font = Font(), export words: usize = 0
+    export shapes_from: usize = 0, export shapes_to: usize = 0
+    export first: usize = 0, export last: usize = 0, export next: usize = 0, export count: usize = 0
+    export likes: f32 = 0.0, export needs: f32 = 0.0 // the width and height that fit what is inside
+    export x: f32 = 0.0, export y: f32 = 0.0, export w: f32 = 0.0, export h: f32 = 0.0
+} can Copy
+
+export type Tree { export nodes: Vec[Node], export words: Vec[String], open: Vec[usize] }
+
+const Window: usize = 0
+
+Tree has {
+    export new(): Tree = Tree(Vec[Node].new(), Vec[String].new(), Vec[usize].new())
+
+    export start(edit self) {
+        self.nodes.clear()
+        self.words.clear()
+        self.open.clear()
+        self.nodes.push(Node(Column, id: 1))
+        self.open.push(Window)
+    }
+
+    export parent(self): usize = self.open[self.open.len - 1]
+
+    export add(edit self, node: Node): usize {
+        let (parent, me) = (self.parent(), self.nodes.len)
+        self.nodes.push(node)
+        if self.nodes[parent].last == 0 { self.nodes[parent].first = me } else {
+            let last = self.nodes[parent].last
+            self.nodes[last].next = me
+        }
+        self.nodes[parent].last = me
+        self.nodes[parent].count += 1
+        me
+    }
+
+    // Adds something that isn't inside of anything yet. What is added until
+    // `leave` is inside of it.
+    export enter_loose(edit self, node: Node): usize {
+        self.nodes.push(node)
+        self.open.push(self.nodes.len - 1)
+        self.nodes.len - 1
+    }
+
+    // How high something loose has to be if it is this wide
+    export height_at(edit self, node: usize, width: f32): f32 {
+        self.like(node)
+        self.widen(node, width)
+        self.need(node)
+        self.nodes[node].needs
+    }
+
+    // What is added until `leave` is inside of this one.
+    export enter(edit self, node: usize) { self.open.push(node) }
+    export leave(edit self) { self.open.pop() }
+
+    // Gives a place to something loose whose height is known.
+    export settle(edit self, node: usize, x: f32, y: f32) { self.put(node, x, y, self.nodes[node].needs) }
+
+    export arrange(edit self, node: usize, x: f32, y: f32, width: f32, height: f32) {
+        self.like(node)
+        self.widen(node, width)
+        self.need(node)
+        self.put(node, x, y, height)
+    }
+
+    gaps(self, node: Node): f32 = if node.count > 1 { node.gap * f32(node.count - 1) } else { 0.0 }
+
+    // ---- 1. From the inside to the outside: how wide would each part like to be?
+
+    like(edit self, n: usize) {
+        let node = self.nodes[n]
+        var width: f32 = 0.0
+        if node.part == Words { width = ui.measure(self.words[node.words], node.font).x }
+        // The rows of a list are arranged on their own.
+        var k = if node.part == Rows { 0 } else { node.first }
+        while k != 0 {
+            self.like(k)
+            if node.part == Row { width += self.nodes[k].likes } else { width = width.max(self.nodes[k].likes) }
+            k = self.nodes[k].next
+        }
+        if node.part == Row { width += self.gaps(node) }
+        width += node.pad_x * 2.0
+        if node.width is Exact(w) { width = w }
+        self.nodes[n].likes = width.min(node.most)
+    }
+
+    // ---- 2. From the outside to the inside: how wide is it?
+
+    widen(edit self, n: usize, width: f32) {
+        self.nodes[n].w = width.max(0.0)
+        let node = self.nodes[n]
+        if node.part == Rows { return }
+        let inner = (node.w - node.pad_x * 2.0).max(0.0)
+        if node.part != Row {
+            var k = node.first
+            while k != 0 {
+                let kid = self.nodes[k]
+                self.widen(k, when kid.width {
+                    Exact(_) -> kid.likes
+                    Fill -> inner.min(kid.most)
+                    Fit -> kid.likes.min(inner)
+                })
+                k = kid.next
+            }
+            return
+        }
+        // Next to each other: what has a width of its own comes first.
+        let room = inner - self.gaps(node)
+        var (exact, fitting, fills) = (0.0f32, 0.0f32, 0)
+        var k = node.first
+        while k != 0 {
+            let kid = self.nodes[k]
+            when kid.width {
+                Exact(_) -> { exact += kid.likes }
+                Fit -> { fitting += kid.likes }
+                Fill -> { fills += 1 }
+            }
+            k = kid.next
+        }
+        let left = room - exact
+        // If there is too little room, the widest ones get narrower.
+        let limit = if fitting > left { self.limit(node, left) } else { f32.MAX }
+        let share = if fills > 0 { ((left - fitting) / f32(fills)).max(0.0) } else { 0.0 }
+        k = node.first
+        while k != 0 {
+            let kid = self.nodes[k]
+            self.widen(k, when kid.width {
+                Exact(_) -> kid.likes
+                Fit -> kid.likes.min(limit)
+                Fill -> share.min(kid.most)
+            })
+            k = kid.next
+        }
+    }
+
+    // The width that no fitting part of a row may have more of, so that all
+    // of them together are as wide as `room`
+    limit(self, row: Node, room: f32): f32 {
+        var limit: f32 = 0.0
+        for _ in 0..<row.count {
+            // What is narrower keeps its width. The others share what is left.
+            var (narrow, wide) = (0.0f32, 0)
+            var k = row.first
+            while k != 0 {
+                let kid = self.nodes[k]
+                if kid.width == Size.Fit { if kid.likes <= limit { narrow += kid.likes } else { wide += 1 } }
+                k = kid.next
+            }
+            if wide == 0 { break }
+            let next = ((room - narrow) / f32(wide)).max(0.0)
+            if next <= limit { break }
+            limit = next
+        }
+        limit
+    }
+
+    // ---- 3. From the inside to the outside: how high does it have to be?
+
+    need(edit self, n: usize) {
+        let node = self.nodes[n]
+        var height: f32 = 0.0
+        if node.part == Words { height = ui.measure(self.words[node.words], node.font, width: self.wrap_at(n)).y }
+        var k = if node.part == Rows { 0 } else { node.first }
+        while k != 0 {
+            self.need(k)
+            if node.part == Column { height += self.nodes[k].needs } else { height = height.max(self.nodes[k].needs) }
+            k = self.nodes[k].next
+        }
+        if node.part == Column { height += self.gaps(node) }
+        height += node.pad_y * 2.0
+        if node.height is Exact(h) { height = h }
+        self.nodes[n].needs = height
+    }
+
+    // The width at which a text wraps, or 0 if it fits
+    export wrap_at(self, n: usize): f32 {
+        let node = self.nodes[n]
+        if node.w >= node.likes { 0.0 } else { node.w.max(1.0) }
+    }
+
+    // ---- 4. From the outside to the inside: where is it?
+
+    put(edit self, n: usize, x: f32, y: f32, height: f32) {
+        self.nodes[n].x = x
+        self.nodes[n].y = y
+        self.nodes[n].h = height.max(0.0)
+        let node = self.nodes[n]
+        if node.part == Rows { return }
+        let (across, down) = ((node.w - node.pad_x * 2.0).max(0.0), (node.h - node.pad_y * 2.0).max(0.0))
+        let column = node.part != Row
+        var share: f32 = 0.0
+        if column {
+            var (used, fills) = (self.gaps(node), 0)
+            var k = node.first
+            while k != 0 {
+                let kid = self.nodes[k]
+                if kid.height == Size.Fill { fills += 1 } else { used += kid.needs }
+                k = kid.next
+            }
+            if fills > 0 { share = ((down - used) / f32(fills)).max(0.0) }
+        }
+        var (left, top) = (x + node.pad_x, y + node.pad_y)
+        var k = node.first
+        while k != 0 {
+            let kid = self.nodes[k]
+            let high = if kid.height == Size.Fill { if column { share } else { down } } else { kid.needs }
+            let spare = if column { across - kid.w } else { down - high }
+            let shift = when node.align { Start -> 0.0, Middle -> spare / 2.0, End -> spare }
+            if column {
+                self.put(k, left + shift, top, high)
+                top += high + node.gap
+            } else {
+                self.put(k, left, top + shift, high)
+                left += kid.w + node.gap
+            }
+            k = kid.next
+        }
+    }
+}

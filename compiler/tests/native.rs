@@ -228,7 +228,28 @@ fn ui() {
         inner true true true true true true\nline true true true true\ncircle true true true\n\
         letters false true false\nafter true true\n\
         wheel 100 true true true 4400 0\nat the start 0 50\nelsewhere 0\nflick true true true true\n\
-        bounce true 4400\npulled true 0\nshorter 400\nfingers true\nfingers true\nfingers true\n";
+        bounce true 4400\npulled true 0\nshorter 400\nfingers true\nfingers true\nfingers true\n\
+        fixed: 10 20 50 20\nfills: 70 10 280 40\nas high as the row: 360 10 30 40\nat the end: 330 55 60 10\n\
+        middle: 150 70 100 10\nroom around: 20 92 1 1\nthe rest: 10 105 380 85\nshared: 10 195 380 85\n\
+        still fits: 310 285 60 5\nwhat is left: 370 285 20 5\npainted true true true true 3\nwraps true true\n\
+        clicks 1 0 0 1\nmoved 2\n\
+        list: 0 12 of 100000 true 0\n\
+        from the end: 99988 99999 of 100000 true 0\n\
+        few rows: 0 16777215 of 3 true 0\n\
+        no rows: 16777215 16777215 of 0 true 0\n\
+        follows: 100188 100199 of 100200 true 0\n\
+        stays: 0 12 of 100200 true 0\n\
+        narrower: 99988 99999 of 100000 true 0\n\
+        wheel down: 44 55 of 100000 true 0\n\
+        to the end: 18 29 of 30 true 0\n\
+        wheel up: 99944 99957 of 100000 true 0\n\
+        doesn't follow now: 99956 99968 of 100200 true 0\n\
+        beside it: 0 12 of 100000 true 0\n\
+        End: 99988 99999 of 100000 true 0\n\
+        PageDown: 11 23 of 100000 true 0\n\
+        Home: 0 12 of 100000 true 0\n\
+        moved at once: 99902 99914 of 100000 true 0\n\
+        a button inside: 0 12 of 100000 true 1\n";
     assert_eq!(out, wanted, "{err}");
 }
 

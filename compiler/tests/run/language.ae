@@ -818,3 +818,28 @@ main() {
 //> y2
 //> 9 7 3
 //> 2
+//// calls with nothing but a block
+type Box { n: i32 = 1 }
+Box has { each(self, body: (i32) -> ()) { body(self.n); body(2) } }
+g(b: () -> ()) { b() }
+opt(n: i32 = 7, b: (i32) -> i32): i32 = b(n)
+main() {
+    g { print(1) }
+    g {
+        g { print("inner") }
+    }
+    let b = Box()
+    b.each { i => print("each {i}") }
+    let x = opt { n => n * 2 }
+    if x > 3 { print(x) }
+    let ok = x > 3
+    if ok { print("ok") }
+    when x { 14 -> print("14"), else -> { } }
+}
+//> 1
+//> inner
+//> each 1
+//> each 2
+//> 14
+//> ok
+//> 14
