@@ -249,7 +249,46 @@ fn ui() {
         PageDown: 11 23 of 100000 true 0\n\
         Home: 0 12 of 100000 true 0\n\
         moved at once: 99902 99914 of 100000 true 0\n\
-        a button inside: 0 12 of 100000 true 1\n";
+        a button inside: 0 12 of 100000 true 1\n\
+        typing: \"hey|\" 0\n\
+        starts at the end: \"abc|\" 0\n\
+        left: \"ab|c\" 0\n\
+        backspace: \"a|c\" 0\n\
+        delete: \"|bc\" 0\n\
+        ends: \"xabc|\" 0\n\
+        words: \"one two, |three_4 five\" 0\n\
+        words 2: \"one two|, three\" 0\n\
+        erase a word: \"one two |\" 0\n\
+        replace selected: \"one 2|\" 0\n\
+        select all: \"x|\" 0\n\
+        selection ends left: \"abcd|ef\" 0\n\
+        undo: \"ab|\" 0\n\
+        undo twice: \"|\" 0\n\
+        redo: \"a d|\" 0\n\
+        cut and paste: \"two|one \" 0\n\
+        copy: \"abab|\" 0\n\
+        enter: \"ab|\" 2\n\
+        lines: \"x|ab\\ncd\" 0\n\
+        up and down: \"abcdef|\\nx\\nabcdef\" 0\n\
+        down: \"abcdef\\nx|\\nabcdef\" 0\n\
+        emoji: \"a👨\\u{200d}👩\\u{200d}👧\\u{200d}👦|🇮🇳b\" 0\n\
+        emoji 2: \"a|b\" 0\n\
+        telugu: \"నమ|స\\u{c4d}క\\u{c3e}రం\" 0\n\
+        telugu erase: \"నమస\\u{c4d}|\" 0\n\
+        hindi: \"नमस\\u{94d}|त\\u{947}\" 0\n\
+        accent: \"caf|e\\u{301}\" 0\n\
+        arabic: \"مرحبا|\" 0\n\
+        ligature: \"of|fice\" 0\n\
+        click start: \"|hello world\" 0\n\
+        click after: \"hello world|\" 0\n\
+        double click: \"X| world\" 0\n\
+        triple click: \"X|\" 0\n\
+        drag: \"X|\" 0\n\
+        shift click: \"X|\" 0\n\
+        line break pasted: \"a b c|\" 0\n\
+        composing: \"aక|b\" 0\n\
+        fields 3 5 24\n\
+        rests true\n";
     assert_eq!(out, wanted, "{err}");
 }
 

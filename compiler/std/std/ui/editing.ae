@@ -1,0 +1,210 @@
+// The part of `std.ui` that changes text: the cursor, the selection, and
+// undoing. Apps use `ui.field`.
+import std.ui
+import std.ui.{Key, KeyPress, gpu, glyphs}
+
+type Step { text: String, at: usize, from: usize }
+
+// Changes of the same kind that follow each other are undone together.
+type Kind = Nothing | Typed | Erased
+Kind can Eq, Copy
+
+const MostSteps: usize = 200
+
+export type Editing {
+    // The cursor, and the other end of what is selected. Both count bytes.
+    export at: usize, export from: usize
+    seen: String                  // the text as it was left, to notice when the app changes it
+    undo: Vec[Step], redo: Vec[Step], last: Kind
+    goal: f32                     // where Up and Down want to go, or -1
+    export x: f32, export y: f32  // how far the text is moved
+    export width: f32             // of the field, in the last frame
+    export changed: f64           // when the cursor moved
+}
+
+// Spaces, signs, and what words consist of
+sort_of(b: u8): i32 {
+    when b {
+        0..=32 -> 0
+        48..=57 | 65..=90 | 95 | 97..=122 | 128..=255 -> 2
+        else -> 1
+    }
+}
+
+word_before(text: str, at: usize): usize {
+    let b = text.bytes()
+    var i = at
+    while i > 0 and sort_of(b[i - 1]) == 0 { i -= 1 }
+    if i > 0 {
+        let sort = sort_of(b[i - 1])
+        while i > 0 and sort_of(b[i - 1]) == sort { i -= 1 }
+    }
+    i
+}
+
+word_after(text: str, at: usize): usize {
+    let b = text.bytes()
+    var i = at
+    if i < b.len {
+        let sort = sort_of(b[i])
+        while i < b.len and sort_of(b[i]) == sort { i += 1 }
+    }
+    while i < b.len and sort_of(b[i]) == 0 { i += 1 }
+    i
+}
+
+// What Backspace removes: a whole emoji, but only the last sign of a letter
+// that was typed as several ones.
+last_part(part: str): usize {
+    var last = 0usize
+    for (i, c) in part.char_indices() {
+        if u32(c) >= 0x1F000 or c == '\u{200D}' or c == '\u{FE0F}' { return 0 }
+        last = i
+    }
+    last
+}
+
+Editing has {
+    export new(text: str): Editing = Editing(
+        text.len, text.len, String.from(text), Vec[Step].new(), Vec[Step].new(), Nothing, -1.0, 0.0, 0.0, 0.0, 0.0
+    )
+
+    // The app may have changed the text since the last frame.
+    export sync(edit self, text: str) {
+        if self.seen.as_str() == text { return }
+        self.seen = String.from(text)
+        self.undo.clear()
+        self.redo.clear()
+        self.last = Nothing
+        let b = text.bytes()
+        self.at = self.at.min(text.len)
+        while self.at < text.len and b[self.at] & 0xC0 == 0x80 { self.at += 1 }
+        self.from = self.at
+    }
+
+    export selected(self): (usize, usize) = (self.at.min(self.from), self.at.max(self.from))
+
+    export go(edit self, to: usize, selecting: bool) {
+        self.at = to
+        if not selecting { self.from = to }
+        self.last = Nothing
+        self.goal = -1.0
+    }
+
+    export select(edit self, from: usize, to: usize) {
+        self.go(to, false)
+        self.from = from
+    }
+
+    export select_word(edit self, text: str, at: usize) {
+        let b = text.bytes()
+        if b.len == 0 { return }
+        let sort = sort_of(b[at.min(b.len - 1)])
+        var (from, to) = (at.min(b.len - 1), at)
+        while from > 0 and sort_of(b[from - 1]) == sort { from -= 1 }
+        while to < b.len and sort_of(b[to]) == sort { to += 1 }
+        self.select(from, to)
+    }
+
+    // Puts `new` in the place of the text between two places.
+    replace(edit self, edit text: String, from: usize, to: usize, new: str, kind: Kind) {
+        if from == to and new.is_empty() { return }
+        if kind == Nothing or kind != self.last or self.at != self.from {
+            if self.undo.len >= MostSteps { self.undo.remove(0) }
+            self.undo.push(Step(copy text, self.at, self.from))
+        }
+        self.redo.clear()
+        let changed: String = "{text[0..<from]}{new}{text[to..<text.len]}"
+        text = move changed
+        self.go(from + new.len, false)
+        self.last = kind
+        self.seen = copy text
+    }
+
+    export insert(edit self, edit text: String, new: str, typed: bool, many_lines: bool) {
+        var clean = String.new()
+        for c in new.chars() {
+            let space = c == '\t' or c == '\n' and not many_lines
+            if space { clean.push(' ') } else if c == '\n' or u32(c) >= 32 and u32(c) != 127 { clean.push(c) }
+        }
+        // Words are undone one by one.
+        if clean == " " { self.last = Nothing }
+        let (from, to) = self.selected()
+        self.replace(edit text, from, to, clean, if typed { Typed } else { Nothing })
+    }
+
+    step(edit self, edit text: String, back: bool) {
+        let step = if back { self.undo.pop() } else { self.redo.pop() }
+        if move step is Some(s) {
+            let now = Step(copy text, self.at, self.from)
+            if back { self.redo.push(move now) } else { self.undo.push(move now) }
+            self.select(s.from, s.at)
+            text = copy s.text
+            self.seen = copy text
+        }
+    }
+
+    // `l` is the layout of the text before the key went down.
+    export press(edit self, edit text: String, l: glyphs.Layout, key: KeyPress, many_lines: bool) {
+        let (low, high) = self.selected()
+        let some_selected = low < high
+        when key.key {
+            Left | Right -> {
+                // In text that runs to the left, the next letter is there.
+                let back = (key.key == Left) != l.is_backward(self.at)
+                let to = if some_selected and not key.shift and not key.ctrl {
+                    if back { low } else { high }
+                } else if key.ctrl {
+                    if back { word_before(text, self.at) } else { word_after(text, self.at) }
+                } else {
+                    if back { l.before(self.at) } else { l.after(self.at) }
+                }
+                self.go(to, key.shift)
+            }
+            Up | Down -> {
+                if not many_lines { return }
+                let (x, _, line) = l.caret(self.at)
+                let goal = if self.goal >= 0.0 { self.goal } else { x }
+                let to = if key.key == Up {
+                    if line == 0 { 0 } else { l.in_line(line - 1, goal) }
+                } else {
+                    if line + 1 >= l.line_count() { text.len } else { l.in_line(line + 1, goal) }
+                }
+                self.go(to, key.shift)
+                self.goal = goal
+            }
+            Home -> self.go(if key.ctrl { 0 } else { l.line_at(self.at).0 }, key.shift)
+            End -> self.go(if key.ctrl { text.len } else { l.line_at(self.at).1 }, key.shift)
+            Backspace -> {
+                let from = if some_selected { low } else if key.ctrl { word_before(text, high) } else {
+                    let start = l.before(high)
+                    start + last_part(text[start..<high])
+                }
+                self.replace(edit text, from, high, "", if some_selected or key.ctrl { Nothing } else { Erased })
+            }
+            Delete -> {
+                let to = if some_selected { high } else if key.ctrl { word_after(text, low) } else { l.after(low) }
+                self.replace(edit text, low, to, "", if some_selected or key.ctrl { Nothing } else { Erased })
+            }
+            Letter(c) -> {
+                if not key.ctrl or key.alt { return }
+                when c {
+                    'a' -> self.select(0, text.len)
+                    'c' | 'x' -> {
+                        if not some_selected { return }
+                        gpu.set_clipboard(text[low..<high])
+                        if c == 'x' { self.replace(edit text, low, high, "", Nothing) }
+                    }
+                    'v' -> {
+                        let pasted = gpu.clipboard()
+                        self.insert(edit text, pasted, false, many_lines)
+                    }
+                    'z' -> self.step(edit text, not key.shift)
+                    'y' -> self.step(edit text, false)
+                    else -> { }
+                }
+            }
+            else -> { }
+        }
+    }
+}

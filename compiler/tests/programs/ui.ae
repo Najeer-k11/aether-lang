@@ -1,6 +1,7 @@
 // Draws pictures without a window. `tests/native.rs` has the output.
+import std.time.Instant
 import std.ui
-import std.ui.{Rect, Point, Color, Font, Input, KeyPress, Picture, rgb, draw_label, draw_text, measure}
+import std.ui.{Rect, Point, Color, Font, Input, Key, KeyPress, Picture, rgb, draw_label, draw_text, measure}
 
 same(c: Color, wanted: Color): bool {
     let near = (a: f32, b: f32) => (a - b).abs() < 0.01
@@ -260,7 +261,7 @@ listed(name: str, inputs: [Input], count: usize, from_end: bool = false, more: u
     print("{name}: {row_at(p, 50)} {row_at(p, 599)} of {rows} {most < 45} {clicks}")
 }
 
-repeated(edit inputs: Vec[Input], input: Input) { for k in 0usize..<20 { inputs[20 + k * 3] = input } }
+repeated(edit inputs: Vec[Input], input: Input) { for k in 0usize..<20 { inputs[20 + k * 3] = copy input } }
 
 lists() {
     let on = Point(50, 300)
@@ -293,6 +294,108 @@ lists() {
     inputs[50] = Input(mouse: button, held: true, pressed: true)
     inputs[51] = Input(mouse: button, released: true)
     listed("a button inside", inputs, 100_000)
+}
+
+hit(k: Key, shift: bool = false, ctrl: bool = false): Input = Input(key: Some(KeyPress(k, shift, ctrl)))
+typed(s: str): Input = Input(typed: String.from(s))
+types(name: str, start: str, inputs: [Input], lines: usize = 1, width: f32 = 300.0) {
+    var text = String.from(start)
+    var ends = 0
+    var all = Vec[Input].new()
+    for _ in 0..<3 { all.push(Input()) }
+    for i in inputs { all.push(copy i) }
+    all.push(typed("|")) // shows where the cursor is
+    let kept = copy all[all.len - 1].composing
+    all.push(Input(composing: copy kept))
+    all.push(Input(composing: move kept))
+    let _ = ui.picture(400, 200, all) {
+        ui.column(pad: 10, width: Fill) {
+            if ui.field(edit text, hint: "Write...", lines: lines, focused: true, width: Exact(width), border: rgb(0xCBD5E1)) { ends += 1 }
+        }
+    } catch { e -> { print(e); return } }
+    print("{name}: {text:?} {ends}")
+}
+press_at(x: f32, y: f32 = 25.0, clicks: i32 = 1, shift: bool = false): Input = Input(mouse: Point(x, y), pressed: true, held: true, clicks: clicks, shift: shift)
+
+typing() {
+    let (l, r, bs) = (hit(Left), hit(Right), hit(Backspace))
+    types("typing", "", [typed("h"), typed("e"), typed("y")])
+    types("starts at the end", "abc", [])
+    types("left", "abc", [copy l])
+    types("backspace", "abc", [copy l, copy bs])
+    types("delete", "abc", [hit(Home), hit(Delete)])
+    types("ends", "abc", [hit(Home), typed("x"), hit(End)])
+    types("words", "one two, three_4 five", [hit(Left, ctrl: true), hit(Left, ctrl: true)])
+    types("words 2", "one two, three", [hit(Home), hit(Right, ctrl: true), hit(Right, ctrl: true)])
+    types("erase a word", "one two three", [hit(Backspace, ctrl: true)])
+    types("replace selected", "one two", [hit(Left, shift: true, ctrl: true), typed("2")])
+    types("select all", "one two", [hit(Letter('a'), ctrl: true), typed("x")])
+    types("selection ends left", "abcdef", [hit(Left, shift: true), hit(Left, shift: true), copy l])
+    types("undo", "", [typed("a"), typed("b"), typed(" "), typed("c"), typed("d"), hit(Letter('z'), ctrl: true)])
+    types("undo twice", "", [typed("a"), typed("b"), typed(" "), typed("c"), typed("d"), hit(Letter('z'), ctrl: true), hit(Letter('z'), ctrl: true)])
+    types("redo", "", [typed("a"), typed(" "), typed("d"), hit(Letter('z'), ctrl: true), hit(Letter('z'), ctrl: true, shift: true)])
+    types("cut and paste", "one two", [hit(Left, shift: true, ctrl: true), hit(Letter('x'), ctrl: true), hit(Home), hit(Letter('v'), ctrl: true)])
+    types("copy", "ab", [hit(Letter('a'), ctrl: true), hit(Letter('c'), ctrl: true), hit(End), hit(Letter('v'), ctrl: true)])
+    types("enter", "ab", [hit(Enter), hit(Enter, shift: true)])
+    types("lines", "ab", [hit(Enter, shift: true), typed("cd"), hit(Up), hit(Home), typed("x")], lines: 4)
+    types("up and down", "abcdef\nx\nabcdef", [hit(Up), hit(Up)], lines: 4)
+    types("down", "abcdef\nx\nabcdef", [hit(Home, ctrl: true), hit(Down), hit(End)], lines: 4)
+    types("emoji", "a👨‍👩‍👧‍👦🇮🇳b", [copy l, copy l])
+    types("emoji 2", "a👨‍👩‍👧‍👦🇮🇳b", [copy l, copy bs, copy bs])
+    types("telugu", "నమస్కారం", [copy l, copy l])
+    types("telugu erase", "నమస్కా", [copy bs, copy bs])
+    types("hindi", "नमस्ते", [copy l])
+    types("accent", "cafe\u{301}", [copy l])
+    types("arabic", "مرحبا", [copy l])
+    types("ligature", "office", [copy l, copy l, copy l, copy l])
+    types("click start", "hello world", [press_at(23), Input(mouse: Point(23, 25), released: true)])
+    types("click after", "hello world", [press_at(290), Input(mouse: Point(290, 25), released: true)])
+    types("double click", "hello world", [press_at(30, clicks: 2), typed("X")])
+    types("triple click", "hello world", [press_at(30, clicks: 3), typed("X")])
+    types("drag", "hello world", [press_at(23), Input(mouse: Point(290, 25), held: true), Input(mouse: Point(290, 25), released: true), typed("X")])
+    types("shift click", "hello world", [press_at(23), Input(released: true, mouse: Point(23, 25)), press_at(290, shift: true), typed("X")])
+    types("line break pasted", "", [typed("a\nb\tc")])
+    types("composing", "ab", [copy l, Input(composing: String.from("ka")), typed("క")])
+}
+
+// Two fields: Tab goes to the next one and back, and Enter sends the text.
+forms() {
+    var (a, b) = (String.new(), String.from("old"))
+    var sent = String.new()
+    let inputs = [
+        Input(), Input(), typed("lost"), Input(mouse: Point(20, 25), pressed: true, held: true), Input(mouse: Point(20, 25), released: true),
+        typed("1"), hit(Tab), typed("2"), hit(Tab), typed("3"), hit(Tab, shift: true), Input(), typed("4"), hit(Enter), typed("5"), Input()
+    ]
+    let _ = ui.picture(200, 200, inputs) {
+        ui.column(pad: 10, gap: 10, width: Fill) {
+            ui.field(edit a, name: "a")
+            if ui.field(edit b, name: "b") {
+                sent.push_str(b)
+                b.clear()
+            }
+        }
+    } catch { e -> { print(e); return } }
+    print("fields {a} {b} {sent}")
+}
+
+// A window in which nothing happens draws nothing, but for the cursor.
+rests() ! ui.WindowError {
+    var frames = 0
+    var words = String.new()
+    let start = Instant.now()
+    try ui.window("Rests", 300, 200) {
+        frames += 1
+        ui.column(width: Fill) {
+            ui.row(color: ui.Black, width: Fill) {
+                ui.paint(Exact(20), Exact(20)) { _ => () }
+                ui.button("a")
+            }
+            ui.list(50, height: Exact(50)) { i => ui.text("{i}") }
+            ui.field(edit words, focused: true)
+        }
+        if start.elapsed().as_secs_f64() > 1.5 { ui.close() }
+    }
+    print("rests {frames < 15}")
 }
 
 main() {
@@ -333,4 +436,7 @@ main() {
     places() catch { e -> print(e) }
     clicks() catch { e -> print(e) }
     lists()
+    typing()
+    forms()
+    rests() catch { e -> print(e) }
 }

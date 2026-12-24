@@ -113,7 +113,112 @@ type Face {
 // A glyph of a finished text, in pixels from its upper left corner
 type Glyph { face: usize, id: u32, x: f32, y: f32 } can Copy
 
-export type Layout { glyphs: Vec[Glyph], export width: f32, export height: f32, size: i32 }
+// A piece of text that a cursor can only be before or after: mostly one letter.
+// Places in the text count bytes, like everywhere.
+type Mark { from: usize, to: usize, left: f32, right: f32, backward: bool } can Copy
+
+// A line and its marks, in the order in which they are seen. If the text goes
+// on in the next line without a line break, that starts at `to`.
+type Line { from: usize, to: usize, top: f32, first: usize, last: usize, backward: bool } can Copy
+
+export type Layout {
+    glyphs: Vec[Glyph], export width: f32, export height: f32, size: i32
+    lines: Vec[Line], marks: Vec[Mark], export line: f32 // the height of a line
+}
+
+Layout has {
+    export line_count(self): usize = self.lines.len
+    // Whether the text runs from right to left
+    export backward(self): bool = self.lines.len > 0 and self.lines[0].backward
+
+    line_of(self, at: usize): usize {
+        var found = 0usize
+        for (i, l) in self.lines.enumerate() { if l.from <= at { found = i } }
+        found
+    }
+
+    // Where the cursor is: its place in pixels, and the number of its line
+    export caret(self, at: usize): (f32, f32, usize) {
+        if self.lines.len == 0 { return (0.0, 0.0, 0) }
+        let n = self.line_of(at)
+        let l = self.lines[n]
+        var x: f32 = 0.0
+        for k in l.first..<l.last {
+            let m = self.marks[k]
+            if m.from <= at and at < m.to { return (if m.backward { m.right } else { m.left }, l.top, n) }
+            if m.to == at { x = if m.backward { m.left } else { m.right } }
+        }
+        (x, l.top, n)
+    }
+
+    // The place in a line that is closest to `x`
+    export in_line(self, n: usize, x: f32): usize {
+        if self.lines.len == 0 { return 0 }
+        let l = self.lines[n.min(self.lines.len - 1)]
+        var (best, found) = (f32.MAX, l.from)
+        for k in l.first..<l.last {
+            let m = self.marks[k]
+            let away = (m.left - x).max(x - m.right).max(0.0)
+            if away >= best { continue }
+            best = away
+            let left_half = x < (m.left + m.right) / 2.0
+            found = if left_half == m.backward { m.to } else { m.from }
+        }
+        // The end of a wrapped line would be the start of the next one.
+        if n + 1 < self.lines.len and self.lines[n + 1].from == found and found > l.from { self.before(found) } else { found }
+    }
+
+    export at_point(self, x: f32, y: f32): usize = self.in_line(usize((y / self.line.max(1.0)).floor().max(0.0).min(1000000.0)), x)
+
+    // The next places for a cursor
+    export before(self, at: usize): usize {
+        var found = 0usize
+        for m in self.marks { if m.from < at { found = found.max(m.from) } }
+        // A line break has no mark.
+        for l in self.lines { if l.from < at { found = found.max(l.from) }; if l.to < at { found = found.max(l.to) } }
+        found
+    }
+    export after(self, at: usize): usize {
+        var found = usize.MAX
+        for m in self.marks { if m.to > at { found = found.min(m.to) } }
+        for l in self.lines { if l.from > at { found = found.min(l.from) } }
+        if found == usize.MAX { at } else { found }
+    }
+
+    // The start and the end of the line that has this place
+    export line_at(self, at: usize): (usize, usize) {
+        if self.lines.len == 0 { return (0, 0) }
+        let n = self.line_of(at)
+        let l = self.lines[n]
+        let wrapped = n + 1 < self.lines.len and self.lines[n + 1].from == l.to
+        (l.from, if wrapped { self.before(l.to) } else { l.to })
+    }
+
+    export is_backward(self, at: usize): bool {
+        for m in self.marks { if m.from <= at and at < m.to { return m.backward } }
+        for m in self.marks { if m.to == at { return m.backward } }
+        self.lines.len > 0 and self.lines[self.line_of(at)].backward
+    }
+
+    // Calls `use` with the left and right edge and the top of each part of the
+    // text from `from` to `to`.
+    export each_part(self, from: usize, to: usize, use: (f32, f32, f32) -> ()) {
+        for l in self.lines {
+            var (left, right) = (0.0f32, -1.0f32)
+            for k in l.first..<l.last {
+                let m = self.marks[k]
+                if m.from < from or m.to > to { continue }
+                if right >= left and (m.left - right).abs() < 0.1 { right = m.right; continue }
+                if right >= left { use(left, right, l.top) }
+                left = m.left
+                right = m.right
+            }
+            // An empty line shows that it is selected.
+            let empty = l.first == l.last and l.from >= from and l.to < to
+            if right >= left { use(left, right, l.top) } else if empty { use(0.0, self.line / 3.0, l.top) }
+        }
+    }
+}
 type LayoutKey { text: String, style: Style, width: i32 } can Eq, Hash
 
 // Where the picture of a glyph is
@@ -306,10 +411,7 @@ find_runs(chars: [u32], style: Style, main: usize, levels: [i8]): Vec[Run] {
         let data = unicode_data()
         for (i, c) in chars.enumerate() {
             let next = if i + 1 < chars.len { chars[i + 1] } else { 0 }
-            // Accents, joiners and variants belong to the character before.
-            let kind = category_of(data, c)
-            let joins = c == 0x200D or c == 0xFE0F or c == 0xFE0E or kind >= 10 and kind <= 12
-            let stays = i > 0 and (joins or c == 32 and has_char(font, c) and Now.faces[font].fixed == 0)
+            let stays = i > 0 and (joins(c) or c == 32 and has_char(font, c) and Now.faces[font].fixed == 0)
             if not stays { font = font_for(style, main, c, (is_emoji(c) or next == 0xFE0F) and next != 0xFE0E) }
             let own = script_of(data, c)
             let level = i32(levels[i])
@@ -397,9 +499,37 @@ find_lines(chars: [u32], widths: [f32], most: f32): Vec[usize] {
     starts
 }
 
-place_paragraph(chars: [u32], style: Style, most: f32, top: f32, line: f32, ascent: f32, edit made: Layout) {
+// Accents, joiners and variants belong to the character before.
+joins(char: u32): bool {
+    if char < 0x300 { return false }
+    trust "HarfBuzz only looks things up" {
+        let kind = category_of(unicode_data(), char)
+        char == 0x200D or char == 0xFE0F or char == 0xFE0E or kind >= 10 and kind <= 12
+    }
+}
+
+// Adds the marks for the characters from `from` to `to`, whose glyphs belong
+// together. Letters that are drawn as one, such as "fi", share its width, but
+// a letter that is joined to others by a sign is one with them.
+add_marks(chars: [u32], bytes: [usize], from: usize, to: usize, left: f32, right: f32, backward: bool, edit marks: Vec[Mark]) {
+    var stops = Vec[usize].from([from])
+    for i in from + 1..<to {
+        let own = chars[i] < 0x1F000 and not joins(chars[i]) and not joins(chars[i - 1])
+        if own { stops.push(i) }
+    }
+    let part = (right - left) / f32(stops.len)
+    for seen in 0..<stops.len {
+        let i = if backward { stops.len - 1 - seen } else { seen }
+        let end = if i + 1 < stops.len { stops[i + 1] } else { to }
+        marks.push(Mark(bytes[stops[i]], bytes[end], left + part * f32(seen), left + part * f32(seen + 1), backward))
+    }
+}
+
+// `bytes` has the place of each character in the whole text, and of the end.
+place_paragraph(chars: [u32], bytes: [usize], style: Style, most: f32, top: f32, line: f32, ascent: f32, edit made: Layout) {
     if chars.len == 0 {
         made.height = top + line
+        made.lines.push(Line(bytes[0], bytes[0], top, made.marks.len, made.marks.len, false))
         return
     }
     let levels = levels_of(chars)
@@ -411,7 +541,14 @@ place_paragraph(chars: [u32], style: Style, most: f32, top: f32, line: f32, asce
         shape_run(chars, edit run, style.size, edit pieces)
         runs[i] = run
     }
-    for p in pieces { widths[p.at] += p.advance }
+    // Where each cluster ends: the characters that HarfBuzz puts together
+    var starts_here = Vec[bool].filled(false, len: chars.len + 1)
+    starts_here[chars.len] = true
+    for r in runs { starts_here[r.from] = true }
+    for p in pieces {
+        widths[p.at] += p.advance
+        starts_here[p.at] = true
+    }
     let starts = find_lines(chars, widths, most)
     var y = top
     for (n, from) in starts.enumerate() {
@@ -442,15 +579,23 @@ place_paragraph(chars: [u32], style: Style, most: f32, top: f32, line: f32, asce
         let backward = levels[0] % 2 == 1
         var x = if backward and most > 0.0 { most - used } else { 0.0 }
         if backward { for i in end..<to { x -= widths[i] } }
+        let first = made.marks.len
         for i in order {
             let r = runs[i]
+            var left = x
             for k in r.first..<r.last {
                 let p = pieces[k]
                 if p.at < from or p.at >= to { continue }
                 made.glyphs.push(Glyph(r.font, p.id, x + p.x, y + ascent - p.y))
                 x += p.advance
+                if k + 1 < r.last and pieces[k + 1].at == p.at { continue }
+                var end = p.at + 1
+                while not starts_here[end] { end += 1 }
+                add_marks(chars, bytes, p.at, end.min(to), left, x, r.level % 2 == 1, edit made.marks)
+                left = x
             }
         }
+        made.lines.push(Line(bytes[from], bytes[to], y, first, made.marks.len, backward))
         made.width = made.width.max(used)
         y += line
     }
@@ -459,25 +604,34 @@ place_paragraph(chars: [u32], style: Style, most: f32, top: f32, line: f32, asce
 
 make_layout(text: str, style: Style, most: f32): Layout {
     let font = main_font(style)
-    var made = Layout(Vec[Glyph].new(), 0.0, 0.0, style.size)
+    var made = Layout(Vec[Glyph].new(), 0.0, 0.0, style.size, Vec[Line].new(), Vec[Mark].new(), 0.0)
     trust "the font is open" { if font >= Now.faces.len { return made } }
     use_size(font, style.size)
     var e = Extents(0, 0, 0, [0; 9])
     trust "the font is open" { get_extents(Now.faces[font].font, edit e) }
     let ascent = f32(e.ascender) / 64.0
     let line = (f32(e.ascender - e.descender + e.gap) / 64.0).ceil()
+    made.line = line
+    var start = 0usize // of the paragraph
     for part in text.split('\n') {
         var chars = Vec[u32].new()
-        for c in part.chars() { chars.push(u32(c).max(32)) }
+        var bytes = Vec[usize].new()
+        for (i, c) in part.char_indices() {
+            chars.push(u32(c).max(32))
+            bytes.push(start + i)
+        }
+        start += part.len
+        bytes.push(start)
+        start += 1 // the line break
         let top = made.height
-        place_paragraph(chars, style, most, top, line, ascent, edit made)
+        place_paragraph(chars, bytes, style, most, top, line, ascent, edit made)
     }
     made
 }
 
 // Finds the glyphs of a text, and keeps them as long as the text is used in
 // every frame. `most` is the width of a line, or 0 for lines of any width.
-with_layout(text: str, style: Style, most: f32, use: (Layout) -> ()) {
+export with_layout(text: str, style: Style, most: f32, use: (Layout) -> ()) {
     prepare()
     trust "used by one task" {
         let key = LayoutKey(String.from(text), style, i32((most.min(1000000.0) * 64.0).round()))

@@ -24,6 +24,6 @@ The 15 required programs, and four that open a window, are in [`examples/`](../e
 | 16 | C libraries | [16_window.ae](../examples/16_window.ae) | A window with SDL3; C functions with AETHER names and types |
 | 17 | User interface | [17_shapes.ae](../examples/17_shapes.ae) | `std.ui`: a button and a circle to drag, without callbacks |
 | 18 | Text | [18_counter.ae](../examples/18_counter.ae) | `std.ui`: buttons with labels, several scripts, a paragraph |
-| 19 | Layout | [19_chat.ae](../examples/19_chat.ae) | `std.ui`: a list of 100,000 messages, rows and columns that adapt to the window |
+| 19 | Layout | [19_chat.ae](../examples/19_chat.ae) | `std.ui`: a list of 100,000 messages, a field for writing, rows and columns that adapt to the window |
 
 The HTTP server is deliberately small: GET only, no TLS, no request bodies, no HTTP/2.

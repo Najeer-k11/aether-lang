@@ -1,8 +1,9 @@
 // A chat with 100,000 messages. Nothing here has a position: rows and columns
 // find their places, and texts wrap when the window gets narrow. The list only
-// builds the messages that can be seen. Escape closes it.
+// builds the messages that can be seen. Enter sends what was written, Shift and
+// Enter start a new line, and Escape closes it.
 import std.ui
-import std.ui.{Font, rgb, window, column, row, list, text, button, spacer, paint}
+import std.ui.{Font, rgb, window, column, row, list, text, field, button, spacer, paint}
 
 const Bar: ui.Color = rgb(0x17212B)
 const Gray: ui.Color = rgb(0x8899AA)
@@ -31,7 +32,7 @@ message(m: Message, number: usize) {
     }
 }
 
-chat(edit messages: Vec[Message]) {
+chat(edit messages: Vec[Message], edit draft: String) {
     ui.background(rgb(0x0E1621))
     column(width: Fill, height: Fill) {
         row(width: Fill, color: Bar, pad: 12, gap: 14, align: Middle) {
@@ -40,12 +41,17 @@ chat(edit messages: Vec[Message]) {
                 text("Family", ui.White, Font(size: 16, weight: 600))
                 text("{messages.len} messages", Gray, Font(size: 12))
             }
-            spacer()
-            if button("Say hello") {
-                messages.push(Message(String.from("Me"), String.from("Hello number {messages.len} 👋")))
-            }
         }
         list(messages.len, pad: 12, gap: 8, from_end: true) { i => message(messages[i], i + 1) }
+        row(width: Fill, color: Bar, pad: 12, gap: 10, align: End) {
+            let entered = field(
+                edit draft, hint: "Write a message...", lines: 6, focused: true, color: rgb(0x242F3D), ink: ui.White, radius: 18
+            )
+            if (button("Send") or entered) and not draft.trim().is_empty() {
+                messages.push(Message(String.from("Me"), String.from(draft.trim())))
+                draft.clear()
+            }
+        }
     }
     if ui.key_pressed(Escape) { ui.close() }
 }
@@ -58,5 +64,6 @@ main() ! ui.WindowError {
         messages.push(Message(String.from("Me"), String.from("See you at seven")))
         messages.push(Message(String.from("Asha"), String.from("👍")))
     }
-    try window("Chat", 720, 520) { chat(edit messages) }
+    var draft = String.new()
+    try window("Chat", 720, 520) { chat(edit messages, edit draft) }
 }

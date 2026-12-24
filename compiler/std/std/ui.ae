@@ -8,7 +8,7 @@
 // for the next one. Needs SDL3 and a graphics card with Vulkan.
 import core.{mem, ptr}
 import std.time
-import std.ui.{gpu, glyphs, layout}
+import std.ui.{gpu, glyphs, layout, editing}
 
 // ---- Points, rectangles and colors
 
@@ -70,9 +70,16 @@ export type Input {
     export pressed: bool = false  // it went down
     export released: bool = false // it came up
     export right_pressed: bool = false
+    export middle_pressed: bool = false
+    export clicks: i32 = 1        // 2 if it is a double click
+    export shift: bool = false    // held while the button went down
     export wheel: Point = Point(0.0, 0.0) // steps of a mouse wheel; up is positive
     export swipe: Point = Point(0.0, 0.0) // two fingers on a touchpad, in the units of the app
     export key: KeyPress? = None
+    // What was typed, if a `field` has the cursor. A key often makes another
+    // text than its name, and some texts need several keys.
+    export typed: String = String.new()
+    export composing: String = String.new() // isn't finished yet
 } can Debug, Copy
 
 export type WindowError { export message: String } can Debug
@@ -129,11 +136,17 @@ type Plan {
     places: Map[u64, Rect], older: Map[u64, Rect] // where things are, and were in the last frame
     pressed: u64                                 // the button on which the mouse went down
     lists: Map[u64, ListState], older_lists: Map[u64, ListState]
+    fields: Map[u64, editing.Editing], older_fields: Map[u64, editing.Editing]
+    focus: u64, focus_seen: bool                 // the field with the cursor, and whether it still exists
+    tab: bool                                    // the next field gets the cursor
+    field_before: u64, last_field: u64           // the one before, and the last one of the last frame
+    cursor: Rect                                 // where the cursor is
     window: [f32; 4]                             // where the list that is being built can be seen
 }
 
 static var Page: Plan = Plan(layout.Tree.new(), Vec[gpu.Shape].new(), Map[u64, Rect].new(), Map[u64, Rect].new(), 0,
-    Map[u64, ListState].new(), Map[u64, ListState].new(), [0.0; 4])
+    Map[u64, ListState].new(), Map[u64, ListState].new(),
+    Map[u64, editing.Editing].new(), Map[u64, editing.Editing].new(), 0, false, false, 0, 0, Rect(0, 0, 0, 0), [0.0; 4])
 
 type Frame {
     active: bool, closing: bool
@@ -146,17 +159,24 @@ type Frame {
     fine_until: u64 // wheel events before this come from a touchpad
     fingers: Fingers
     card: String
+    in_front: bool // keys go to this window
+    wake: f64      // when a frame is needed even if nothing happens
+    looks: i32     // of the mouse
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
-    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new()
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0
 )
 
 const Quit: u32 = 0x100
 const CloseWindow: u32 = 0x210
 const MouseLeft: u32 = 0x20D
+const InFront: u32 = 0x20E
+const Behind: u32 = 0x20F
 const KeyDown: u32 = 0x300
+const Composing: u32 = 0x302
+const TextTyped: u32 = 0x303
 const MouseMoved: u32 = 0x400
 const ButtonDown: u32 = 0x401
 const ButtonUp: u32 = 0x402
@@ -206,7 +226,12 @@ take(event: gpu.Event): bool {
                     Now.input.held = down
                     if down { Now.input.pressed = true } else { Now.input.released = true }
                 }
+                if button == 2 and down { Now.input.middle_pressed = true }
                 if button == 3 and down { Now.input.right_pressed = true }
+                if down {
+                    Now.input.clicks = i32((event.a >> 16) % 256)
+                    Now.input.shift = gpu.held_keys() & 3 != 0
+                }
                 true
             }
             Wheel -> {
@@ -224,8 +249,15 @@ take(event: gpu.Event): bool {
             KeyDown -> {
                 let held = event.c % 65536
                 Now.input.key = Some(KeyPress(key_of(event.b), held & 3 != 0, held & 0xC0 != 0, held & 0x300 != 0))
-                true
+                false // its text may follow
             }
+            TextTyped -> {
+                Now.input.typed.push_str(gpu.text_of(event))
+                Now.input.composing.clear()
+                false
+            }
+            Composing -> { Now.input.composing = gpu.text_of(event); false }
+            InFront | Behind -> { Now.in_front = event.kind == InFront; false }
             else -> false
         }
     }
@@ -234,8 +266,8 @@ take(event: gpu.Event): bool {
 // Forgets what only counts for one frame.
 forget() {
     trust "one window, used by one task" {
-        let old = Now.input
-        Now.input = Input(mouse: old.mouse, held: old.held)
+        let (mouse, held, composing) = (Now.input.mouse, Now.input.held, copy Now.input.composing)
+        Now.input = Input(mouse: mouse, held: held, composing: move composing)
     }
 }
 
@@ -271,9 +303,17 @@ run_frame(body: () -> ()) {
         Page.places = Map[u64, Rect].new()
         mem.swap(edit Page.lists, edit Page.older_lists)
         Page.lists = Map[u64, ListState].new()
+        mem.swap(edit Page.fields, edit Page.older_fields)
+        Page.fields = Map[u64, editing.Editing].new()
+        Page.last_field = Page.field_before
+        Page.field_before = 0
+        Page.focus_seen = false
         Page.window = Now.clip
+        Now.wake = f64.MAX
+        Now.looks = 0
         body()
         draw_page()
+        if not Page.focus_seen { Page.focus = 0 }
         if not Now.input.held { Page.pressed = 0 }
         // Some glyphs had no room. The next frame starts with an empty picture.
         if glyphs.is_full() { redraw() }
@@ -289,7 +329,10 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         }
         Page.places = Map[u64, Rect].new()
         Page.lists = Map[u64, ListState].new()
-        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card())
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0)
+        Page.fields = Map[u64, editing.Editing].new()
+        Page.focus = 0
+        Page.tab = false
         screen
     }
 }
@@ -301,17 +344,28 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
         var event = gpu.no_event()
         var failed: String? = None
         var paused = true
+        var waiting = false // an event that has to wait for the next frame
+        var (typing, looks) = (false, 0)
+        var cursor = Rect(0, 0, 0, 0)
         while not Now.closing {
             if Now.again > 0 { screen.wait() }
             var changed = false
-            while gpu.poll(edit event) {
+            while waiting or gpu.poll(edit event) {
+                waiting = false
                 changed = true
+                // One key in a frame, so that keys and clicks stay in order
+                let busy = Now.input.key.is_some() or not Now.input.typed.is_empty()
+                if busy and (event.kind == KeyDown or event.kind == ButtonDown or event.kind == ButtonUp) {
+                    waiting = true
+                    break
+                }
                 if take(event) { break }
             }
             // One frame more, because the start of a frame can depend on what
             // its end changed.
             if changed { Now.again = Now.again.max(2) }
             if Now.closing { break }
+            if Now.again == 0 and gpu.seconds() >= Now.wake { Now.again = 1 }
             if Now.again == 0 {
                 paused = true
                 time.sleep(4.ms) // other tasks go on meanwhile
@@ -324,6 +378,18 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             next_time(screen.rate(), paused)
             paused = false
             run_frame(body)
+            if typing != (Page.focus != 0) {
+                typing = not typing
+                screen.typing(typing)
+            }
+            if typing and cursor != Page.cursor {
+                cursor = Page.cursor
+                screen.typing_at(cursor.x, cursor.y, cursor.h)
+            }
+            if looks != Now.looks {
+                looks = Now.looks
+                screen.mouse_looks(looks)
+            }
             let b = Now.background
             if not screen.show(Now.shapes, [b.r, b.g, b.b, 1.0]) {
                 failed = Some(gpu.problem())
@@ -347,8 +413,8 @@ export redraw() { trust "one window, used by one task" { Now.again = Now.again.m
 export close() { trust "one window, used by one task" { Now.closing = true } }
 
 export size(): Point { trust "one window, used by one task" { Now.size } }
-export input(): Input { trust "one window, used by one task" { Now.input } }
-export mouse(): Point = input().mouse
+export input(): Input { trust "one window, used by one task" { copy Now.input } }
+export mouse(): Point { trust "one window, used by one task" { Now.input.mouse } }
 // Seconds since an earlier point in time, for animations
 export seconds(): f64 { trust "one window, used by one task" { Now.time } }
 // Seconds since the last frame, about 0.1 at most
@@ -357,7 +423,7 @@ export delta(): f32 { trust "one window, used by one task" { Now.delta } }
 export card(): String { trust "one window, used by one task" { copy Now.card } }
 
 export key_pressed(key: Key): bool {
-    if input().key is Some(press) { press.key == key } else { false }
+    trust "one window, used by one task" { if Now.input.key is Some(press) { press.key == key } else { false } }
 }
 
 // ---- Drawing. What is drawn later is on top.
@@ -765,6 +831,175 @@ export button(name: str, color: Color = rgb(0x3B82F6), ink: Color = White, width
     }
 }
 
+// Puts text on the clipboard, for other apps too.
+export set_clipboard(text: str) { gpu.set_clipboard(text) }
+export clipboard(): String = gpu.clipboard()
+
+const Marked: Color = Color(0.23, 0.51, 0.96)
+const Blink: f64 = 0.53
+
+// A place for typing. Returns whether Enter was pressed. With several `lines`,
+// it wraps and grows up to that many, and Shift and Enter start a new line.
+// With `focused`, it has the cursor when it first appears. Several fields in
+// the same row or column need different names.
+export field(
+    edit content: String, hint: str = "", name: str = "field", lines: usize = 1, focused: bool = false,
+    width: Size = Fill, color: Color = White, ink: Color = Black, border: Color = Clear, radius: f32 = 8.0,
+    pad_x: f32 = 12.0, pad_y: f32 = 8.0, font: Font = Font()
+): bool {
+    trust "one window, used by one task" {
+        let id = next_id(name)
+        let inner = id_of(id, "", 1)
+        let first = not Page.older_fields.contains(id)
+        var e = Page.older_fields.remove(id) else editing.Editing.new(content)
+        e.sync(content)
+        if first and focused { Page.focus = id }
+        if Page.tab {
+            Page.tab = false
+            Page.focus = id
+            e.select(0, content.len)
+        }
+        let (was, had_focus) = ((e.at, e.from, content.len), Page.focus == id)
+        let many = lines > 1
+        let style = style_of(font)
+        let scale = Now.scale
+        let area = last_place(inner) else Rect(-1.0, -1.0, 0.0, 0.0)
+        let wrap = if many { area.w } else { 0.0 }
+        let over = area.w > 0.0 and hovered(Rect(area.x - pad_x, area.y - pad_y, area.w + pad_x * 2.0, area.h + pad_y * 2.0))
+        if over { Now.looks = 1 }
+
+        // The mouse and the keys refer to the text that can be seen.
+        var ended = false
+        let i = copy Now.input
+        if over and i.pressed {
+            Page.pressed = id
+            Page.focus = id
+        }
+        if over and i.middle_pressed { Page.focus = id }
+        let mine = Page.pressed == id
+        let focus = Page.focus == id
+        if mine and (i.held or i.released) or over and i.middle_pressed or focus and i.key.is_some() {
+            let shown = copy content
+            glyphs.with_layout(shown, style, wrap * scale, l => {
+                let there = l.at_point((i.mouse.x - area.x - e.x) * scale, (i.mouse.y - area.y - e.y) * scale)
+                if mine and i.pressed {
+                    if i.clicks >= 3 {
+                        let (from, to) = l.line_at(there)
+                        e.select(from, to)
+                    } else if i.clicks == 2 { e.select_word(content, there) } else { e.go(there, i.shift) }
+                } else if mine and i.held and i.mouse != Point(-1.0, -1.0) and i.clicks < 2 {
+                    e.go(there, true)
+                }
+                if over and i.middle_pressed {
+                    e.go(there, false)
+                    let text = gpu.selected_text()
+                    e.insert(edit content, text, false, many)
+                }
+                if focus and i.key is Some(key) {
+                    when key.key {
+                        Enter -> { if key.shift and many { e.insert(edit content, "\n", false, many) } else { ended = true } }
+                        Tab -> {
+                            if not key.shift { Page.tab = true } else {
+                                Page.focus = if Page.field_before != 0 { Page.field_before } else { Page.last_field }
+                            }
+                            Now.input.key = None
+                        }
+                        else -> e.press(edit content, l, key, many)
+                    }
+                }
+            })
+            let (from, to) = e.selected()
+            if mine and i.released and from < to { gpu.set_selected(content[from..<to]) }
+        }
+        if focus and not i.typed.is_empty() { e.insert(edit content, i.typed, true, many) }
+
+        // What is being composed is shown at the cursor.
+        let composing = focus and not i.composing.is_empty()
+        let shown: String = if composing { "{content[0..<e.at]}{i.composing}{content[e.at..<content.len]}" } else { copy content }
+        let at = if composing { e.at + i.composing.len } else { e.at }
+        let moved = was != (e.at, e.from, content.len) or not had_focus or composing or e.width != area.w
+        e.width = area.w
+        if moved { e.changed = Now.time }
+
+        var cursor = Point(0.0, 0.0)
+        var high: f32 = 0.0
+        var parts = Vec[Rect].new()
+        glyphs.with_layout(shown, style, wrap * scale, l => {
+            let line = l.line / scale
+            let (cx, cy, _) = l.caret(at)
+            cursor = Point(cx / scale, cy / scale)
+            high = line * f32(l.line_count().max(1).min(lines.max(1)))
+            // Moves the text so that the cursor can be seen, but leaves no
+            // more room free than needed.
+            if many {
+                if focus and moved { e.y = e.y.min(high - cursor.y - line).max(-cursor.y) }
+                if over { e.y += i.wheel.y * line * 3.0 + i.swipe.y }
+                e.y = e.y.max(high - l.height / scale).min(0.0)
+                e.x = 0.0
+            } else {
+                let wide = l.width / scale
+                let room = area.w - 1.0
+                let start = if l.backward() { room - wide } else { 0.0 }
+                if focus { e.x = e.x.min(room - cursor.x).max(-cursor.x) }
+                e.x = if l.backward() {
+                    e.x.max(start).min((-cursor.x.min(0.0)).max(start))
+                } else {
+                    e.x.min(0.0).max((room - wide.max(cursor.x)).min(0.0))
+                }
+                e.y = 0.0
+            }
+            let (from, to) = if composing { (e.at, at) } else { e.selected() }
+            if from < to {
+                l.each_part(from, to, (left, right, top) => {
+                    parts.push(Rect(left / scale, top / scale, (right - left) / scale, line))
+                })
+            }
+            cursor.x = cursor.x.min((area.w - 1.0 - e.x).max(0.0)) // spaces at the end of a wrapped line
+            Page.cursor = if focus { Rect(area.x + e.x + cursor.x, area.y + e.y + cursor.y, 1.0, line) } else { Page.cursor }
+        })
+
+        let shapes_from = Page.painted.len
+        if area.w > 0.0 {
+            let old = Now.clip
+            // Some letters reach a little over their place.
+            Now.clip = [area.x - 2.0, area.y, area.x + area.w + 2.0, area.y + high]
+            mem.swap(edit Now.shapes, edit Page.painted)
+            let origin = Point(area.x + e.x, area.y + e.y)
+            for p in parts {
+                let place = p.moved(origin.x, origin.y)
+                if composing { fill(Rect(place.x, place.y + place.h - 2.0, place.w, 1.0), ink) } else {
+                    fill(place, Marked.alpha(if focus and Now.in_front { 0.45 } else { 0.2 }))
+                }
+            }
+            if shown.is_empty() { draw_text(hint, Point(area.x, area.y), ink.alpha(0.5), font) } else {
+                draw_text(shown, origin, ink, font, width: wrap)
+            }
+            if focus and Now.in_front {
+                // It blinks for a while, and then stays, to let the computer sleep.
+                let passed = (Now.time - e.changed).max(0.0)
+                let blinks = (passed / Blink).floor()
+                if blinks < 20.0 { Now.wake = Now.wake.min(e.changed + (blinks + 1.0) * Blink + 0.001) }
+                if blinks >= 20.0 or blinks % 2.0 == 0.0 {
+                    fill(Rect(whole_pixels(origin.x + cursor.x), Page.cursor.y, (1.5 * scale).round().max(1.0) / scale, Page.cursor.h), ink)
+                }
+            }
+            mem.swap(edit Now.shapes, edit Page.painted)
+            Now.clip = old
+        }
+        let edge = if border.a > 0.0 and focus { Marked } else { border }
+        let me = Page.tree.add(layout.Node(Column, id: id, width: width, pad_x: pad_x, pad_y: pad_y, color: color, border: edge, radius: radius))
+        Page.tree.enter(me)
+        Page.tree.add(layout.Node(
+            Picture, id: inner, width: Fill, height: Exact(high), shapes_from: shapes_from, shapes_to: Page.painted.len
+        ))
+        Page.tree.leave()
+        if focus or Page.focus == id { Page.focus_seen = true }
+        Page.field_before = id
+        Page.fields.insert(id, move e)
+        ended
+    }
+}
+
 // ---- Lists
 
 // What a list remembers between frames. It knows which row is at the top, but
@@ -829,8 +1064,8 @@ export list(
         // Before anything can be scrolled, it has to be where it starts.
         let up = here and s.count > 0 and (input().wheel.y > 0.0 or input().swipe.y > 0.0 or key_pressed(PageUp))
         if up { s.follows = false }
-        if here and key_pressed(Home) { s = ListState(count: s.count, width: s.width) }
-        let end = here and key_pressed(End)
+        if here and Page.focus == 0 and key_pressed(Home) { s = ListState(count: s.count, width: s.width) }
+        let end = here and Page.focus == 0 and key_pressed(End)
         if end { s.follows = from_end }
         var after = room_below(edit b, s, area.h, near, body)
         // To the end: smoothly when a row was added, at once otherwise
@@ -1012,7 +1247,7 @@ export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body:
         Now.size = Point(f32(width), f32(height))
         Now.scale = scale
         for i in inputs {
-            Now.input = i
+            Now.input = copy i
             Now.delta = 1.0 / 60.0
             Now.time += 1.0 / 60.0
             run_frame(body)

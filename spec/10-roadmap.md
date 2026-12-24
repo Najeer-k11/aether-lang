@@ -37,7 +37,7 @@ counter(edit count: i32) {
 }
 ```
 
-This works today, except for typing text.
+This works today.
 
 ## 2. Go or no-go gates
 

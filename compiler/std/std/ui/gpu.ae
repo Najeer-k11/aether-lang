@@ -105,6 +105,19 @@ extern "c" from "SDL3" {
     export poll(edit event: Event): bool = "SDL_PollEvent"
     export push(edit event: Event): bool = "SDL_PushEvent"
     ticks(): u64 = "SDL_GetTicksNS"
+    type Cursor
+    type Area { x: i32, y: i32, w: i32, h: i32 }
+    start_typing(window: *var Window): bool = "SDL_StartTextInput"
+    stop_typing(window: *var Window): bool = "SDL_StopTextInput"
+    set_typing_area(window: *var Window, edit area: Area, cursor: i32): bool = "SDL_SetTextInputArea"
+    export held_keys(): u16 = "SDL_GetModState"
+    set_clipboard_text(text: str): bool = "SDL_SetClipboardText"
+    get_clipboard_text(): *var u8 = "SDL_GetClipboardText"
+    set_selected_text(text: str): bool = "SDL_SetPrimarySelectionText"
+    get_selected_text(): *var u8 = "SDL_GetPrimarySelectionText"
+    free_text(text: *var u8) = "SDL_free"
+    system_cursor(kind: i32): *var Cursor = "SDL_CreateSystemCursor"
+    set_cursor(cursor: *var Cursor): bool = "SDL_SetCursor"
     display_of(window: *var Window): u32 = "SDL_GetDisplayForWindow"
     current_mode(display: u32): *DisplayMode = "SDL_GetCurrentDisplayMode"
 
@@ -185,6 +198,29 @@ export type Screen {
     glyph_rows: i32
     sampler: *var Sampler
 }
+
+// The text that an event points to. SDL keeps it until the next event.
+export text_of(event: Event): String {
+    trust "only used for events that have a text" {
+        let from = ptr.from_address[u8](usize(event.a) | usize(event.b) << 32)
+        if from.is_null() { String.new() } else { ptr.text(from) }
+    }
+}
+
+taken(text: *var u8): String {
+    trust "SDL gives the text to us" {
+        if text.is_null() { return String.new() }
+        let copied = ptr.text(text)
+        free_text(text)
+        copied
+    }
+}
+
+export clipboard(): String { trust "SDL is running" { taken(get_clipboard_text()) } }
+export set_clipboard(text: str) { trust "SDL copies the text" { set_clipboard_text(text) } }
+// What was selected last, in any app; the middle button of the mouse inserts it.
+export selected_text(): String { trust "SDL is running" { taken(get_selected_text()) } }
+export set_selected(text: str) { trust "SDL copies the text" { set_selected_text(text) } }
 
 export no_event(): Event = Event(0, 0, 0, 0, 0, 0, 0, 0, [0; 23])
 
@@ -309,6 +345,24 @@ Screen has {
             let mode = current_mode(display_of(self.window))
             let rate = if mode.is_null() { 0.0 } else { mode.rate }
             if rate >= 20.0 { rate } else { 60.0 }
+        }
+    }
+
+    // Whether keys make text, and where that text goes, so that a list of
+    // suggestions can be next to it
+    export typing(self, on: bool) {
+        trust "the window exists as long as the screen" { if on { start_typing(self.window) } else { stop_typing(self.window) } }
+    }
+    export typing_at(self, x: f32, y: f32, high: f32) {
+        var area = Area(i32(x), i32(y), 1, i32(high))
+        trust "the window exists as long as the screen" { set_typing_area(self.window, edit area, 0) }
+    }
+
+    // How the mouse looks: 0 is an arrow, 1 is for text.
+    export mouse_looks(self, kind: i32) {
+        trust "SDL keeps the cursor until another one is set" {
+            let cursor = system_cursor(kind)
+            if not cursor.is_null() { set_cursor(cursor) }
         }
     }
 
