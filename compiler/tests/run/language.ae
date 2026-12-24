@@ -746,3 +746,46 @@ main() {
 //> cleared
 //> 2462
 //> drop 1
+//// taking values out of a static variable
+type Doc { words: Vec[i32] }
+type Store { docs: Map[String, Doc], last: String?, all: Vec[String] }
+static var Docs: Map[String, Doc] = Map[String, Doc].new()
+static var All: Store = Store(Map[String, Doc].new(), None, Vec[String].new())
+key(): String = String.from("A")
+first(): Doc? { trust "one task" { let old = Docs.remove(key())
+    if move old is Some(d) { Some(move d) } else { None } } }
+second(): Doc? { trust "one task" { All.docs.remove(key()) } }
+third(): String? { trust "one task" { let last = All.last.take()
+    let newest = All.all.pop()
+    if move newest is Some(a) { return Some(move a) }
+    last } }
+main() {
+    trust "one task" {
+        Docs.insert(key(), Doc(Vec.from([1, 2])))
+        All.docs.insert(key(), Doc(Vec.from([1, 2, 3])))
+        All.last = Some(String.from("last"))
+        All.all.push(String.from("all"))
+    }
+    if first() is Some(d) { print(d.words.len) }
+    if second() is Some(d) { print(d.words.len) }
+    print("{first().is_none()} {second().is_none()} {third():?} {third():?} {third():?}")
+}
+//> 2
+//> 3
+//> true true Some("all") None None
+//// text with values where a str is expected
+show(s: str, again: str = "none") { print("[{s}] {s.len} {again}") }
+whole(s: str): str = s
+main() {
+    let n = 5
+    show("a {n}", again: "b {n + 1}")
+    for i in 0..<2 { show("loop {i}") }
+    let v: str = "b {n}"
+    show(v)
+    print("{whole("deep {n}").len} {Vec.from(["x 5"]).contains("x {n}")} {"x 5" == "x {n}"}")
+}
+//> [a 5] 3 b 6
+//> [loop 0] 6 none
+//> [loop 1] 6 none
+//> [b 5] 3 none
+//> 6 true true

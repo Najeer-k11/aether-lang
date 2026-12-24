@@ -34,7 +34,7 @@ main() {
 cd compiler
 cargo run --release -- run ../examples/04_types.ae   # check a program, then run it
 cargo run --release -- build ../examples/10_threads.ae -o primes && ./primes   # native; needs clang or gcc
-cargo run --release -- run ../examples/17_shapes.ae   # a window; needs SDL3 and Vulkan
+cargo run --release -- run ../examples/18_counter.ae  # a window; needs SDL3, Vulkan, FreeType, HarfBuzz, fontconfig, FriBidi
 cargo run -- check ../examples/*.ae          # report syntax, type and ownership errors
 cargo run -- types ../examples/02_variables.ae   # show the inferred types
 cargo run -- tree ../examples/01_hello.ae    # print the syntax tree

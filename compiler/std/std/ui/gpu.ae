@@ -1,7 +1,7 @@
 // The part of `std.ui` that talks to SDL and the graphics card. Apps use
 // `std.ui` instead.
 import core.{mem, ptr}
-import std.ui.shaders
+import std.ui.{shaders, text}
 
 // What the graphics card gets for each shape; see shape.vert
 @repr(C)
@@ -24,6 +24,7 @@ extern "c" from "SDL3" {
     type Copying
     type Drawing
     type Fence
+    type Sampler
     type Surface
 
     // An event has 128 bytes. What they mean depends on its kind.
@@ -67,6 +68,11 @@ extern "c" from "SDL3" {
     type TexturePart {
         texture: *Texture, level: u32, layer: u32, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32
     }
+    type SamplerInfo {
+        smaller: i32, larger: i32, levels: i32, across: i32, down: i32, deep: i32
+        bias: f32, anisotropy: f32, compare: i32, min_level: f32, max_level: f32, has_anisotropy: bool, has_compare: bool, props: u32
+    }
+    type TextureSampler { texture: *Texture, sampler: *Sampler }
     type TextureTransfer { buffer: *Transfer, offset: u32, row: u32, rows: u32 }
     type Target {
         texture: *Texture, level: u32, layer: u32, clear: [f32; 4], load: i32, store: i32
@@ -79,6 +85,7 @@ extern "c" from "SDL3" {
     create_window(title: str, width: i32, height: i32, flags: u64): *var Window = "SDL_CreateWindow"
     destroy_window(window: *var Window) = "SDL_DestroyWindow"
     get_window_size(window: *var Window, edit width: i32, edit height: i32): bool = "SDL_GetWindowSize"
+    get_pixel_size(window: *var Window, edit width: i32, edit height: i32): bool = "SDL_GetWindowSizeInPixels"
     export poll(edit event: Event): bool = "SDL_PollEvent"
     export push(edit event: Event): bool = "SDL_PushEvent"
     ticks(): u64 = "SDL_GetTicksNS"
@@ -103,6 +110,10 @@ extern "c" from "SDL3" {
     release_transfer(device: *var Device, buffer: *var Transfer) = "SDL_ReleaseGPUTransferBuffer"
     create_texture(device: *var Device, edit info: TextureInfo): *var Texture = "SDL_CreateGPUTexture"
     release_texture(device: *var Device, texture: *var Texture) = "SDL_ReleaseGPUTexture"
+    create_sampler(device: *var Device, edit info: SamplerInfo): *var Sampler = "SDL_CreateGPUSampler"
+    release_sampler(device: *var Device, sampler: *var Sampler) = "SDL_ReleaseGPUSampler"
+    upload_texture(pass: *var Copying, edit from: TextureTransfer, edit to: TexturePart, cycle: bool) = "SDL_UploadToGPUTexture"
+    bind_samplers(pass: *var Drawing, first: u32, edit sampler: TextureSampler, count: u32) = "SDL_BindGPUFragmentSamplers"
     map(device: *var Device, buffer: *var Transfer, cycle: bool): *var u8 = "SDL_MapGPUTransferBuffer"
     unmap(device: *var Device, buffer: *var Transfer) = "SDL_UnmapGPUTransferBuffer"
     begin_commands(device: *var Device): *var Commands = "SDL_AcquireGPUCommandBuffer"
@@ -131,6 +142,7 @@ extern "c" from "SDL3" {
 
 extern "c" {
     copy_shapes(to: *var u8, from: [Shape], size: usize): *var u8 = "memcpy"
+    copy_pixels(to: *var u8, from: [u8], size: usize): *var u8 = "memcpy"
     copy_bytes(edit to: [u8], from: *u8, size: usize): *var u8 = "memcpy"
 }
 
@@ -150,6 +162,9 @@ export type Screen {
     shapes: *var Buffer
     upload: *var Transfer
     room: usize
+    glyphs: *var Texture
+    glyph_rows: i32
+    sampler: *var Sampler
 }
 
 export no_event(): Event = Event(0, 0, 0, 0, 0, 0, 0, 0, [0; 23])
@@ -163,10 +178,10 @@ export seconds(): f64 {
     trust "this only reads the time" { f64(ticks()) / 1000000000.0 }
 }
 
-make_shader(device: *var Device, code: *u8, size: usize, stage: i32, uniforms: u32): *var Shader {
+make_shader(device: *var Device, code: *u8, size: usize, stage: i32, samplers: u32, uniforms: u32): *var Shader {
     var start: [u8; 5] = [109, 97, 105, 110, 0] // "main"
     trust "SDL copies the code and the name" {
-        var info = ShaderInfo(size, code, ptr.of(edit start).cast[u8](), SpirV, stage, 0, 0, 0, uniforms, 0)
+        var info = ShaderInfo(size, code, ptr.of(edit start).cast[u8](), SpirV, stage, samplers, 0, 0, uniforms, 0)
         create_shader(device, edit info)
     }
 }
@@ -175,8 +190,8 @@ make_pipeline(device: *var Device, format: i32): *var Pipeline {
     trust "everything that `info` points to lives until the pipeline exists" {
         var vertex_code = shaders.Vertex
         var fragment_code = shaders.Fragment
-        let vertex = make_shader(device, ptr.of(edit vertex_code).cast[u8](), vertex_code.len * 4, 0, 1)
-        let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 0)
+        let vertex = make_shader(device, ptr.of(edit vertex_code).cast[u8](), vertex_code.len * 4, 0, 0, 1)
+        let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 1, 0)
         if vertex.is_null() or fragment.is_null() { return null }
         var layout = BufferLayout(0, u32(mem.size_of[Shape]()), 1, 0)
         var attributes: [Attribute; 4] = [
@@ -237,7 +252,10 @@ export open(title: str?, width: i32, height: i32): Screen? {
         }
         let pipeline = make_pipeline(device, format)
         if pipeline.is_null() { return None }
-        Some(Screen(device, window, pipeline, null, null, 0))
+        var info = SamplerInfo(0, 0, 0, 2, 2, 2, 0.0, 0.0, 0, 0.0, 0.0, false, false, 0)
+        let sampler = create_sampler(device, edit info)
+        if sampler.is_null() { return None }
+        Some(Screen(device, window, pipeline, null, null, 0, null, 0, sampler))
     }
 }
 
@@ -255,6 +273,40 @@ Screen has {
         var (width, height) = (0, 0)
         trust "the window exists as long as the screen" { get_window_size(self.window, edit width, edit height) }
         (f32(width), f32(height))
+    }
+
+    // How many pixels one unit has
+    export scale(self): f32 {
+        var (width, height) = (0, 0)
+        trust "the window exists as long as the screen" { get_pixel_size(self.window, edit width, edit height) }
+        let (across, _) = self.size()
+        if across > 0.0 and width > 0 { f32(width) / across } else { 1.0 }
+    }
+
+    // Sends the rows of the glyph picture that the card doesn't have yet.
+    send_glyphs(edit self, copying: *var Copying, atlas: text.Atlas) {
+        trust "the picture has as many rows as it says" {
+            var (from, to) = (atlas.changed_from, atlas.changed_to)
+            if self.glyph_rows != atlas.height {
+                if not self.glyphs.is_null() { release_texture(self.device, self.glyphs) }
+                var info = TextureInfo(0, Rgba8, 1, u32(text.AtlasWidth), u32(atlas.height), 1, 1, 0, 0)
+                self.glyphs = create_texture(self.device, edit info)
+                self.glyph_rows = atlas.height
+                from = 0
+                to = atlas.height
+            }
+            if to <= from { return }
+            let row = usize(text.AtlasWidth * 4)
+            let size = usize(to - from) * row
+            var info = BufferInfo(0, u32(size), 0)
+            let buffer = create_transfer(self.device, edit info)
+            copy_pixels(map(self.device, buffer, false), atlas.pixels[usize(from) * row..<usize(to) * row], size)
+            unmap(self.device, buffer)
+            var source = TextureTransfer(buffer, 0, 0, 0)
+            var part = TexturePart(self.glyphs, 0, 0, 0, u32(from), 0, u32(text.AtlasWidth), u32(to - from), 1)
+            upload_texture(copying, edit source, edit part, false)
+            release_transfer(self.device, buffer)
+        }
     }
 
     make_room(edit self, count: usize) {
@@ -289,6 +341,7 @@ Screen has {
                 var from = TransferPlace(self.upload, 0)
                 var to = BufferPart(self.shapes, 0, u32(size))
                 upload(copying, edit from, edit to, true)
+                text.with_atlas(atlas => self.send_glyphs(copying, atlas))
                 end_copy(copying)
             }
             var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
@@ -297,6 +350,8 @@ Screen has {
                 bind_pipeline(drawing, self.pipeline)
                 var place = BufferPlace(self.shapes, 0)
                 bind_buffers(drawing, 0, edit place, 1)
+                var glyphs = TextureSampler(self.glyphs, self.sampler)
+                bind_samplers(drawing, 0, edit glyphs, 1)
                 set_uniforms(commands, 0, [width, height, scale, 0.0], 16)
                 draw_shapes(drawing, 4, u32(shapes.len), 0, 0)
             }
@@ -354,6 +409,8 @@ Screen has {
                 release_buffer(self.device, self.shapes)
                 release_transfer(self.device, self.upload)
             }
+            if not self.glyphs.is_null() { release_texture(self.device, self.glyphs) }
+            release_sampler(self.device, self.sampler)
             release_pipeline(self.device, self.pipeline)
             if not self.window.is_null() {
                 release_window(self.device, self.window)

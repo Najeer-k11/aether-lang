@@ -1,6 +1,6 @@
 // Draws pictures without a window. `tests/native.rs` has the output.
 import std.ui
-import std.ui.{Rect, Point, Color, Input, KeyPress, Picture, rgb}
+import std.ui.{Rect, Point, Color, Font, Input, KeyPress, Picture, rgb, draw_label, draw_text, measure}
 
 same(c: Color, wanted: Color): bool {
     let near = (a: f32, b: f32) => (a - b).abs() < 0.01
@@ -20,6 +20,48 @@ shapes(): Picture ! ui.WindowError {
         ui.line(Point(60, 60), Point(90, 60), Red, width: 6)
     }
     p
+}
+
+// Whether something was drawn in a part of the picture
+inked(p: Picture, x: u32, y: u32, w: u32, h: u32): bool {
+    for b in y..<y + h { for a in x..<x + w { if p.at(a, b).r < 0.6 { return true } } }
+    false
+}
+
+// These hold with any font.
+texts(): () ! ui.WindowError {
+    let long = "Some words that need more than one line, and a_very_long_word_that_does_not_fit"
+    let p = try ui.picture(200, 160, [Input()], scale: 1.5) {
+        let (small, big) = (measure("Hamburg"), measure("Hamburg", Font(size: 30)))
+        let mono = Font(family: Mono)
+        print("text {small.x > 20 and small.y > 10} {(big.x / small.x - 2).abs() < 0.1} {measure("iiii", mono).x == measure("WWWW", mono).x}")
+        print("same width {measure("e\u{301}a").x == measure("\u{e9}a").x} {measure("").x == 0} {measure("").y == small.y} {measure("a\nb").y == 2 * small.y}")
+        // Text fits into the size that was measured, also with odd sizes.
+        var fits = true
+        for i in 0..<60 {
+            let font = Font(size: 9 + f32(i) * 0.37)
+            let one = measure("Fits {i} exactly", font)
+            if measure("Fits {i} exactly", font, width: one.x) != one { fits = false }
+        }
+        let wrapped = measure(long, width: 90)
+        print("wraps {fits} {wrapped.x <= 91} {wrapped.y >= 5 * small.y} {measure(long, width: 1).y > wrapped.y}")
+        draw_text("HHHH", Point(20, 20), ui.Black, Font(size: 24, weight: 700))
+        draw_label("X", Rect(100, 100, 60, 40))
+    }
+    print("drawn {inked(p, 30, 30, 90, 45)} {inked(p, 0, 0, 300, 29)} {inked(p, 0, 30, 28, 45)} {inked(p, 0, 80, 140, 160)}")
+    print("middle {inked(p, 185, 170, 20, 20)} {inked(p, 150, 150, 30, 60)} {inked(p, 210, 150, 30, 60)}")
+
+    // Too many glyphs for one picture: the next frame shows them all.
+    var round = 0
+    let last = try ui.picture(200, 60, [Input(), Input()]) {
+        round += 1
+        if round == 1 {
+            for s in 0..<70 { draw_text("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", Point(0, 0), ui.Black, Font(size: f32(100 + s * 3))) }
+        } else {
+            draw_text("HHHH", Point(10, 10), ui.Black, Font(size: 24, weight: 700))
+        }
+    }
+    print("again {inked(last, 10, 10, 60, 35)} {inked(last, 100, 0, 100, 60)}")
 }
 
 main() {
@@ -54,4 +96,5 @@ main() {
     print("many {same(many.at(99, 49), Red)} {same(many.at(98, 49), Blue)} {same(many.at(0, 51), ui.White)}")
     let c = rgb(0xFF8000)
     print("{c:?} {ui.White.mix(ui.Black, 0.25).r} {Rect(0, 0, 10, 10).inset(2).contains(Point(1, 5))}")
+    texts() catch { e -> print(e) }
 }

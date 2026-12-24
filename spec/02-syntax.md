@@ -49,7 +49,7 @@ Functions need no keyword. At item level, a lowercase name followed by `(` or `[
 
 ### Strings
 
-A literal without interpolation is a `str` view of static data. An interpolated literal is a `Format` value: passed to `print`, `write_fmt` or any other `Format` parameter it is written straight to the destination without allocating. Where a `String` is expected, it is built in the current region (`uses alloc`). A `String` can be passed wherever a `str` view is read.
+A literal without interpolation is a `str` view of static data. An interpolated literal is a `Format` value: passed to `print`, `write_fmt` or any other `Format` parameter it is written straight to the destination without allocating. Where a `String` or a `str` is expected, it is built in the current region (`uses alloc`); a `str` is then a view of it, as in `show("{n} files")`. A `String` can be passed wherever a `str` view is read.
 
 ## 3. Modules and packages
 

@@ -255,6 +255,8 @@ struct Frame {
     captures: Vec<(Local, Local)>,
     closures: HashMap<Local, Closure>,
     empty: HashSet<Local>,
+    /// Stand for a `static var`. They look like views, but own what is inside.
+    statics: HashSet<Local>,
     region: Origin,
     result: Ty,
     /// The type of its errors
@@ -366,6 +368,7 @@ impl<'a, 'p> Builder<'a, 'p> {
             captures: Vec::new(),
             closures: HashMap::new(),
             empty: HashSet::new(),
+            statics: HashSet::new(),
             region,
             result,
             fails,
@@ -1488,6 +1491,7 @@ impl<'a, 'p> Builder<'a, 'p> {
         } else if self.cx.facts.statics.contains(&e.id) {
             if self.writing {
                 self.decl(t).view = Some(View::Edit);
+                self.f().statics.insert(t);
             } else if !self.cx.trivial(ty) {
                 self.decl(t).view = Some(View::Shared);
             }
@@ -2429,7 +2433,9 @@ impl<'a, 'p> Builder<'a, 'p> {
         }
         let of_view = match slots.first() {
             Some(Some(Pending::Ready(l))) => self.decl(*l).view.is_some(),
-            Some(Some(Pending::Borrow { place, .. })) => self.decl(place.local).view.is_some(),
+            Some(Some(Pending::Borrow { place, .. })) => {
+                self.decl(place.local).view.is_some() && !self.f().statics.contains(&place.local)
+            }
             _ => false,
         };
         let mut given = Vec::new();

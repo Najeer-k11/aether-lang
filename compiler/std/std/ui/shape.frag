@@ -6,6 +6,9 @@ layout(location = 3) flat in vec4 edge;
 layout(location = 4) flat in vec4 form;
 layout(location = 5) flat in float scale;
 
+// All glyphs, in pixels of the display
+layout(set = 2, binding = 0) uniform sampler2D atlas;
+
 layout(location = 0) out vec4 result;
 
 // How far a point is outside of a box with round corners; negative inside
@@ -26,6 +29,12 @@ float cover(float outside) { return clamp(0.5 - outside * scale, 0.0, 1.0); }
 vec4 premultiplied(vec4 c) { return vec4(c.rgb * c.a, c.a); }
 
 void main() {
+    if (form.w == 2.0) {
+        vec4 glyph = texelFetch(atlas, ivec2(edge.xy + (at - place.xy) * scale), 0);
+        // Colored pictures, such as emoji, keep their colors.
+        result = form.x == 1.0 ? glyph * color.a : premultiplied(color) * glyph.a;
+        return;
+    }
     if (form.w == 1.0) {
         result = premultiplied(color) * cover(outside_line(at, place.xy, place.zw) - form.y / 2.0);
         return;

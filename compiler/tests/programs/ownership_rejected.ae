@@ -529,6 +529,10 @@ labeled(edit v: Vec[String]) { outer: for i in 0..<3 { let s = String.new()
 labeled_bad(edit v: Vec[String]) { let s = String.new()
     outer: for i in 0..<3 { for j in 0..<3 { if j == 1 { v.push(move s) // ✗
                 continue outer } } } }
+built(n: i32): str = "a {n}" // ✗
+built_loop() { var keep: str = ""
+    for i in 0..<3 { keep = "k {i}" } // ✗
+    print(keep) }
 // error 11: `s` is changed while a view of `s` is still in use [use the view before this, or `copy` what you still need]
 // error 18: a `Vec[str]` can't keep views of other data [store values that own their data, such as `String`]
 // error 22: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
@@ -546,3 +550,5 @@ labeled_bad(edit v: Vec[String]) { let s = String.new()
 // error 66: `x` has no value yet [an `out` parameter must be set first]
 // error 71: `d` was moved and can't be used any more [write `copy` where it is moved to keep it]
 // error 76: `s` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
+// error 78: this returns a view of this value, which ends with the function [return a value of its own, for example with `copy`]
+// error 80: this value ends while a view of it is still in use [declare it further out, or `copy` the part you need]

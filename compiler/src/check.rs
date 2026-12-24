@@ -1207,6 +1207,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 match self.hint(want) {
                     Some(t) if self.i.is_std(t, "String").is_some() => t,
+                    // The text is built, and what expects a `str` sees it.
+                    Some(Ty::STR) => self.i.std_type("alloc.string", "String", &[]),
                     _ => self.i.std_type("core.prelude", "Format", &[]),
                 }
             }

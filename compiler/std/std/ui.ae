@@ -8,7 +8,7 @@
 // for the next one. Needs SDL3 and a graphics card with Vulkan.
 import core.ptr
 import std.time
-import std.ui.gpu
+import std.ui.{gpu, text}
 
 // ---- Points, rectangles and colors
 
@@ -81,13 +81,14 @@ type Frame {
     active: bool, closing: bool
     again: i32 // how many more frames are needed
     shapes: Vec[gpu.Shape], background: Color, size: Point, input: Input
+    scale: f32 // pixels for one unit
     time: f64, delta: f32
     card: String
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
-    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 0.0, 0.0, String.new()
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, 0.0, 0.0, String.new()
 )
 
 const Quit: u32 = 0x100
@@ -176,7 +177,10 @@ run_frame(body: () -> ()) {
         Now.time = time
         Now.shapes.clear()
         Now.background = White
+        text.start_frame()
         body()
+        // Some glyphs had no room. The next frame starts with an empty picture.
+        if text.is_full() { redraw() }
         forget()
     }
 }
@@ -187,7 +191,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         let Some(screen) = gpu.open(title, width, height) else {
             fail WindowError(gpu.problem())
         }
-        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), gpu.seconds(), 0.0, screen.card())
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, gpu.seconds(), 0.0, screen.card())
         screen
     }
 }
@@ -215,6 +219,7 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             Now.again -= 1
             let (across, down) = screen.size()
             Now.size = Point(across, down)
+            Now.scale = screen.scale()
             run_frame(body)
             let b = Now.background
             if not screen.show(Now.shapes, [b.r, b.g, b.b, 1.0]) {
@@ -286,6 +291,50 @@ export line(from: Point, to: Point, color: Color, width: f32 = 1.0) {
     add([from.x, from.y, to.x, to.y], color, color, 0.0, width, 0.0, 1.0)
 }
 
+// ---- Text
+
+export type Font {
+    export size: f32 = 15.0
+    export weight: i32 = 400 // 700 is bold
+    export family: text.Family = text.Family.Sans
+    export italic: bool = false
+} can Copy, Debug
+
+style_of(font: Font): text.Style {
+    trust "one window, used by one task" {
+        let pixels = (font.size * Now.scale).max(1.0).min(4000.0)
+        text.Style(font.family, font.weight, font.italic, i32((pixels * 64.0).round()))
+    }
+}
+
+// Draws text whose upper left corner is at `at`. With a width, long lines are
+// wrapped. Uses other fonts of the system for characters that this one lacks.
+export draw_text(content: str, at: Point, color: Color = Black, font: Font = Font(), width: f32 = 0.0) {
+    trust "one window, used by one task" {
+        let scale = Now.scale
+        text.each_glyph(content, style_of(font), width * scale, at.x * scale, at.y * scale, (s, x, y) => {
+            Now.shapes.push(gpu.Shape(
+                x / scale, y / scale, f32(s.w) / scale, f32(s.h) / scale, [color.r, color.g, color.b, color.a],
+                [f32(s.x), f32(s.y), 0.0, 0.0], if s.colored { 1.0 } else { 0.0 }, 0.0, 0.0, 2.0
+            ))
+        })
+    }
+}
+
+// The size that text will have: the widest line, and the height of all lines
+export measure(content: str, font: Font = Font(), width: f32 = 0.0): Point {
+    trust "one window, used by one task" {
+        let (w, h) = text.measure(content, style_of(font), width * Now.scale)
+        Point(w / Now.scale, h / Now.scale)
+    }
+}
+
+// Draws text in the middle of a rectangle, for example on a button.
+export draw_label(content: str, place: Rect, color: Color = Black, font: Font = Font()) {
+    let size = measure(content, font)
+    draw_text(content, Point(place.x + (place.w - size.x) / 2.0, place.y + (place.h - size.y) / 2.0), color, font)
+}
+
 // ---- Pictures without a window, for tests and for saving
 
 export type Picture { export width: u32, export height: u32, export pixels: Vec[u8] }
@@ -306,6 +355,7 @@ export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body:
     var screen = try start(None, 0, 0)
     trust "one window, used by one task" {
         Now.size = Point(f32(width), f32(height))
+        Now.scale = scale
         for i in inputs {
             Now.input = i
             run_frame(body)

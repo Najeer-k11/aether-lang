@@ -1,8 +1,8 @@
 # 08: Examples
 
-The 15 required programs, and two that open a window, are in [`examples/`](../examples/). They are complete programs, and serve as the first acceptance tests for the parser (Phase 2) and the type checker (Phase 3).
+The 15 required programs, and three that open a window, are in [`examples/`](../examples/). They are complete programs, and serve as the first acceptance tests for the parser (Phase 2) and the type checker (Phase 3).
 
-**Status:** all 17 pass `aetherc check`, which covers syntax, types and ownership (`cd compiler && cargo test`). The interpreter (`aetherc run`) and native code (`aetherc build`) run the first 15 except `13_systems`, which is for bare metal. `16_window` and `17_shapes` need SDL3 and only run as native code.
+**Status:** all 18 pass `aetherc check`, which covers syntax, types and ownership (`cd compiler && cargo test`). The interpreter (`aetherc run`) and native code (`aetherc build`) run the first 15 except `13_systems`, which is for bare metal. `16_window`, `17_shapes` and `18_counter` need SDL3 (the last two also the libraries for text) and only run as native code.
 
 | # | Topic | File | What to look at |
 |---|---|---|---|
@@ -23,5 +23,6 @@ The 15 required programs, and two that open a window, are in [`examples/`](../ex
 | 15 | Memory allocation | [15_allocator.ae](../examples/15_allocator.ae) | A bump allocator with `trust`, and the safe equivalent |
 | 16 | C libraries | [16_window.ae](../examples/16_window.ae) | A window with SDL3; C functions with AETHER names and types |
 | 17 | User interface | [17_shapes.ae](../examples/17_shapes.ae) | `std.ui`: a button and a circle to drag, without callbacks |
+| 18 | Text | [18_counter.ae](../examples/18_counter.ae) | `std.ui`: buttons with labels, several scripts, a paragraph |
 
 The HTTP server is deliberately small: GET only, no TLS, no request bodies, no HTTP/2.

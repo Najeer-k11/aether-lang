@@ -1,0 +1,37 @@
+// A counter, in several languages. Press the buttons or the arrow keys;
+// Escape closes the window.
+import std.ui
+import std.ui.{Rect, Point, Font, Key, rgb, window, input, mouse, background, fill, draw_text, draw_label, measure}
+
+const Hello: [str; 5] = ["Hello", "నమస్కారం", "नमस्ते", "مرحبا", "こんにちは 👋"]
+
+// Returns whether it was pressed.
+button(name: str, place: Rect): bool {
+    let over = place.contains(mouse())
+    fill(place, if over and input().held { rgb(0x2563EB) } else if over { rgb(0x5B9BFF) } else { rgb(0x3B82F6) }, radius: 10)
+    draw_label(name, place, ui.White, Font(weight: 600))
+    over and input().pressed
+}
+
+app(edit count: i32) {
+    let middle = ui.size().x / 2.0
+    background(rgb(0x16181F))
+
+    let hello = Hello[usize(count.abs()) % Hello.len]
+    let big = Font(size: 40, weight: 700)
+    draw_text(hello, Point(middle - measure(hello, big).x / 2.0, 40), rgb(0xE6E9F0), big)
+    draw_label("Clicked {count} {if count == 1 { "time" } else { "times" }}", Rect(middle - 150.0, 110, 300, 30), rgb(0x9AA3B8), Font(size: 18))
+
+    if button("Add one", Rect(middle - 130.0, 160, 120, 40)) or ui.key_pressed(Up) { count += 1 }
+    if button("Take one", Rect(middle + 10.0, 160, 120, 40)) or ui.key_pressed(Down) { count -= 1 }
+
+    let help = "Each letter is drawn once by the processor. After that, the graphics card takes it from a picture that has all of them."
+    draw_text(help, Point(middle - 150.0, 230), rgb(0x6B7389), Font(size: 13), width: 300)
+    if ui.key_pressed(Escape) { ui.close() }
+}
+
+main() ! ui.WindowError {
+    var count = 0
+    try window("Counter", 480, 320) { app(edit count) }
+    print("The count is {count}")
+}

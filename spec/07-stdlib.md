@@ -171,10 +171,12 @@ main() ! ui.WindowError {
 - **Frames only happen when needed:** after input, after `ui.redraw()`, and while `ui.animate()` is called in every frame. In between, other tasks run.
 - **No click is lost.** Each press and release gets a frame of its own, however short it is. Mouse movements are combined.
 - **Drawing:** `background`, `fill`, `outline`, `shadow`, `circle`, `line`. What is drawn later is on top. Positions don't depend on the pixels of the display: on a sharp display, everything is drawn with more pixels.
+- **Text:** `draw_text(text, at, color, font, width:)`, `draw_label(text, place)` in the middle of a rectangle, and `measure(text, font, width:)`. With a width, lines are wrapped. A `Font` has a size, a weight, a family (`Sans`, `Serif` or `Mono`) and `italic`; the fonts are those of the system. Characters that a font lacks come from another one, so all scripts and emoji work, also those that join letters or run from right to left.
+- **Each letter is drawn once.** Its picture stays on the graphics card, and so does where the letters of a text go, as long as the text is used in every frame.
 - **The graphics card draws.** The shapes of a frame are sent to it as one list and drawn with one call. A shader computes for each pixel how far it is from the edge, which gives smooth corners at any size. On a laptop with two cards, the one that needs less power is used.
 - **Tests:** `ui.picture(width, height, inputs) { ... }` runs one frame for each `Input` without a window and returns the pixels.
 
-`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, and hides all `trust`. Limits: one window, Linux with Vulkan, and no text, images, clipping, layout or widgets yet.
+`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, FreeType, HarfBuzz, fontconfig and FriBidi, and hides all `trust`. Limits: one window, Linux with Vulkan, and no typing of text, images, clipping, layout or widgets yet. A letter can be up to 1000 pixels wide.
 
 ## 13. Package manager and capabilities (tooling-related, but std-adjacent)
 

@@ -207,8 +207,9 @@ fn ui() {
     let code = native_code(&src).unwrap();
     let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ui-{}", std::process::id()));
     if let Err(e) = compile(cc, &code, &to) {
-        assert!(e.contains("SDL3"), "{e}");
-        return eprintln!("skipped: SDL3 isn't installed");
+        let needed = ["SDL3", "freetype", "harfbuzz", "fontconfig", "fribidi"];
+        assert!(needed.iter().any(|lib| e.contains(lib)), "{e}");
+        return eprintln!("skipped: {} aren't all installed", needed.join(", "));
     }
     let got = Command::new(&to).env("SDL_VIDEODRIVER", "offscreen").output().unwrap();
     let _ = fs::remove_file(&to);
@@ -218,7 +219,9 @@ fn ui() {
     }
     let wanted = "size 200 160 128000\nfill true true true true\non top true true\ncircle true true true\noutline true true\n\
         line true true\npressed 1 1 true true\nmany true true true\n\
-        Color(r: 1.0, g: 0.5019608, b: 0.0, a: 1.0) 0.75 false\n";
+        Color(r: 1.0, g: 0.5019608, b: 0.0, a: 1.0) 0.75 false\n\
+        text true true true\nsame width true true true true\nwraps true true true true\n\
+        drawn true false false false\nmiddle true false false\nagain true false\n";
     assert_eq!(out, wanted, "{err}");
 }
 
