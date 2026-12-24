@@ -28,6 +28,8 @@ export type Node {
 export type Tree { export nodes: Vec[Node], export words: Vec[String], open: Vec[usize] }
 
 const Window: usize = 0
+// Large, because the numbers of other things are made from it and small ones
+const WindowId: u64 = 0x6A09E667F3BCC909
 
 Tree has {
     export new(): Tree = Tree(Vec[Node].new(), Vec[String].new(), Vec[usize].new())
@@ -36,7 +38,7 @@ Tree has {
         self.nodes.clear()
         self.words.clear()
         self.open.clear()
-        self.nodes.push(Node(Column, id: 1))
+        self.nodes.push(Node(Column, id: WindowId))
         self.open.push(Window)
     }
 
