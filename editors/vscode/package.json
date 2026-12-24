@@ -1,0 +1,30 @@
+{
+  "name": "aether",
+  "displayName": "AETHER",
+  "description": "Colors and file icon for the AETHER language (.ae)",
+  "version": "0.1.2",
+  "publisher": "aether-lang",
+  "icon": "icons/extension.png",
+  "engines": { "vscode": "^1.70.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "aether",
+        "aliases": ["AETHER", "aether"],
+        "extensions": [".ae"],
+        "configuration": "./language-configuration.json",
+        "icon": { "light": "./icons/file-light.svg", "dark": "./icons/file-dark.svg" }
+      }
+    ],
+    "grammars": [
+      { "language": "aether", "scopeName": "source.aether", "path": "./syntaxes/aether.tmLanguage.json" },
+      {
+        "scopeName": "markdown.aether.codeblock",
+        "path": "./syntaxes/markdown.tmLanguage.json",
+        "injectTo": ["text.html.markdown"],
+        "embeddedLanguages": { "meta.embedded.block.aether": "aether" }
+      }
+    ]
+  }
+}

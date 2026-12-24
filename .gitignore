@@ -15,3 +15,6 @@ GEMINI.md
 
 # Built benchmarks
 benchmarks/build/
+
+# The packed VS Code extension
+*.vsix

@@ -1,0 +1,491 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "AETHER",
+  "scopeName": "source.aether",
+  "patterns": [
+    {
+      "include": "#code"
+    }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#imports"
+        },
+        {
+          "include": "#attributes"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#declarations"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#calls"
+        },
+        {
+          "include": "#names"
+        },
+        {
+          "include": "#signs"
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.aether"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.aether"
+        },
+        {
+          "include": "#block_comment"
+        }
+      ]
+    },
+    "block_comment": {
+      "name": "comment.block.aether",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block_comment"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.aether",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.aether"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.aether"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escapes"
+            },
+            {
+              "include": "#inserted"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.other.raw.aether",
+          "begin": "\\br(#+)\"",
+          "end": "\"\\1",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.aether"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.aether"
+            }
+          },
+          "patterns": []
+        },
+        {
+          "name": "string.quoted.other.raw.aether",
+          "begin": "\\br\"",
+          "end": "\"|$",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.aether"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.aether"
+            }
+          },
+          "patterns": []
+        },
+        {
+          "name": "string.quoted.double.bytes.aether",
+          "begin": "\\bb\"",
+          "end": "\"|$",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.aether"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.aether"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.aether",
+          "begin": "\"",
+          "end": "\"|$",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.aether"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.aether"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escapes"
+            },
+            {
+              "include": "#inserted"
+            }
+          ]
+        },
+        {
+          "match": "(?:\\bb)?'(\\\\(u\\{[0-9A-Fa-f_]+\\}|x[0-9A-Fa-f]{2}|.)|[^'\\\\\\n])'",
+          "name": "string.quoted.single.aether"
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        {
+          "match": "\\\\(u\\{[0-9A-Fa-f_]+\\}|x[0-9A-Fa-f]{2}|.)",
+          "name": "constant.character.escape.aether"
+        },
+        {
+          "match": "\\{\\{|\\}\\}",
+          "name": "constant.character.escape.aether"
+        }
+      ]
+    },
+    "inserted": {
+      "name": "meta.interpolation.aether",
+      "contentName": "meta.embedded.line.aether",
+      "begin": "\\{",
+      "end": "\\}|(?=\\\"\\s*$)|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.begin.aether"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.aether"
+        }
+      },
+      "patterns": [
+        {
+          "match": ":[^}\\\"\\n]*(?=\\})",
+          "name": "constant.other.placeholder.aether"
+        },
+        {
+          "include": "#nested"
+        },
+        {
+          "include": "#code"
+        }
+      ]
+    },
+    "nested": {
+      "patterns": [
+        {
+          "begin": "\\(",
+          "end": "\\)|(?=\\\"\\s*$)|$",
+          "patterns": [
+            {
+              "include": "#nested"
+            },
+            {
+              "include": "#code"
+            }
+          ]
+        },
+        {
+          "begin": "\\[",
+          "end": "\\]|(?=\\\"\\s*$)|$",
+          "patterns": [
+            {
+              "include": "#nested"
+            },
+            {
+              "include": "#code"
+            }
+          ]
+        },
+        {
+          "begin": "\\{",
+          "end": "\\}|(?=\\\"\\s*$)|$",
+          "patterns": [
+            {
+              "include": "#nested"
+            },
+            {
+              "include": "#code"
+            }
+          ]
+        }
+      ]
+    },
+    "imports": {
+      "patterns": [
+        {
+          "match": "^\\s*(?:(export)\\s+)?(import)\\s+(c)\\s+(?=\\\")",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.aether"
+            },
+            "2": {
+              "name": "keyword.control.import.aether"
+            },
+            "3": {
+              "name": "storage.type.aether"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(?:(export)\\s+)?(import)\\s+(?:([a-z_]\\w*)\\s*(=)\\s*)?([a-z_]\\w*(?:\\.[a-z_]\\w*)*)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.aether"
+            },
+            "2": {
+              "name": "keyword.control.import.aether"
+            },
+            "3": {
+              "name": "entity.name.namespace.aether"
+            },
+            "4": {
+              "name": "keyword.operator.assignment.aether"
+            },
+            "5": {
+              "name": "entity.name.namespace.aether"
+            }
+          }
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "match": "@[a-z_]\\w*",
+          "name": "entity.name.function.decorator.aether"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b(0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+)([ui](8|16|32|64|128|size))?\\b",
+          "name": "constant.numeric.aether"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9_]+)?([ui](8|16|32|64|128|size)|f32|f64)?\\b",
+          "name": "constant.numeric.aether"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "(?<![^.]\\.)\\b(type|ability)\\s+([A-Z]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.aether"
+            },
+            "2": {
+              "name": "entity.name.type.aether"
+            }
+          }
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(const)\\s+([A-Z]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.aether"
+            },
+            "2": {
+              "name": "variable.other.constant.aether"
+            }
+          }
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(static)\\s+(?:(var)\\s+)?([A-Z]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.aether"
+            },
+            "2": {
+              "name": "storage.modifier.aether"
+            },
+            "3": {
+              "name": "variable.other.constant.aether"
+            }
+          }
+        },
+        {
+          "match": "(?<=[\\w\\]])\\s+(has)(?=\\s*\\{)",
+          "captures": {
+            "1": {
+              "name": "storage.type.aether"
+            }
+          }
+        },
+        {
+          "match": "(?<=[\\w\\])}])\\s+(can)(?=\\s+[A-Z])",
+          "captures": {
+            "1": {
+              "name": "storage.type.aether"
+            }
+          }
+        },
+        {
+          "match": "(?<=[\\w\\])?])\\s+(from|uses|forbids|where|as|at|escaping)(?=\\s+[\\w(\\[\\\"])(?!\\s+(?:and|or|not|is|in|else)\\b)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.aether"
+            }
+          }
+        },
+        {
+          "match": "=\\s*(distinct)(?=\\s+\\w)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.aether"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "(?<![^.]\\.)\\b(and|or|not|is|in)\\b",
+          "name": "keyword.operator.word.aether"
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(if|else|when|for|while|repeat|break|continue|return|yield|try|catch|fail|region|scope|spawn|select|par|simd|trust)\\b",
+          "name": "keyword.control.aether"
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(edit|move|out|copy|export|extern|static|comptime|view|any|some)\\b",
+          "name": "storage.modifier.aether"
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(let|var|const|type|ability)\\b",
+          "name": "storage.type.aether"
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(true|false|null)\\b",
+          "name": "constant.language.aether"
+        },
+        {
+          "match": "(?<![^.]\\.)\\b(self)\\b",
+          "name": "variable.language.aether"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "match": "\\b[a-z_]\\w*(?=(\\[[^\\]\\n()]*\\])?\\()",
+          "name": "entity.name.function.aether"
+        },
+        {
+          "match": "(?<=^|\\s|\\.)[a-z_]\\w*(?=\\s\\{(\\s*$|\\s.*=>|[^\\\"]*\\}\\s*$))",
+          "name": "entity.name.function.aether"
+        }
+      ]
+    },
+    "names": {
+      "patterns": [
+        {
+          "match": "(?<![^.]\\.)\\b(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f32|f64|bool|char|str)\\b",
+          "name": "support.type.primitive.aether"
+        },
+        {
+          "match": "\\b(None|Some|Ok|Err)\\b",
+          "name": "constant.language.aether"
+        },
+        {
+          "match": "\\b[A-Z][A-Z0-9_]+\\b",
+          "name": "variable.other.constant.aether"
+        },
+        {
+          "match": "\\b[A-Z]\\w*\\b",
+          "name": "entity.name.type.aether"
+        },
+        {
+          "match": "(?<=[(,{]|[(,{]\\s|^|\\s)[a-z_]\\w*(?=:\\s)",
+          "name": "variable.parameter.aether"
+        },
+        {
+          "match": "(?<=[^.]\\.)[a-z_]\\w*\\b",
+          "name": "variable.other.property.aether"
+        },
+        {
+          "match": "\\b[a-z_]\\w*\\b",
+          "name": "variable.other.readwrite.aether"
+        }
+      ]
+    },
+    "signs": {
+      "patterns": [
+        {
+          "match": "->|=>|\\|>",
+          "name": "keyword.operator.arrow.aether"
+        },
+        {
+          "match": "\\.\\.[<=]?",
+          "name": "keyword.operator.range.aether"
+        },
+        {
+          "match": "==|!=|<=|>=",
+          "name": "keyword.operator.comparison.aether"
+        },
+        {
+          "match": "(<<|>>|[-+*/%&|^])?=",
+          "name": "keyword.operator.assignment.aether"
+        },
+        {
+          "match": "<<|>>|[-+*/%&|^~!?<>]",
+          "name": "keyword.operator.aether"
+        },
+        {
+          "match": "[,;:]",
+          "name": "punctuation.separator.aether"
+        },
+        {
+          "match": "\\.",
+          "name": "punctuation.accessor.aether"
+        }
+      ]
+    }
+  }
+}
