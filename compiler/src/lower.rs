@@ -533,6 +533,17 @@ impl<'a> Lower<'a> {
 
     // ---- Expressions ------------------------------------------------------
 
+    /// The parameters of a closure, or of a block after a call.
+    fn lambda_params(&mut self, n: NodeId) -> Vec<LambdaParam> {
+        let Some(list) = self.child(n, Kind::LambdaParams) else { return Vec::new() };
+        let mut params = Vec::new();
+        for p in self.children(list, Kind::LambdaParam) {
+            let pattern = self.child_pattern(p);
+            params.push(LambdaParam { convention: self.convention(p), pattern, ty: self.child_type(p) });
+        }
+        params
+    }
+
     /// Child nodes that are expressions.
     fn exprs(&self, n: NodeId) -> Vec<NodeId> {
         use Kind::*;
@@ -622,10 +633,11 @@ impl<'a> Lower<'a> {
                 let callee = self.chain(n);
                 let mut args = self.child(n, Kind::ArgList).map(|a| self.args(a)).unwrap_or_default();
                 if let Some(b) = self.nodes(n).into_iter().skip(1).find(|c| self.kind(*c) == Kind::Block) {
+                    let params = self.lambda_params(b);
                     let block = self.block(b);
                     let span = block.span;
                     let body = Box::new(self.make(ExprKind::Block(block), span));
-                    let value = self.make(ExprKind::Lambda { params: Vec::new(), body }, span);
+                    let value = self.make(ExprKind::Lambda { params, body }, span);
                     args.push(Arg { label: None, convention: Convention::Read, spread: false, trailing: true, value });
                 }
                 ExprKind::Call { callee, args }
@@ -747,14 +759,7 @@ impl<'a> Lower<'a> {
             }
             Kind::ComptimeExpr => ExprKind::Comptime(self.boxed(n)),
             Kind::LambdaExpr => {
-                let mut params = Vec::new();
-                if let Some(list) = self.child(n, Kind::LambdaParams) {
-                    for p in self.children(list, Kind::LambdaParam) {
-                        let pattern = self.child_pattern(p);
-                        params.push(LambdaParam { convention: self.convention(p), pattern, ty: self.child_type(p) });
-                    }
-                }
-                ExprKind::Lambda { params, body: self.boxed(n) }
+                ExprKind::Lambda { params: self.lambda_params(n), body: self.boxed(n) }
             }
             Kind::Block => ExprKind::Block(self.block(n)),
             Kind::AssignStmt => {

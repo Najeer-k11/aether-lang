@@ -99,6 +99,66 @@ clips(): () ! ui.WindowError {
     print("after {same(p.at(190, 150), Blue)} {same(p.at(170, 130), ui.White)}")
 }
 
+// Scrolls something for a while. Returns where it was after each frame.
+scrolled(inputs: [Input], from: f64, height: f32): Vec[f64] ! ui.WindowError {
+    var s = ui.Scroll.new(from)
+    var path = Vec[f64].new()
+    try ui.picture(100, 600, inputs) {
+        ui.scroll(edit s, Rect(0, 0, 100, 600)) { top =>
+            ui.fill(Rect(0, top, 10, 10), Red)
+            height
+        }
+        path.push(s.at)
+    }
+    path
+}
+
+scrolls(): () ! ui.WindowError {
+    let on = Point(50, 50)
+    var inputs = Vec[Input].filled(Input(mouse: on), len: 400)
+    let end = (path: Vec[f64]) => path[path.len - 1].round()
+    let rises = (path: Vec[f64]) => path.windows(2).all(w => w[1] >= w[0])
+
+    inputs[0] = Input(mouse: on, wheel: Point(0, -1))
+    let step = try scrolled(inputs, 0, 5000)
+    print("wheel {end(step)} {rises(step)} {step[0] < 10} {step[12] > 80} {end(try scrolled(inputs, 4350, 5000))} {end(try scrolled(inputs, 0, 300))}")
+    inputs[0] = Input(mouse: on, wheel: Point(0, 1))
+    print("at the start {end(try scrolled(inputs, 0, 5000))} {end(try scrolled(inputs, 150, 5000))}")
+    inputs[0] = Input(mouse: Point(200, 50), wheel: Point(0, -1))
+    print("elsewhere {end(try scrolled(inputs, 0, 5000))}")
+
+    // Fingers that get faster and are lifted
+    for (i, by) in [3, 8, 16, 24, 30, 32, 32].enumerate() { inputs[i] = Input(mouse: on, swipe: Point(0, f32(-by))) }
+    let flick = try scrolled(inputs, 0, 50000)
+    print("flick {flick[6] == 145} {end(flick) > 700 and end(flick) < 1500} {rises(flick)} {flick[399] == flick[300]}")
+    let bounce = try scrolled(inputs, 4000, 5000)
+    let top = bounce.fold(0.0, (a, b) => a.max(b))
+    print("bounce {top > 4410 and top < 4500} {end(bounce)}")
+    for i in 0usize..<20 { inputs[i] = Input(mouse: on, swipe: Point(0, 20)) }
+    let pulled = try scrolled(inputs, 0, 5000)
+    let low = pulled.fold(0.0, (a, b) => a.min(b))
+    print("pulled {low < -100 and low > -300} {end(pulled)}")
+    // The content got smaller.
+    print("shorter {end(try scrolled(Vec[Input].filled(Input(), len: 200), 4000, 1000))}")
+
+    // Reports of a touchpad that don't fit the frames
+    for rate in [60.0, 125.0, 140.0] {
+        var fingers = ui.Fingers.new()
+        var n = 0
+        var even = true
+        for i in 1..=90 {
+            let now = f64(i) / 144.0
+            while f64(n + 1) / rate + 0.001 <= now {
+                n += 1
+                fingers.report(5.0 + f64(n) / rate, 0, f32(2000.0 / rate))
+            }
+            let y = fingers.moved(5.0 + now).y
+            if i > 20 and (y - 2000.0 / 144.0).abs() > 0.05 { even = false }
+        }
+        print("fingers {even}")
+    }
+}
+
 main() {
     let p = shapes() catch { e -> { print("no graphics: {e}"); return } }
     print("size {p.width} {p.height} {p.pixels.len}")
@@ -133,4 +193,5 @@ main() {
     print("{c:?} {ui.White.mix(ui.Black, 0.25).r} {Rect(0, 0, 10, 10).inset(2).contains(Point(1, 5))}")
     texts() catch { e -> print(e) }
     clips() catch { e -> print(e) }
+    scrolls() catch { e -> print(e) }
 }

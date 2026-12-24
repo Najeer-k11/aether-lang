@@ -172,12 +172,23 @@ main() ! ui.WindowError {
 - **No click is lost.** Each press and release gets a frame of its own, however short it is. Mouse movements are combined.
 - **Drawing:** `background`, `fill`, `outline`, `shadow`, `circle`, `line`. What is drawn later is on top. Positions don't depend on the pixels of the display: on a sharp display, everything is drawn with more pixels.
 - **Clipping:** nothing that is drawn in `clip(area) { ... }` can be seen outside of the area, for example a list below a header. Clips inside of clips keep what both have in common. `hovered(place)` says whether the mouse is over a place, without the parts that are hidden this way.
+- **Scrolling:** `scroll(edit s, area) { top => ... }` shows a part of something high. The app keeps the `Scroll`; the block draws from `top` on and returns how high everything is:
+
+  ```aether
+  ui.scroll(edit s, Rect(0, 60, 300, 400)) { top =>
+      for i in 0..<100 { fill(Rect(10, top + f32(i) * 40.0, 280, 30), rgb(0x232733), radius: 8) }
+      4000
+  }
+  ```
+
+  Steps of a mouse wheel are evened out. A touchpad moves the content exactly as far as the fingers, which can throw it, and pull it a little over its ends. `Scroll.advance` has only the movement, for lists that place their rows themselves.
+- **Steady time:** `delta()` is a whole number of the display's own frames, and fingers are taken from where they were at the time of the frame, not of their last report. Otherwise things would tremble while they move.
 - **Text:** `draw_text(text, at, color, font, width:)`, `draw_label(text, place)` in the middle of a rectangle, and `measure(text, font, width:)`. With a width, lines are wrapped. A `Font` has a size, a weight, a family (`Sans`, `Serif` or `Mono`) and `italic`; the fonts are those of the system. Characters that a font lacks come from another one, so all scripts and emoji work, also those that join letters or run from right to left.
 - **Each letter is drawn once.** Its picture stays on the graphics card, and so does where the letters of a text go, as long as the text is used in every frame.
 - **The graphics card draws.** The shapes of a frame are sent to it as one list and drawn with one call. Shapes that can't be seen are left out. A shader computes for each pixel how far it is from the edge, which gives smooth corners at any size. On a laptop with two cards, the one that needs less power is used.
 - **Tests:** `ui.picture(width, height, inputs) { ... }` runs one frame for each `Input` without a window and returns the pixels.
 
-`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, FreeType, HarfBuzz, fontconfig and FriBidi, and hides all `trust`. Limits: one window, Linux with Vulkan, and no typing of text, images, layout or widgets yet, and clips have no round corners. A letter can be up to 1000 pixels wide.
+`std.ui` is written in AETHER (`compiler/std/std/ui.ae`) on top of SDL3, FreeType, HarfBuzz, fontconfig and FriBidi, and hides all `trust`. Limits: one window, Linux with Vulkan, and no typing of text, images, layout or widgets yet, clips have no round corners, and a `scroll` can't be inside of another one. SDL doesn't say when fingers leave a touchpad, so content that was stopped abruptly may still glide a little. A letter can be up to 1000 pixels wide.
 
 ## 13. Package manager and capabilities (tooling-related, but std-adjacent)
 

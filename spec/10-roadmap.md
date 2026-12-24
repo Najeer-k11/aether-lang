@@ -25,7 +25,7 @@ AETHER is also meant for building apps. Linux on the desktop comes first. The st
 1. Calling C libraries (done).
 2. A window with mouse, keyboard and simple shapes, drawn by the graphics card (done: [`std.ui`](07-stdlib.md#12a-user-interfaces)).
 3. Text in all scripts (done). FreeType, HarfBuzz, fontconfig and FriBidi do the work.
-4. Clipping (done), smooth scrolling, layout, and lists that only work on what can be seen. All of it on the CPU; the GPU only draws.
+4. Clipping (done), smooth scrolling (done), layout, and lists that only work on what can be seen. All of it on the CPU; the GPU only draws.
 5. Widgets and state. UI code is plain functions that run for every frame, without callbacks:
 
 ```aether

@@ -30,7 +30,7 @@ extern "c" from "SDL3" {
 
     // An event has 128 bytes. What they mean depends on its kind.
     export type Event {
-        export kind: u32, unused: u32, time: u64, window: u32, which: u32
+        export kind: u32, unused: u32, export time: u64, window: u32, which: u32
         export a: u32, export b: u32, export c: u32, more: [u32; 23]
     }
     type ShaderInfo {
@@ -53,6 +53,7 @@ extern "c" from "SDL3" {
         from: i32, to: i32, op: i32, alpha_from: i32, alpha_to: i32, alpha_op: i32
         mask: u8, enabled: bool, has_mask: bool, unused: [u8; 2]
     }
+    type DisplayMode { display: u32, format: u32, w: i32, h: i32, density: f32, rate: f32 }
     type TargetFormat { format: i32, blend: Blend }
     type Targets { formats: *TargetFormat, count: u32, depth_format: i32, has_depth: bool }
     type PipelineInfo {
@@ -90,6 +91,8 @@ extern "c" from "SDL3" {
     export poll(edit event: Event): bool = "SDL_PollEvent"
     export push(edit event: Event): bool = "SDL_PushEvent"
     ticks(): u64 = "SDL_GetTicksNS"
+    display_of(window: *var Window): u32 = "SDL_GetDisplayForWindow"
+    current_mode(display: u32): *DisplayMode = "SDL_GetCurrentDisplayMode"
 
     create_properties(): u32 = "SDL_CreateProperties"
     set_property(properties: u32, name: str, value: bool): bool = "SDL_SetBooleanProperty"
@@ -121,6 +124,7 @@ extern "c" from "SDL3" {
     next_texture(
         commands: *var Commands, window: *var Window, edit texture: *var Texture, edit width: u32, edit height: u32
     ): bool = "SDL_WaitAndAcquireGPUSwapchainTexture"
+    wait_for_window(device: *var Device, window: *var Window): bool = "SDL_WaitForGPUSwapchain"
     begin_copy(commands: *var Commands): *var Copying = "SDL_BeginGPUCopyPass"
     upload(pass: *var Copying, edit from: TransferPlace, edit to: BufferPart, cycle: bool) = "SDL_UploadToGPUBuffer"
     download(pass: *var Copying, edit from: TexturePart, edit to: TextureTransfer) = "SDL_DownloadFromGPUTexture"
@@ -283,6 +287,21 @@ Screen has {
         trust "the window exists as long as the screen" { get_pixel_size(self.window, edit width, edit height) }
         let (across, _) = self.size()
         if across > 0.0 and width > 0 { f32(width) / across } else { 1.0 }
+    }
+
+    // How many frames the display shows in a second
+    export rate(self): f32 {
+        trust "the mode is read at once" {
+            let mode = current_mode(display_of(self.window))
+            let rate = if mode.is_null() { 0.0 } else { mode.rate }
+            if rate >= 20.0 { rate } else { 60.0 }
+        }
+    }
+
+    // Waits until another frame can be drawn. What the app sees of the input
+    // after that is as new as it can be.
+    export wait(self) {
+        trust "the window exists as long as the screen" { wait_for_window(self.device, self.window) }
     }
 
     // Sends the rows of the glyph picture that the card doesn't have yet.

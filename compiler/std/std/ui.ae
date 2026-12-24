@@ -69,13 +69,57 @@ export type Input {
     export pressed: bool = false  // it went down
     export released: bool = false // it came up
     export right_pressed: bool = false
-    export wheel: Point = Point(0.0, 0.0)
+    export wheel: Point = Point(0.0, 0.0) // steps of a mouse wheel; up is positive
+    export swipe: Point = Point(0.0, 0.0) // two fingers on a touchpad, in the units of the app
     export key: KeyPress? = None
 } can Debug, Copy
 
 export type WindowError { export message: String } can Debug
 WindowError can Error
 WindowError can Display { fmt(self, edit f: Formatter) { f.write(self.message) } }
+
+// Where two fingers on a touchpad are. They report at other times than those
+// at which frames are drawn, so each frame gets the place where they were a
+// moment before it, between two reports or a little after the last one.
+export type Fingers {
+    at: (f64, f64), before: (f64, f64) // the last two reports
+    time: f64, time_before: f64
+    used: (f64, f64)                   // what the app has been told
+} can Copy
+
+Fingers has {
+    export new(): Fingers = Fingers((0.0, 0.0), (0.0, 0.0), -1.0, -1.0, (0.0, 0.0))
+
+    export report(edit self, time: f64, x: f32, y: f32) {
+        if time - self.time > 0.1 {
+            // They are back after a pause.
+            self.at = self.used
+            self.time = time - 0.008
+        }
+        // Reports at the same time are parts of one.
+        if time - self.time > 0.001 {
+            self.before = self.at
+            self.time_before = self.time
+            self.time = time
+        }
+        self.at = (self.at.0 + f64(x), self.at.1 + f64(y))
+    }
+
+    // How far they moved until a frame at this time
+    export moved(edit self, frame: f64): Point {
+        if self.time < 0.0 { return Point(0.0, 0.0) }
+        let gap = (self.time - self.time_before).max(0.001)
+        let part = ((frame - FingerDelay - self.time) / gap).max(-1.0).min((MostGuessed / gap).min(1.0))
+        let x = self.at.0 + (self.at.0 - self.before.0) * part
+        let y = self.at.1 + (self.at.1 - self.before.1) * part
+        let step = Point(f32(x - self.used.0), f32(y - self.used.1))
+        self.used = (x, y)
+        step
+    }
+}
+
+const FingerDelay: f64 = 0.005
+const MostGuessed: f64 = 0.02
 
 type Frame {
     active: bool, closing: bool
@@ -84,12 +128,15 @@ type Frame {
     scale: f32 // pixels for one unit
     clip: [f32; 4] // left, top, right and bottom of what can be drawn on
     time: f64, delta: f32
+    early: f64      // how far the time of the frames is behind the real one
+    fine_until: u64 // wheel events before this come from a touchpad
+    fingers: Fingers
     card: String
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
-    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, String.new()
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new()
 )
 
 const Quit: u32 = 0x100
@@ -100,6 +147,8 @@ const MouseMoved: u32 = 0x400
 const ButtonDown: u32 = 0x401
 const ButtonUp: u32 = 0x402
 const Wheel: u32 = 0x403
+// How far the content moves for one unit of a swipe
+const Swiped: f32 = 20.0
 
 key_of(code: u32): Key = when code {
     0x1B -> Escape
@@ -147,8 +196,15 @@ take(event: gpu.Event): bool {
                 true
             }
             Wheel -> {
-                Now.input.wheel.x += float_of(event.a)
-                Now.input.wheel.y += float_of(event.b)
+                let (x, y) = (float_of(event.a), float_of(event.b))
+                // A wheel moves in whole steps, fingers hardly ever do.
+                if x != x.round() or y != y.round() { Now.fine_until = event.time + 200000000 }
+                if event.time < Now.fine_until {
+                    Now.fingers.report(f64(event.time) / 1000000000.0, x * Swiped, y * Swiped)
+                } else {
+                    Now.input.wheel.x += x
+                    Now.input.wheel.y += y
+                }
                 false
             }
             KeyDown -> {
@@ -169,13 +225,28 @@ forget() {
     }
 }
 
+// Sets the time of the next frame. A display shows frames at regular times,
+// but the app gets to draw them a little earlier or later. If things moved by
+// that uneven time, they would seem to tremble. So a frame always takes a
+// whole number of the display's own frames.
+next_time(rate: f32, paused: bool) {
+    trust "one window, used by one task" {
+        let one = 1.0 / f64(rate)
+        let time = gpu.seconds()
+        // After a pause, an animation goes on as if there had been none.
+        let passed = if paused { one } else { (time - Now.time).max(0.0).min(0.1) }
+        let due = passed + (if paused { 0.0 } else { Now.early })
+        let frames = (due / one).round().max(1.0)
+        Now.early = (due - frames * one).max(-2.0 * one)
+        Now.delta = f32(frames * one)
+        Now.time = time
+        Now.input.swipe = Now.fingers.moved(time - Now.early)
+    }
+}
+
 // Runs the app once. Its shapes are in `Now` afterwards.
 run_frame(body: () -> ()) {
     trust "one window, used by one task" {
-        let time = gpu.seconds()
-        // After a pause, an animation goes on as if there had been none.
-        Now.delta = f32((time - Now.time).min(0.1).max(0.0))
-        Now.time = time
         Now.shapes.clear()
         Now.background = White
         Now.clip = [0.0, 0.0, Now.size.x, Now.size.y]
@@ -193,7 +264,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         let Some(screen) = gpu.open(title, width, height) else {
             fail WindowError(gpu.problem())
         }
-        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, screen.card())
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card())
         screen
     }
 }
@@ -204,7 +275,9 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
     trust "one window, used by one task" {
         var event = gpu.no_event()
         var failed: String? = None
+        var paused = true
         while not Now.closing {
+            if Now.again > 0 { screen.wait() }
             var changed = false
             while gpu.poll(edit event) {
                 changed = true
@@ -215,6 +288,7 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             if changed { Now.again = Now.again.max(2) }
             if Now.closing { break }
             if Now.again == 0 {
+                paused = true
                 time.sleep(4.ms) // other tasks go on meanwhile
                 continue
             }
@@ -222,6 +296,8 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             let (across, down) = screen.size()
             Now.size = Point(across, down)
             Now.scale = screen.scale()
+            next_time(screen.rate(), paused)
+            paused = false
             run_frame(body)
             let b = Now.background
             if not screen.show(Now.shapes, [b.r, b.g, b.b, 1.0]) {
@@ -250,7 +326,7 @@ export input(): Input { trust "one window, used by one task" { Now.input } }
 export mouse(): Point = input().mouse
 // Seconds since an earlier point in time, for animations
 export seconds(): f64 { trust "one window, used by one task" { Now.time } }
-// Seconds since the last frame, at most 0.1
+// Seconds since the last frame, about 0.1 at most
 export delta(): f32 { trust "one window, used by one task" { Now.delta } }
 // The name of the graphics card that draws
 export card(): String { trust "one window, used by one task" { copy Now.card } }
@@ -334,6 +410,157 @@ export hovered(place: Rect): bool {
     }
 }
 
+// ---- Scrolling
+
+type Motion = Still | Stepping | Swiping | Gliding | Returning
+Motion can Eq, Copy, Debug
+
+// How far something is scrolled, and how it moves. The app keeps it.
+export type Scroll {
+    export at: f64 = 0.0    // how much of the content is hidden above
+    export speed: f32 = 0.0 // units in a second, down is positive
+    motion: Motion = Still
+    left: f32 = 0.0         // how far the wheel still has to move it
+    ahead: f32 = 0.0        // how far it moved beyond what the fingers did
+    quiet: f32 = 0.0        // seconds since the fingers moved
+    height: f32 = -1.0      // of the content in the last frame
+} can Copy, Debug
+
+const WheelStep: f32 = 100.0
+const MostSpeed: f32 = 12000.0
+const Friction: f32 = 2.0       // a glide loses 86% of its speed in a second
+const FingersLifted: f32 = 0.05 // after that long without a movement
+
+Scroll has {
+    export new(at: f64 = 0.0): Scroll = Scroll(at: at)
+    export moving(self): bool = self.motion != Still
+
+    // Says how far to move in this frame. `before` and `after` are how much
+    // there is above and below what can be seen; a negative value is a gap.
+    // For lists that place their rows themselves; others use `ui.scroll`.
+    export advance(edit self, area: Rect, before: f32, after: f32): f32 {
+        let time = delta()
+        let here = hovered(area)
+        let swipe = if here { -input().swipe.y } else { 0.0 }
+        let steps = if here { -input().wheel.y } else { 0.0 }
+        // How far the content is pulled over its start (negative) or its end
+        let over = if before < -0.01 { before } else if after < -0.01 { -after } else { 0.0 }
+        self.quiet += time
+
+        if swipe != 0.0 {
+            if self.motion != Swiping and (self.motion != Gliding or self.quiet > 0.1) {
+                self.speed = 0.0
+                self.ahead = 0.0
+                self.quiet = time
+            }
+            let since = self.quiet.max(time)
+            self.speed += (swipe / since - self.speed) * (1.0 - (-since / 0.025).exp())
+            self.speed = self.speed.max(-MostSpeed).min(MostSpeed)
+            self.quiet = 0.0
+            self.motion = Swiping
+        } else if steps != 0.0 {
+            if self.motion != Stepping or self.left * steps < 0.0 { self.left = 0.0 }
+            self.left += steps * WheelStep
+            self.motion = Stepping
+        }
+        if over != 0.0 and (self.motion == Still or self.motion == Gliding) { self.motion = Returning }
+
+        let moved = when self.motion {
+            Still -> 0.0
+            Stepping -> {
+                let left = self.left.max(-before).min(after.max(-before))
+                let moved = self.spring(left, 20.0)
+                self.left = left - moved
+                moved
+            }
+            Swiping -> {
+                var moved = swipe - self.ahead
+                if swipe == 0.0 {
+                    // Go on as before, until it is clear whether the fingers do.
+                    moved = self.glide(time)
+                    self.ahead += moved
+                } else if moved * swipe < 0.0 {
+                    // Wait for the fingers instead of going back.
+                    moved = 0.0
+                    self.ahead -= swipe
+                } else { self.ahead = 0.0 }
+                // It gets harder to pull, the further it is pulled over an end.
+                if moved * over > 0.0 {
+                    let give = (1.0 - over.abs() / (area.h * 0.5).max(1.0)).max(0.0)
+                    moved *= give * give
+                }
+                if self.quiet >= FingersLifted {
+                    self.motion = if self.speed.abs() > 60.0 { Gliding } else { Still }
+                    if over != 0.0 { self.motion = Returning; self.speed *= 0.2 }
+                    animate()
+                }
+                moved
+            }
+            Gliding -> {
+                let moved = self.glide(time)
+                if self.speed.abs() < 15.0 {
+                    self.speed = 0.0
+                    self.motion = Still
+                }
+                // Beyond an end, the rest of the speed becomes a bounce.
+                let further = area.h * 0.1
+                moved.max(-before - further).min(after + further)
+            }
+            Returning -> self.spring(-over, 14.0)
+        }
+        if self.moving() { animate() }
+        moved
+    }
+
+    // Moves with friction.
+    glide(edit self, time: f32): f32 {
+        let slower = (-Friction * time).exp()
+        let moved = self.speed / Friction * (1.0 - slower)
+        self.speed *= slower
+        moved
+    }
+
+    // Moves like on a spring that is just soft enough not to swing, and stops
+    // when nothing is left.
+    spring(edit self, left: f32, strength: f32): f32 {
+        let time = delta()
+        let pull = strength * left - self.speed
+        let slower = (-strength * time).exp()
+        let rest = (left + pull * time) * slower
+        self.speed = (self.speed + strength * pull * time) * slower
+        if rest.abs() < 0.3 and self.speed.abs() < 15.0 {
+            self.speed = 0.0
+            self.motion = Still
+            return left
+        }
+        left - rest
+    }
+}
+
+// The nearest place where a pixel starts. Moving things stay sharp there.
+export whole_pixels(at: f32): f32 { trust "one window, used by one task" { (at * Now.scale).round() / Now.scale } }
+
+// Shows a part of something that may be higher than `area`. The wheel and the
+// touchpad move it. `body` gets where to start drawing, and returns how high
+// everything is:
+//
+//     ui.scroll(edit s, area) { top =>
+//         for i in 0..<100 { ui.fill(Rect(0, top + f32(i) * 40.0, 200, 30), ui.Black) }
+//         4000
+//     }
+export scroll(edit s: Scroll, area: Rect, body: (f32) -> f32) {
+    let at = f32(s.at)
+    let after = if s.height < 0.0 { f32.MAX } else { (s.height - area.h).max(0.0) - at }
+    let moved = s.advance(area, at, after)
+    s.at += f64(moved)
+    let top = whole_pixels(area.y - f32(s.at))
+    var height: f32 = 0.0
+    clip(area) { height = body(top) }
+    height = height.max(0.0)
+    if height != s.height { redraw() }
+    s.height = height
+}
+
 // ---- Text
 
 export type Font {
@@ -396,7 +623,8 @@ Picture has {
     }
 }
 
-// Runs one frame for each input and returns the last one.
+// Runs one frame for each input and returns the last one. For the app, 1/60 of
+// a second passes with each frame.
 export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body: () -> ()): Picture ! WindowError {
     var screen = try start(None, 0, 0)
     trust "one window, used by one task" {
@@ -404,6 +632,8 @@ export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body:
         Now.scale = scale
         for i in inputs {
             Now.input = i
+            Now.delta = 1.0 / 60.0
+            Now.time += 1.0 / 60.0
             run_frame(body)
         }
         let (across, down) = (u32(f32(width) * scale), u32(f32(height) * scale))

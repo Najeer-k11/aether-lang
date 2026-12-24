@@ -103,7 +103,9 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
         lines
     };
     let any_order = steps.is_some() && src.contains("sleep") && lines(&stdout) == lines(&wanted.stdout);
-    if stdout != wanted.stdout && !any_order {
+    // The stack isn't full at the same depth, so one of them prints more.
+    let same_start = endless && (stdout.starts_with(&wanted.stdout) || wanted.stdout.starts_with(&*stdout));
+    if stdout != wanted.stdout && !any_order && !same_start {
         let line = stdout.lines().zip(wanted.stdout.lines()).position(|(a, b)| a != b);
         let line = line.unwrap_or(stdout.lines().count().min(wanted.stdout.lines().count()));
         let show = |s: &str| s.lines().nth(line).unwrap_or("<nothing>").to_string();
@@ -224,7 +226,9 @@ fn ui() {
         drawn true false false false\nmiddle true false false\nagain true false\n\
         hovered true false\noutside false\ncovered false\nclip true true true true true\n\
         inner true true true true true true\nline true true true true\ncircle true true true\n\
-        letters false true false\nafter true true\n";
+        letters false true false\nafter true true\n\
+        wheel 100 true true true 4400 0\nat the start 0 50\nelsewhere 0\nflick true true true true\n\
+        bounce true 4400\npulled true 0\nshorter 400\nfingers true\nfingers true\nfingers true\n";
     assert_eq!(out, wanted, "{err}");
 }
 

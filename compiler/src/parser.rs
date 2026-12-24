@@ -1225,6 +1225,11 @@ impl<'s> Parser<'s> {
     // ---- Statements -------------------------------------------------------
 
     fn block(&mut self) {
+        self.block_with(false);
+    }
+
+    /// With `closure`, the block may start with parameters: `{ i => print(i) }`.
+    fn block_with(&mut self, closure: bool) {
         if !self.at(Kind::LBrace) {
             return self.error("expected `{`");
         }
@@ -1234,6 +1239,9 @@ impl<'s> Parser<'s> {
             let cx = Context { newlines: true, head: false, stop_at_else: false };
             p.with(cx, |p| {
                 p.bump();
+                if closure && p.at_lambda() {
+                    p.lambda_params();
+                }
                 while !p.at(Kind::RBrace) && !p.at(Kind::Eof) {
                     if p.eat(Kind::Semi) {
                         continue;
@@ -1522,6 +1530,16 @@ impl<'s> Parser<'s> {
 
     fn lambda(&mut self) {
         self.start(Kind::LambdaExpr);
+        self.lambda_params();
+        // A closure can't jump to a loop outside it.
+        let labels = std::mem::take(&mut self.labels);
+        self.body_expr();
+        self.labels = labels;
+        self.finish();
+    }
+
+    /// The parameters of a closure and the arrow after them.
+    fn lambda_params(&mut self) {
         self.start(Kind::LambdaParams);
         if self.at(Kind::LParen) {
             self.group(Kind::RParen, Kind::Comma, |p| p.lambda_param());
@@ -1530,11 +1548,6 @@ impl<'s> Parser<'s> {
         }
         self.finish();
         self.expect(Kind::FatArrow, "`=>`");
-        // A closure can't jump to a loop outside it.
-        let labels = std::mem::take(&mut self.labels);
-        self.body_expr();
-        self.labels = labels;
-        self.finish();
     }
 
     fn lambda_param(&mut self) {
@@ -1573,7 +1586,7 @@ impl<'s> Parser<'s> {
                     self.start_at(mark, Kind::CallExpr);
                     self.arg_list();
                     if self.here(Kind::LBrace) && !self.cx.head {
-                        self.block();
+                        self.block_with(true);
                     }
                     self.finish();
                 }

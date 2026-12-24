@@ -789,3 +789,32 @@ main() {
 //> [loop 1] 6 none
 //> [b 5] 3 none
 //> 6 true true
+//// blocks after a call with parameters
+type Row { n: i32 = 0 } can Copy, Debug
+one(edit r: Row, n: i32, body: (i32) -> i32) { r.n = body(n) }
+two(body: (i32, str) -> ()) { body(1, "x"); body(2, "y") }
+change(edit r: Row, body: (edit Row) -> ()) { body(edit r) }
+none(body: () -> i32): i32 = body()
+main() {
+    var r = Row()
+    var sum = 0
+    one(edit r, 4) { top =>
+        sum += top
+        if sum > 100 { return 0 }
+        top * 2
+    }
+    print("{r:?} {sum}")
+    two() { (n, _) => sum += n; print("two {n}") }
+    two() { (n: i32, t) => print("{t}{n}") }
+    change(edit r) { edit x => x.n += 1 }
+    print("{r.n} {sum} {none() { 3 }}")
+    one(edit r, 5) { _ => let f = (a: i32) => a + 1; f(1) }
+    print(r.n)
+}
+//> Row(n: 8) 4
+//> two 1
+//> two 2
+//> x1
+//> y2
+//> 9 7 3
+//> 2
