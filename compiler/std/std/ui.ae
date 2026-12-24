@@ -82,13 +82,14 @@ type Frame {
     again: i32 // how many more frames are needed
     shapes: Vec[gpu.Shape], background: Color, size: Point, input: Input
     scale: f32 // pixels for one unit
+    clip: [f32; 4] // left, top, right and bottom of what can be drawn on
     time: f64, delta: f32
     card: String
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
-    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, 0.0, 0.0, String.new()
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, String.new()
 )
 
 const Quit: u32 = 0x100
@@ -177,6 +178,7 @@ run_frame(body: () -> ()) {
         Now.time = time
         Now.shapes.clear()
         Now.background = White
+        Now.clip = [0.0, 0.0, Now.size.x, Now.size.y]
         text.start_frame()
         body()
         // Some glyphs had no room. The next frame starts with an empty picture.
@@ -191,7 +193,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         let Some(screen) = gpu.open(title, width, height) else {
             fail WindowError(gpu.problem())
         }
-        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, gpu.seconds(), 0.0, screen.card())
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, screen.card())
         screen
     }
 }
@@ -259,12 +261,30 @@ export key_pressed(key: Key): bool {
 
 // ---- Drawing. What is drawn later is on top.
 
+// Leaves out shapes that can't be seen. `more` is how far a shape reaches
+// over the rectangle from `low` to `high`.
+push(shape: gpu.Shape, low: Point, high: Point, more: f32) {
+    trust "one window, used by one task" {
+        let c = Now.clip
+        // Never true for a place that isn't a number
+        let visible = high.x + more > c[0] and high.y + more > c[1] and low.x - more < c[2] and low.y - more < c[3]
+        if visible { Now.shapes.push(shape) }
+    }
+}
+
 add(place: [f32; 4], color: Color, edge: Color, radius: f32, border: f32, blur: f32, kind: f32) {
     trust "one window, used by one task" {
-        Now.shapes.push(gpu.Shape(
+        let shape = gpu.Shape(
             place[0], place[1], place[2], place[3],
-            [color.r, color.g, color.b, color.a], [edge.r, edge.g, edge.b, edge.a], radius, border, blur, kind
-        ))
+            [color.r, color.g, color.b, color.a], [edge.r, edge.g, edge.b, edge.a], radius, border, blur, kind, Now.clip
+        )
+        let smooth = 1.0 / Now.scale
+        if kind == 1.0 { // a line
+            let (from, to) = (Point(place[0], place[1]), Point(place[2], place[3]))
+            push(shape, Point(from.x.min(to.x), from.y.min(to.y)), Point(from.x.max(to.x), from.y.max(to.y)), border / 2.0 + smooth)
+        } else {
+            push(shape, Point(place[0], place[1]), Point(place[0] + place[2], place[1] + place[3]), blur + smooth)
+        }
     }
 }
 
@@ -291,6 +311,29 @@ export line(from: Point, to: Point, color: Color, width: f32 = 1.0) {
     add([from.x, from.y, to.x, to.y], color, color, 0.0, width, 0.0, 1.0)
 }
 
+// Nothing that `body` draws can be seen outside of `area`. Inside of another
+// `clip`, only what both areas have in common is left.
+export clip(area: Rect, body: () -> ()) {
+    trust "one window, used by one task" {
+        let old = Now.clip
+        let (left, top) = (area.x.max(old[0]), area.y.max(old[1]))
+        let (right, bottom) = ((area.x + area.w).min(old[2]), (area.y + area.h).min(old[3]))
+        // This also leaves nothing for an area that isn't a number.
+        let visible = area.w > 0.0 and area.h > 0.0 and area.x + area.y < f32.MAX and right > left and bottom > top
+        Now.clip = if visible { [left, top, right, bottom] } else { [0.0; 4] }
+        body()
+        Now.clip = old
+    }
+}
+
+// Whether the mouse is over a place, and not over a part that `clip` hides
+export hovered(place: Rect): bool {
+    trust "one window, used by one task" {
+        let (m, c) = (Now.input.mouse, Now.clip)
+        place.contains(m) and m.x >= c[0] and m.y >= c[1] and m.x < c[2] and m.y < c[3]
+    }
+}
+
 // ---- Text
 
 export type Font {
@@ -312,11 +355,14 @@ style_of(font: Font): text.Style {
 export draw_text(content: str, at: Point, color: Color = Black, font: Font = Font(), width: f32 = 0.0) {
     trust "one window, used by one task" {
         let scale = Now.scale
+        if at.y >= Now.clip[3] or Now.clip[2] <= Now.clip[0] { return }
         text.each_glyph(content, style_of(font), width * scale, at.x * scale, at.y * scale, (s, x, y) => {
-            Now.shapes.push(gpu.Shape(
-                x / scale, y / scale, f32(s.w) / scale, f32(s.h) / scale, [color.r, color.g, color.b, color.a],
-                [f32(s.x), f32(s.y), 0.0, 0.0], if s.colored { 1.0 } else { 0.0 }, 0.0, 0.0, 2.0
-            ))
+            let place = Rect(x / scale, y / scale, f32(s.w) / scale, f32(s.h) / scale)
+            let shape = gpu.Shape(
+                place.x, place.y, place.w, place.h, [color.r, color.g, color.b, color.a],
+                [f32(s.x), f32(s.y), 0.0, 0.0], if s.colored { 1.0 } else { 0.0 }, 0.0, 0.0, 2.0, Now.clip
+            )
+            push(shape, Point(place.x, place.y), Point(place.x + place.w, place.y + place.h), 0.0)
         })
     }
 }

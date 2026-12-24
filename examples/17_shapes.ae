@@ -9,7 +9,7 @@ type State { ball: Point, held: bool, color: usize, frames: i32 }
 
 // Returns whether it was pressed.
 button(place: Rect): bool {
-    let over = place.contains(mouse())
+    let over = ui.hovered(place)
     if over { shadow(place.moved(0, 3), Color(0, 0, 0, 0.5), radius: 10) }
     fill(place, if over and input().held { rgb(0x2563EB) } else if over { rgb(0x5B9BFF) } else { rgb(0x3B82F6) }, radius: 10)
     over and input().pressed

@@ -1,10 +1,11 @@
 #version 450
 // One rectangle for each shape, a little larger than the shape itself, so
-// that there is room for smooth edges.
+// that there is room for smooth edges, and without the part outside of `clip`.
 layout(location = 0) in vec4 place;   // x, y, width, height; for a line: from, to
 layout(location = 1) in vec4 color;
 layout(location = 2) in vec4 edge;    // the color of the border; for a glyph: its place in the atlas
 layout(location = 3) in vec4 form;    // radius, border, blur, kind (0 box, 1 line, 2 glyph)
+layout(location = 4) in vec4 clip;    // left, top, right, bottom
 
 layout(set = 1, binding = 0) uniform Frame { vec2 size; float scale; float unused; };
 
@@ -25,7 +26,7 @@ void main() {
         more += form.y / 2.0;
     }
     vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
-    at = mix(low - more, high + more, corner);
+    at = clamp(mix(low - more, high + more, corner), clip.xy, clip.zw);
     gl_Position = vec4(at.x / size.x * 2.0 - 1.0, 1.0 - at.y / size.y * 2.0, 0.0, 1.0);
     out_place = place;
     out_color = color;

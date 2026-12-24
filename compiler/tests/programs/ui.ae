@@ -64,6 +64,41 @@ texts(): () ! ui.WindowError {
     print("again {inked(last, 10, 10, 60, 35)} {inked(last, 100, 0, 100, 60)}")
 }
 
+// Clips inside of clips, for every kind of shape
+clips(): () ! ui.WindowError {
+    let p = try ui.picture(100, 80, [Input(mouse: Point(50, 50))], scale: 2.0) {
+        ui.clip(Rect(10, 10, 30, 30)) {
+            ui.fill(Rect(0, 0, 100, 80), Red)
+            ui.clip(Rect(20, 20, 60, 10)) { ui.fill(Rect(0, 0, 100, 80), Blue) }
+            ui.fill(Rect(12, 12, 4, 4), Blue)
+        }
+        ui.clip(Rect(50, 0, 20, 80)) {
+            ui.line(Point(0, 10), Point(100, 10), Red, width: 6)
+            ui.circle(Point(50, 40), 10, Red)
+            draw_text("HHHHHHHHHHHHHHHHHHHH", Point(0, 50), Red, Font(size: 24, weight: 700))
+            print("hovered {ui.hovered(Rect(45, 45, 10, 10))} {ui.hovered(Rect(60, 45, 10, 10))}")
+        }
+        // Nothing is left of these.
+        ui.clip(Rect(80, 60, 0, 10)) { ui.background(ui.White); ui.fill(Rect(0, 0, 100, 80), Red) }
+        ui.clip(Rect(80, 60, -5, 10)) { ui.fill(Rect(0, 0, 100, 80), Red) }
+        ui.clip(Rect(0.0 / 0.0, 0, 90, 90)) { ui.fill(Rect(0, 0, 100, 80), Red) }
+        ui.clip(Rect(200, 0, 90, 90)) {
+            ui.fill(Rect(0, 0, 100, 80), Red)
+            print("outside {ui.hovered(Rect(0, 0, 100, 80))}")
+        }
+        ui.clip(Rect(60, 60, 10, 10)) { print("covered {ui.hovered(Rect(0, 0, 100, 80))}") }
+        ui.fill(Rect(90, 70, 10, 10), Blue)
+        ui.fill(Rect(0.0 / 0.0, 0, 100, 80), Red)
+    }
+    print("clip {same(p.at(20, 20), Red)} {same(p.at(19, 30), ui.White)} {same(p.at(79, 79), Red)} {same(p.at(80, 79), ui.White)} {same(p.at(79, 80), ui.White)}")
+    print("inner {same(p.at(39, 50), Red)} {same(p.at(40, 40), Blue)} {same(p.at(79, 59), Blue)} {same(p.at(79, 60), Red)} {same(p.at(80, 50), ui.White)} {same(p.at(28, 28), Blue)}")
+    print("line {same(p.at(99, 20), ui.White)} {same(p.at(100, 20), Red)} {same(p.at(139, 20), Red)} {same(p.at(140, 20), ui.White)}")
+    print("circle {same(p.at(98, 80), ui.White)} {same(p.at(102, 80), Red)} {same(p.at(122, 80), ui.White)}")
+    let colored = (x: u32) => { var any_ink = false; for y in 100u32..<140 { if not same(p.at(x, y), ui.White) { any_ink = true } }; any_ink }
+    print("letters {(0u32..<100).any(x => colored(x))} {(100u32..<140).any(x => colored(x))} {(140u32..<200).any(x => colored(x))}")
+    print("after {same(p.at(190, 150), Blue)} {same(p.at(170, 130), ui.White)}")
+}
+
 main() {
     let p = shapes() catch { e -> { print("no graphics: {e}"); return } }
     print("size {p.width} {p.height} {p.pixels.len}")
@@ -97,4 +132,5 @@ main() {
     let c = rgb(0xFF8000)
     print("{c:?} {ui.White.mix(ui.Black, 0.25).r} {Rect(0, 0, 10, 10).inset(2).contains(Point(1, 5))}")
     texts() catch { e -> print(e) }
+    clips() catch { e -> print(e) }
 }

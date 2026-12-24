@@ -221,7 +221,10 @@ fn ui() {
         line true true\npressed 1 1 true true\nmany true true true\n\
         Color(r: 1.0, g: 0.5019608, b: 0.0, a: 1.0) 0.75 false\n\
         text true true true\nsame width true true true true\nwraps true true true true\n\
-        drawn true false false false\nmiddle true false false\nagain true false\n";
+        drawn true false false false\nmiddle true false false\nagain true false\n\
+        hovered true false\noutside false\ncovered false\nclip true true true true true\n\
+        inner true true true true true true\nline true true true true\ncircle true true true\n\
+        letters false true false\nafter true true\n";
     assert_eq!(out, wanted, "{err}");
 }
 

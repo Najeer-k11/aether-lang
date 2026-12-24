@@ -10,6 +10,7 @@ export type Shape {
     export color: [f32; 4]
     export edge: [f32; 4]
     export radius: f32, export border: f32, export blur: f32, export kind: f32
+    export clip: [f32; 4]
 } can Copy
 
 extern "c" from "SDL3" {
@@ -194,15 +195,16 @@ make_pipeline(device: *var Device, format: i32): *var Pipeline {
         let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 1, 0)
         if vertex.is_null() or fragment.is_null() { return null }
         var layout = BufferLayout(0, u32(mem.size_of[Shape]()), 1, 0)
-        var attributes: [Attribute; 4] = [
-            Attribute(0, 0, Float4, 0), Attribute(1, 0, Float4, 16), Attribute(2, 0, Float4, 32), Attribute(3, 0, Float4, 48)
+        var attributes: [Attribute; 5] = [
+            Attribute(0, 0, Float4, 0), Attribute(1, 0, Float4, 16), Attribute(2, 0, Float4, 32), Attribute(3, 0, Float4, 48),
+            Attribute(4, 0, Float4, 64)
         ]
         // Colors are multiplied by their alpha already: 2 is "one", 8 is "one minus alpha".
         var target = TargetFormat(format, Blend(2, 8, 1, 2, 8, 1, 0, true, false, [0, 0]))
         let side = StencilSide(0, 0, 0, 0)
         var info = PipelineInfo(
             vertex, fragment,
-            VertexInput(ptr.of(edit layout), 1, ptr.of(edit attributes).cast[Attribute](), 4),
+            VertexInput(ptr.of(edit layout), 1, ptr.of(edit attributes).cast[Attribute](), 5),
             1, // a strip of triangles
             Rasterizer(0, 0, 0, 0.0, 0.0, 0.0, false, false),
             Multisample(0, 0, false, false),

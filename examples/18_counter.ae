@@ -1,13 +1,13 @@
 // A counter, in several languages. Press the buttons or the arrow keys;
 // Escape closes the window.
 import std.ui
-import std.ui.{Rect, Point, Font, Key, rgb, window, input, mouse, background, fill, draw_text, draw_label, measure}
+import std.ui.{Rect, Point, Font, Key, rgb, window, input, background, fill, draw_text, draw_label, measure}
 
 const Hello: [str; 5] = ["Hello", "నమస్కారం", "नमस्ते", "مرحبا", "こんにちは 👋"]
 
 // Returns whether it was pressed.
 button(name: str, place: Rect): bool {
-    let over = place.contains(mouse())
+    let over = ui.hovered(place)
     fill(place, if over and input().held { rgb(0x2563EB) } else if over { rgb(0x5B9BFF) } else { rgb(0x3B82F6) }, radius: 10)
     draw_label(name, place, ui.White, Font(weight: 600))
     over and input().pressed
