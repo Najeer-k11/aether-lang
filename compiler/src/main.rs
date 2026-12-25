@@ -129,7 +129,8 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
         eprintln!("error: {}: {e}", dir.display());
         return ExitCode::from(2);
     }
-    let program = dir.join(module_name(path));
+    // `.` gets its name from the directory that it stands for.
+    let program = dir.join(module_name(&path.canonicalize().unwrap_or_else(|_| path.into())));
     let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()]);
     if program.exists() {
         use std::os::unix::process::ExitStatusExt;

@@ -926,3 +926,17 @@ main() {
 //> 30
 //> [10, 20, 30, 40, 50] [10, 20, 30, 40, 1] 50
 //> [10, 20, 30, 40, 50] 1
+
+//// a method of a plain number belongs to the type that it gets
+main() {
+    let n = 5usize
+    let f = 2.5
+    let y = 9007199254740993.max(n)
+    let half: f32 = 1.max(0.5)
+    print("{y} {2.max(f)} {3.max(1)} {7.min(n)} {half} {3.pow(2)} {-4.abs()} {2.pow(3u32) + 1u8}")
+    let root: f64 = 9.sqrt()
+    let v = ["abc"]
+    print("{root} {100.min(v[0].len)} {(-3).max(-7)} {2.max(f64(n))}")
+}
+//> 9007199254740993 2.5 3 5 1 9 -4 9
+//> 3 3 -3 5

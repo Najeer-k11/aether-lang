@@ -848,3 +848,12 @@ extern "c" { type Thing
     calloc(n: usize, size: usize): *var Thing }
 main() { trust "test" { let t = *calloc(1, 8) } }
 // error 3: only C knows what is in a `Thing`, so it can't be read here
+
+//// number_methods
+main() {
+    let a: usize = 9.sqrt()
+    let b: f64 = 2.pow(3)
+    print("{a} {b}")
+}
+// error 2: `usize` has no method `sqrt` [write the number with a point, as in `2.0`]
+// error 3: it isn't clear which `pow` this is [write the type of the number, as in `f64(2)`]

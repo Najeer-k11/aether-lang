@@ -201,6 +201,8 @@ pub struct Checker<'p, 'l> {
     frames: Vec<Frame>,
     types: std::collections::HashMap<ExprId, Ty>,
     literals: Vec<Literal>,
+    /// Methods of numbers such as `2`, which may turn out to be whole or not
+    number_calls: Vec<(ExprId, Name, Ty)>,
     /// Abilities that types must have, checked once everything is inferred
     needs: Vec<(Ty, AbilityId, Vec<Ty>, Span)>,
     found: Vec<(Rc<str>, Span, Ty)>,
@@ -223,6 +225,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             frames: vec![Frame::new(None, Errors::Declared(Ty::NEVER), false)],
             types: Default::default(),
             literals: Vec::new(),
+            number_calls: Vec::new(),
             needs: Vec::new(),
             found: Vec::new(),
             locals,
@@ -338,6 +341,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
         }
+        for (id, name, ty) in std::mem::take(&mut self.number_calls) {
+            self.choose_again(id, &name, ty);
+        }
         for (ty, ability, args, span) in std::mem::take(&mut self.needs) {
             if !self.i.implements(ty, ability, &args) {
                 self.lacks_ability(ty, ability, span);
@@ -374,6 +380,42 @@ impl<'p, 'l> Checker<'p, 'l> {
         for (name, span, ty) in std::mem::take(&mut self.found) {
             let ty = self.i.show(ty);
             self.locals.push(LocalInfo { module: self.i.env.module, name: name.to_string(), span, ty });
+        }
+    }
+
+    /// `100.min(x)` was a method of some kind of number when it was checked.
+    /// Takes the one that belongs to the type that `x` gave it.
+    fn choose_again(&mut self, id: ExprId, name: &Name, ty: Ty) {
+        let Some(Callee::Fn(old)) = self.facts.calls.get(&id).map(|c| c.callee) else { return };
+        let shown = self.i.show(ty);
+        let Some((f, map)) = self.i.function_of(ty, &name.text, true) else {
+            // Functions that aren't methods can be called like one.
+            if self.i.p.func(old).sig.self_convention.is_some() {
+                self.error_help(name.span, format!("`{shown}` has no method `{}`", name.text), "write the number with a point, as in `2.0`");
+            }
+            return;
+        };
+        if f == old || self.i.p.func(old).sig.self_convention.is_none() {
+            return;
+        }
+        let sig = self.i.p.func(f).sig.clone();
+        let own = sig.self_convention.zip(self.i.p.func(f).env.self_ty);
+        let all: Vec<(Convention, Ty)> = own.into_iter().chain(sig.params.iter().map(|p| (p.convention, p.ty))).collect();
+        let mut params = Vec::new();
+        for (convention, declared) in all {
+            let t = self.i.p.types.subst(declared, &map);
+            params.push(ParamFact { convention, ty: self.i.full(t), declared });
+        }
+        let Some(call) = self.facts.calls.get(&id) else { return };
+        let before: Vec<Ty> = call.params.iter().map(|p| p.ty).collect();
+        let same = before.len() == params.len() && before.iter().zip(&params).all(|(a, b)| self.i.full(*a) == b.ty);
+        if !same {
+            return self.error_help(name.span, format!("it isn't clear which `{}` this is", name.text), format!("write the type of the number, as in `{shown}(2)`"));
+        }
+        if let Some(call) = self.facts.calls.get_mut(&id) {
+            call.callee = Callee::Fn(f);
+            call.params = params;
+            call.types = type_args(&map);
         }
     }
 
@@ -2601,6 +2643,9 @@ impl<'p, 'l> Checker<'p, 'l> {
         {
             self.error_help(base.span, "the type of this must be known here", "write it, as in `(x: T) => ...`");
             return Ty::ERROR;
+        }
+        if matches!(self.i.shape_of(t), TyKind::Infer(_)) {
+            self.number_calls.push((e.id, name.clone(), t));
         }
         let result = if let Some(m) = self.i.find_method(t, &name.text) {
             if m.step.raw {
