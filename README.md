@@ -1,6 +1,6 @@
 # AETHER
 
-A programming language for fast programs: native speed and memory safety, with no garbage collector and no lifetime annotations. Functions say in words what they do with your data: `edit` changes it, `move` takes it over, and everything else only reads.
+AETHER, the Aether language, is a programming language for fast programs: native speed and memory safety, with no garbage collector and no lifetime annotations. Functions say in words what they do with your data: `edit` changes it, `move` takes it over, and everything else only reads.
 
 ```aether
 type Shape =
@@ -49,23 +49,24 @@ It doesn't claim to beat every language at everything. Where it is slower, [the 
 
 ## Get started
 
-You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`. On Windows, programs without a window work as well: [how to set it up there](docs/getting-started.md#on-windows).
+You need a C compiler, `gcc` or `clang`, and nothing else. AETHER runs on Linux, where Debian, Ubuntu and Arch were tested, and on Windows for programs without a window: [the first command is a bit longer there](docs/getting-started.md#on-windows).
+
+In a copy of this repository:
 
 ```sh
-git clone https://github.com/Najeer-k11/aether-lang.git
-cd aether-lang/compiler
-cargo build --release
-mkdir -p ~/.local/bin && cp target/release/aetherc ~/.local/bin/     # so that `aetherc` works everywhere
-cd ..
-aetherc run examples/01_hello.ae                 # check a program and run it
-aetherc build examples/04_types.ae -o types      # make a native program
+mkdir bin
+cc -std=gnu2x -O1 -fwrapv -fno-strict-aliasing -w -o bin/aetherc bootstrap/aetherc.c -lm
+bin/aetherc run examples/01_hello.ae                 # build a program and run it
+bin/aetherc build examples/04_types.ae -o types      # make a native program
 ./types
 ```
+
+[`bootstrap/aetherc.c`](bootstrap/) is the compiler. It is written in AETHER, and this file is the C code that it writes for itself. Add `bin` to your `PATH`, and `aetherc` works everywhere.
 
 | Command | What it does |
 |---|---|
 | `aetherc check file.ae` | only looks for mistakes |
-| `aetherc run file.ae` | checks a program and runs it at once; good for trying things, slow at heavy work |
+| `aetherc run file.ae` | checks a program, builds it and runs it at once |
 | `aetherc build file.ae -o name` | makes a small, fast program; it needs nothing else to run, except the libraries for windows if it has one |
 | `aetherc build file.ae --emit-c` | writes the C code into a file instead |
 | `aetherc` | lists all commands, also those that show what the compiler thinks: types, names, tokens and more |
@@ -130,7 +131,7 @@ It is also a fair test of the language, because both do the same work the same w
 | The terminal | 261 ms, 78 MB | 167 ms, 48 MB |
 | "Hello, world!" | 3.8 ms, 12 MB | 2.1 ms, 12 MB |
 
-The Rust one is still the one to install: the new one can't `run` programs without building them yet, and doesn't have the check for editors.
+The one in AETHER is the one to install now. It checks, builds and runs programs on Linux and on Windows, and it is built from one file of C code, so nothing but a C compiler is needed. The Rust one stays for the tests, which compare the two. It also has an interpreter, which runs a program without a C compiler.
 
 ## What works today
 
@@ -139,7 +140,7 @@ This is young software. Expect changes and missing parts.
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
 - **Not yet:** macOS, apps with a window on Windows, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
 - **Only with `run`:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one.
-- **On Windows:** `check`, `run` and `build` work for programs without a window, with the gcc or clang of MinGW-w64. Apps with a window and the compiler in [`aetherc`](aetherc/) still need Linux.
+- **On Windows:** `check`, `run` and `build` work for programs without a window, with the gcc or clang of MinGW-w64. Apps with a window still need Linux.
 - **Tested on:** Linux and Windows 11, with x86-64 only.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
@@ -149,7 +150,9 @@ This is young software. Expect changes and missing parts.
 | Directory | Content |
 |---|---|
 | [`docs`](docs/) | Getting started, the language in ten minutes, all keywords |
-| [`examples`](examples/) | 19 programs, from "Hello, world!" to a chat |
+| [`examples`](examples/) | 19 programs, from "Hello, world!" to a chat, and [a project with several files](examples/notes/) |
+| [`bootstrap`](bootstrap/) | The compiler as one file of C code, to build it without anything else |
+| [`tests`](tests/) | Tests that are written in AETHER |
 | [`apps`](apps/) | The terminal and the code editor |
 | [`compiler`](compiler/) | The compiler in Rust, with all tests |
 | [`compiler/std`](compiler/std/) | The standard library: text, collections, files, network, and apps with a window |
@@ -179,15 +182,30 @@ It describes the whole design, also what isn't built yet. Statements about speed
 
 `AETHER.md` is the superseded first draft.
 
+## What the other languages are for
+
+GitHub shows a bar of languages for every repository. It doesn't know AETHER yet, so it leaves out all `.ae` files, which are most of this one.
+
+| Language | What it is here |
+|---|---|
+| AETHER | The compiler in [`aetherc`](aetherc/), the terminal, the editor, the library and the test programs: more than all the others together |
+| C | [`runtime.h`](compiler/std/runtime.h), the part of every program that is always the same. AETHER programs become C code, so a C compiler is always needed. `bootstrap/aetherc.c` is written by the compiler. |
+| Rust | The first compiler, in [`compiler`](compiler/). Nobody needs it to use AETHER. The tests compare it with the one in AETHER. |
+| Python | Scripts that write tables and pack the extension for VS Code. Nothing needs them to build. |
+| Go, Zig, Dart, JavaScript | The same programs as in [`benchmarks/aether`](benchmarks/aether/), to compare the speed. There are some in C and Rust too. |
+
 ## Working on it
 
 ```sh
+bin/aetherc run tests/suite.ae bin/aetherc       # needs no Rust: more than 280 programs, and the compiler builds itself
 cd compiler
-cargo test --release                       # also runs every program in docs/
+cargo test --release                       # compares both compilers, and tries thousands of changed programs
 cargo clippy --release --all-targets
 ```
 
-The tests need up to 6 GB of memory and a few minutes. They also run on Windows, where those that need Linux are left out. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
+The tests with Rust need up to 6 GB of memory and a few minutes. They also run on Windows, where those that need Linux are left out. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
+
+After a change to the compiler or to `runtime.h`, write its C code again: `bin/aetherc build aetherc --emit-c -o bootstrap/aetherc.c`.
 
 ## License
 

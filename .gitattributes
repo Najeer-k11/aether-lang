@@ -1,2 +1,9 @@
 # The tests compare text byte for byte, so every system gets the same line ends.
 * text=auto eol=lf
+
+# What GitHub counts as the languages of this project. It doesn't know AETHER,
+# so it leaves out all `.ae` files.
+# The same programs in other languages, to compare the speed:
+benchmarks/** linguist-vendored
+# Written by the compiler:
+bootstrap/aetherc.c linguist-generated
