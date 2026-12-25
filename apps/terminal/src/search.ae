@@ -1,0 +1,164 @@
+// Finds text on the screen and in the history.
+//
+// The history can have a million rows, so it is searched in small steps, from
+// the newest row back to the oldest one. Rows that can still change are
+// searched again whenever something is written.
+import terminal.{grid, screen}
+import terminal.grid.{Row, Spot, before}
+import terminal.screen.Screen
+
+// A letter, small and large. They are the same if the difference matters.
+type Letter { low: u32, high: u32 } can Copy
+
+// Up to, but not including, the cell at `to`
+export type Found { export from: Spot, export to: Spot } can Copy, Eq, Debug
+
+export type Search {
+    export text: String
+    letters: Vec[Letter]
+    older: Vec[Found], next: u64 // the newest one first; rows before `next` weren't searched yet
+    newer: Vec[Found], seen: u64 // in rows that have left the screen meanwhile, all before `seen`
+    live: Vec[Found]             // in rows that can still change
+    first: u64
+}
+
+one(text: str): u32 {
+    for c in text.chars() { return u32(c) }
+    0
+}
+
+Search has {
+    export new(): Search = Search(String.new(), Vec[Letter].new(), Vec[Found].new(), 0, Vec[Found].new(), 0, Vec[Found].new(), 0)
+
+    // Starts again, with another text or after the rows have changed. Large
+    // letters only matter if the text has some.
+    export start(edit self, text: str, s: Screen) {
+        let exact = text != text.to_lowercase()
+        var letters = Vec[Letter].new()
+        for c in text.chars() {
+            var letter = Letter(u32(c), u32(c))
+            if not exact {
+                let large = String.from("{c}").to_uppercase()
+                if large.chars().count() == 1 { letter.high = one(large) }
+            }
+            letters.push(letter)
+        }
+        self.letters = move letters
+        self.text = String.from(text)
+        self.older.clear()
+        self.newer.clear()
+        self.live.clear()
+        self.seen = steady(s)
+        self.next = self.seen
+        self.first = s.first_row()
+    }
+
+    // Searches some more rows, until `enough`. Returns whether that was all.
+    export go_on(edit self, s: Screen, enough: () -> bool): bool {
+        if self.letters.is_empty() { return true }
+        // Rows that have left the screen won't change any more.
+        let now = steady(s).max(self.seen)
+        while self.seen < now {
+            if self.seen >= s.first_row() { find_in(s, self.seen, self.letters, edit self.newer) }
+            self.seen += 1
+        }
+        self.live.clear()
+        for n in now.max(s.first_row())..<s.end_row() { find_in(s, n, self.letters, edit self.live) }
+
+        // The oldest rows are forgotten when there are too many.
+        let first = s.first_row()
+        if first > self.first {
+            while self.older.last() is Some(f) and f.from.row < first { self.older.pop() }
+            if self.newer.first() is Some(f) and f.from.row < first {
+                var kept = Vec[Found].new()
+                for f in self.newer { if f.from.row >= first { kept.push(f) } }
+                self.newer = move kept
+            }
+        }
+        self.first = first
+        var part = Vec[Found].new()
+        var count = 0
+        while self.next > first {
+            self.next -= 1
+            part.clear()
+            find_in(s, self.next, self.letters, edit part)
+            for f in part.each().rev() { self.older.push(f) }
+            count += 1
+            if count % 256 == 0 and enough() { break }
+        }
+        self.next <= first
+    }
+
+    export count(self): usize = self.older.len + self.newer.len + self.live.len
+
+    // The oldest one has the number 0.
+    export get(self, i: usize): Found {
+        if i < self.older.len { return self.older[self.older.len - 1 - i] }
+        let i = i - self.older.len
+        if i < self.newer.len { self.newer[i] } else { self.live[i - self.newer.len] }
+    }
+
+    // How many start before a cell
+    export until(self, s: Spot): usize {
+        var (low, high) = (0usize, self.count())
+        while low < high {
+            let middle = (low + high) / 2
+            if before(self.get(middle).from, s) { low = middle + 1 } else { high = middle }
+        }
+        low
+    }
+}
+
+// All rows before this one can't change any more. It starts a line.
+steady(s: Screen): u64 {
+    var n = s.gone
+    while n > s.first_row() and s.gone - n < 1000 and s.row(n - 1).wrapped { n -= 1 }
+    n
+}
+
+find_in(s: Screen, n: u64, letters: [Letter], edit to: Vec[Found]) {
+    let row = s.row(n)
+    let a = letters[0]
+    var done = 0usize
+    for (x, c) in row.cells.enumerate() {
+        // Letters with accents are compared more slowly.
+        if c.char != a.low and c.char != a.high and c.char < grid.Cluster and not (a.low == 32 and c.char == 0) or x < done { continue }
+        if end_of(s, Spot(n, x), letters) is Some(end) {
+            to.push(Found(Spot(n, x), end))
+            done = if end.row == n { end.x } else { row.cells.len }
+        }
+    }
+}
+
+// Where the text ends if it stands at `at`
+end_of(s: Screen, at: Spot, letters: [Letter]): Spot? {
+    var (n, x, i) = (at.row, at.x, 0usize)
+    while i < letters.len {
+        let row = s.row(n)
+        if x >= row.cells.len {
+            // The line may go on in the next row.
+            if not row.wrapped or n + 1 >= s.end_row() { return None }
+            n += 1
+            x = 0
+            continue
+        }
+        let c = row.cells[x]
+        x += 1
+        if c.look & grid.Tail != 0 { if i == 0 { return None } else { continue } }
+        if c.char >= grid.Cluster {
+            for k in s.clusters[usize(c.char - grid.Cluster)].chars() {
+                if i >= letters.len or not same(u32(k), letters[i]) { return None }
+                i += 1
+            }
+            continue
+        }
+        // Wide characters leave the last cell of a row empty.
+        if c.char == 0 and row.wrapped and x == row.cells.len and i > 0 { continue }
+        if not same(if c.char == 0 { 32 } else { c.char }, letters[i]) { return None }
+        i += 1
+    }
+    if s.row(n).cells.len > x and s.row(n).cells[x].look & grid.Tail != 0 { x += 1 }
+    Some(Spot(n, x))
+}
+
+same(c: u32, l: Letter): bool = c == l.low or c == l.high

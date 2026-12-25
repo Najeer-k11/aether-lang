@@ -1,0 +1,282 @@
+// A terminal. It runs the shell, or the program that is named after it:
+//
+//     terminal
+//     terminal htop
+//     terminal --show photo.jpg
+//
+// The README lists the keys.
+import std.{env, ui}
+import std.ui.{Rect, Point, Color, rgb}
+import terminal.{config, decode, screen, shell, tab, show}
+import terminal.config.Config
+import terminal.tab.Tab
+
+type App {
+    config: Config
+    tabs: Vec[Tab], shown: usize
+    places: Vec[f32]    // where the bar shows each tab now; they glide when they change places
+    dragged: bool, grip: f32 // the shown tab is moved with the mouse, which holds it there
+    title: String       // of the window
+}
+
+App has {
+    // Opens a new tab next to the one that is shown.
+    open(edit self, words: [String], folder: str): bool {
+        let Some(started) = shell.start(words[0], words, folder, 80, 24) else { return false }
+        var tab = Tab.new(self.config, move started)
+        var at = 0usize
+        if not self.tabs.is_empty() {
+            tab.size = self.tabs[self.shown].size
+            self.tabs[self.shown].look_at(false)
+            at = self.shown + 1
+        }
+        self.tabs.insert(at, move tab)
+        self.places.insert(at, -1.0)
+        self.shown = at
+        ui.animate()
+        true
+    }
+
+    another(edit self) {
+        let words = [copy self.config.shell]
+        let folder = self.tabs[self.shown].folder()
+        let mode = self.tabs[self.shown].gallery.mode
+        if self.open(words, folder) { self.tabs[self.shown].gallery.mode = mode }
+    }
+
+    show(edit self, i: usize) {
+        if i >= self.tabs.len or i == self.shown { return }
+        self.tabs[self.shown].look_at(false)
+        self.shown = i
+        self.tabs[i].look_at(ui.in_front())
+        ui.animate()
+    }
+
+    close(edit self, i: usize) {
+        let old = self.tabs.remove(i)
+        old.shell.close()
+        self.places.remove(i)
+        if self.shown > i or self.shown == self.tabs.len and i > 0 { self.shown -= 1 }
+        self.dragged = false
+        if self.tabs.is_empty() { ui.close() } else { self.tabs[self.shown].look_at(ui.in_front()) }
+        ui.animate()
+    }
+
+    // Moves the tab that is shown to another place.
+    move_to(edit self, i: usize) {
+        if i >= self.tabs.len { return }
+        while self.shown < i {
+            self.tabs.swap(self.shown, self.shown + 1)
+            self.places.swap(self.shown, self.shown + 1)
+            self.shown += 1
+        }
+        while self.shown > i {
+            self.tabs.swap(self.shown, self.shown - 1)
+            self.places.swap(self.shown, self.shown - 1)
+            self.shown -= 1
+        }
+    }
+
+    // Keys for the tabs. Returns whether this is one.
+    take_key(edit self): bool {
+        let Some(k) = ui.input().key else { return false }
+        let count = self.tabs.len
+        let (next, last) = ((self.shown + 1) % count, (self.shown + count - 1) % count)
+        if not k.ctrl or k.alt { return false }
+        if k.key == Tab and count > 1 {
+            self.show(if k.shift { last } else { next })
+            return true
+        }
+        if not k.shift { return false }
+        when k.key {
+            Letter('t') -> self.another()
+            Letter('w') | Letter('q') -> self.close(self.shown)
+            Right -> self.show(next)
+            Left -> self.show(last)
+            Letter('.') | Letter('>') -> self.move_to(next)
+            Letter(',') | Letter('<') -> self.move_to(last)
+            Letter('1') | Letter('!') -> self.show(0)
+            Letter('2') | Letter('@') -> self.show(1)
+            Letter('3') | Letter('#') -> self.show(2)
+            Letter('4') | Letter('$') -> self.show(3)
+            Letter('5') | Letter('%') -> self.show(4)
+            Letter('6') | Letter('^') -> self.show(5)
+            Letter('7') | Letter('&') -> self.show(6)
+            Letter('8') | Letter('*') -> self.show(7)
+            Letter('9') | Letter('(') -> self.show(count - 1)
+            else -> { return false }
+        }
+        true
+    }
+
+    // Draws the tabs, if there are several. Returns how high they are.
+    bar(edit self): f32 {
+        let count = self.tabs.len
+        if count < 2 { return 0.0 }
+        let font = ui.Font(size: (self.tabs[self.shown].size * 0.9).round().max(6.0), family: Mono)
+        let cell = ui.grid_size(font)
+        let (gap, high) = (6.0, ui.whole_pixels(cell.y + 12.0))
+        let plus = high
+        let wide = ((ui.size().x - gap * 2.0 - plus) / f32(count)).min(cell.x * 28.0).max(1.0)
+        let (i, m) = (ui.input(), ui.mouse())
+        let palette = self.tabs[self.shown].screen.palette
+        let (paper, ink) = (rgb(palette[screen.Background]), rgb(palette[screen.Text]))
+        let alarm = rgb(palette[3])
+        let quiet = if self.config.other_ink is Some(c) { c } else { paper.mix(ink, 0.6) }
+
+        // The mouse: a click shows a tab, and dragging moves it.
+        let on_bar = ui.hovered(Rect(0.0, 0.0, ui.size().x, high + gap))
+        let over = if on_bar and m.x >= gap and m.x < gap + wide * f32(count) { Some(usize((m.x - gap) / wide).min(count - 1)) } else { None }
+        let cross = (n: usize) => Rect(gap + wide * f32(n + 1) - high + 2.0, gap, high - 4.0, high - 2.0)
+        var closing: usize? = None
+        if over is Some(n) {
+            if i.middle_pressed { closing = Some(n) }
+            if i.pressed {
+                if wide > high * 2.0 and ui.hovered(cross(n)) { closing = Some(n) } else {
+                    self.show(n)
+                    self.dragged = true
+                    self.grip = m.x - gap - wide * f32(n)
+                }
+            }
+        }
+        let add = Rect(gap + wide * f32(count) + 2.0, gap, plus - 4.0, high - 2.0)
+        if on_bar and i.pressed and (ui.hovered(add) or i.clicks == 2 and over.is_none()) { self.another() }
+        if closing is Some(n) { self.close(n) }
+        if not i.held { self.dragged = false }
+        let count = self.tabs.len
+        if self.dragged and m.x >= 0.0 {
+            let to = ((m.x - self.grip - gap) / wide).round().max(0.0).min(f32(count - 1))
+            self.move_to(usize(to))
+        }
+
+        // Others glide to their new place.
+        for n in 0..<count {
+            let goal = if self.dragged and n == self.shown and m.x >= 0.0 {
+                (m.x - self.grip - gap).max(0.0).min(wide * f32(count - 1))
+            } else { wide * f32(n) }
+            let old = self.places[n]
+            let now = if old < 0.0 or (self.dragged and n == self.shown) { goal } else { goal + (old - goal) * (-ui.delta() * 22.0).exp() }
+            self.places[n] = if (now - goal).abs() < 0.5 { goal } else { now }
+            if self.places[n] != goal { ui.animate() }
+        }
+        for pass in 0..<2 {
+            for n in 0..<count {
+                // The one that is shown is drawn last, over the others.
+                if (n == self.shown) != (pass == 1) { continue }
+                let place = Rect(ui.whole_pixels(gap + self.places[n]) + 1.0, gap, wide - 2.0, high - 2.0)
+                let shown = n == self.shown
+                let mouse_here = ui.hovered(place) and not self.dragged
+                let back = if shown { self.config.tab } else if self.config.other_tab is Some(c) { c } else { paper.mix(ink, 0.08) }
+                ui.fill(place, if mouse_here and not shown { back.mix(ink, 0.12) } else { back }, radius: 6.0)
+                let color = if shown { self.config.tab_ink } else { quiet }
+                var left = place.x + 10.0
+                if not shown and (self.tabs[n].bell or self.tabs[n].news) {
+                    // Something new that nobody has seen
+                    ui.circle(Point(left + 2.0, place.center().y), 2.5, if self.tabs[n].bell { alarm } else { quiet })
+                    left += 10.0
+                }
+                let closes = mouse_here and wide > high * 2.0
+                let right = place.x + place.w - (if closes { high } else { 8.0 })
+                draw_name(self.tabs[n].title(), Rect(left, place.y, (right - left).max(0.0), place.h), color, font, cell)
+                if closes {
+                    let c = cross(n).center()
+                    if ui.hovered(cross(n)) { ui.fill(Rect(c.x - 9.0, c.y - 9.0, 18.0, 18.0), color.alpha(0.2), radius: 5.0) }
+                    ui.line(Point(c.x - 3.5, c.y - 3.5), Point(c.x + 3.5, c.y + 3.5), color, width: 1.4)
+                    ui.line(Point(c.x - 3.5, c.y + 3.5), Point(c.x + 3.5, c.y - 3.5), color, width: 1.4)
+                }
+            }
+        }
+        let c = Rect(gap + wide * f32(count) + 2.0, gap, plus - 4.0, high - 2.0)
+        if ui.hovered(c) { ui.fill(c, paper.mix(ink, 0.12), radius: 6.0) }
+        ui.line(Point(c.center().x - 4.5, c.center().y), Point(c.center().x + 4.5, c.center().y), quiet, width: 1.4)
+        ui.line(Point(c.center().x, c.center().y - 4.5), Point(c.center().x, c.center().y + 4.5), quiet, width: 1.4)
+        if count > 1 { high + gap - 2.0 } else { 0.0 }
+    }
+
+    frame(edit self) {
+        // Tabs whose program has ended are closed.
+        for i in (0..<self.tabs.len).rev() { if self.tabs[i].shell.ended { self.close(i) } }
+        if self.tabs.is_empty() { return }
+        let taken = self.take_key()
+        if self.tabs.is_empty() { return }
+        ui.background(rgb(self.tabs[self.shown].screen.palette[screen.Background]))
+        let top = self.bar()
+        if self.tabs.is_empty() { return }
+
+        let size = self.tabs[self.shown].size
+        // Windows that can't be seen get few frames, but a lot of time in each.
+        let most = if ui.delta() > 0.03 { 25.0 } else { 4.0 }
+        self.tabs[self.shown].frame(Rect(0.0, top, ui.size().x, ui.size().y - top), taken, most)
+        // All others go on in the background, with the same size of the text.
+        let others = most / 2.0 / f64((self.tabs.len - 1).max(1))
+        for i in 0..<self.tabs.len {
+            if i == self.shown { continue }
+            self.tabs[i].listen(false, others)
+            self.tabs[i].size = self.tabs[self.shown].size
+        }
+        if size != self.tabs[self.shown].size { ui.animate() }
+        // The program that ended may have been the last one.
+        if self.tabs.any(t => t.shell.ended) { if self.tabs.len == 1 { ui.close() } else { ui.animate() } }
+        let title = self.tabs[self.shown].title()
+        if title != self.title {
+            ui.set_title(title)
+            self.title = move title
+        }
+    }
+}
+
+// Draws a name, or as much of it as there is room for.
+draw_name(name: str, place: Rect, color: Color, font: ui.Font, cell: Point) {
+    let most = usize((place.w / cell.x).floor().max(0.0))
+    let count = name.chars().count()
+    var text = String.new()
+    for (i, c) in name.chars().enumerate() {
+        if i + 1 >= most and count > most { break }
+        text.push(c)
+    }
+    if count > most and most > 0 { text.push('…') }
+    let size = ui.measure(text, font)
+    ui.clip(place) {
+        ui.draw_text(text, Point(ui.whole_pixels(place.x + ((place.w - size.x) / 2.0).max(0.0)), ui.whole_pixels(place.y + (place.h - size.y) / 2.0)), color, font)
+    }
+}
+
+type NoShell { program: String } can Debug
+NoShell can Error
+NoShell can Display { fmt(self, edit f: Formatter) { f.write("{self.program} can't be started") } }
+
+type Broken { name: String } can Debug
+Broken can Error
+Broken can Display { fmt(self, edit f: Formatter) { f.write("the picture {self.name} can't be read") } }
+
+main() ! (ui.WindowError | NoShell | Broken) {
+    var words = Vec[String].new()
+    for a in env.args() { words.push(String.from(a)) }
+    words.remove(0)
+    // The process that decodes a picture for the terminal; see gallery.ae
+    if words.len > 0 and words[0] == "--picture" {
+        words.remove(0)
+        if decode.Order.from_words(words) is Some(o) and decode.run(o) { return }
+        fail Broken(String.from("of the terminal"))
+    }
+    if words.len > 0 and words[0] == "--show" {
+        words.remove(0)
+        for name in words { show.picture(name) }
+        return
+    }
+    let config = config.load()
+    // Some variables would say that this is still another terminal.
+    for name in ["KITTY_WINDOW_ID", "KITTY_PID", "KITTY_PUBLIC_KEY", "KITTY_LISTEN_ON", "KITTY_INSTALLATION_DIR", "TERMINFO",
+        "WINDOWID", "COLUMNS", "LINES", "TMUX", "TMUX_PANE", "TERMCAP", "VTE_VERSION"] { shell.unset_env(name) }
+    shell.set_env("TERM", "xterm-256color")
+    shell.set_env("COLORTERM", "truecolor")
+    shell.set_env("TERM_PROGRAM", "aether-terminal")
+    shell.set_env("SDL_APP_ID", "aether-terminal")
+
+    if words.is_empty() { words.push(copy config.shell) }
+    var app = App(copy config, Vec[Tab].new(), 0, Vec[f32].new(), false, 0.0, String.new())
+    if not app.open(words, "") { fail NoShell(copy words[0]) }
+    ui.use_mono(config.font)
+    try ui.window("Terminal", 900, 560) { app.frame() }
+    for t in app.tabs { t.shell.close() }
+}

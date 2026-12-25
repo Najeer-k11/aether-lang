@@ -1,0 +1,1417 @@
+// Understands what programs send to a terminal: text, and control codes that
+// move the cursor, set colors, and so on. Nothing here depends on a window.
+//
+// The codes are those of xterm, which most programs expect. The comments use
+// the names under which they are documented.
+import core.mem
+import terminal.grid
+import terminal.grid.{Cell, Row, Grid, History}
+import terminal.width.width_of
+import terminal.{files, pictures, decode}
+import terminal.pictures.{Picture, Placement, Order, from_base64}
+
+type State = Ground | Escape | Charset | Hash | Csi | Text | TextEscape
+State can Eq, Copy
+
+// What ESC 7 remembers
+type Saved { x: usize, y: usize, late: bool, pen: Cell, origin: bool, lines: [bool; 2], shift: usize } can Copy
+
+export type Extra { export color: u32, export link: usize } can Eq, Hash, Copy
+
+// What the program wants to know about the mouse
+export type Mouse = Nothing | Presses | Clicks | Drags | Moves
+Mouse can Eq, Copy, Debug
+
+export type Screen {
+    export wide: usize, export high: usize
+    export grid: Grid
+    other: Grid                     // the one that isn't shown
+    export history: History
+    export gone: u64                // how many rows have ever left the screen at the top
+    export alternate: bool          // for programs that use the whole screen
+    // Where scrolling happens: from this row up to, but not including, that one
+    from: usize, to: usize
+    pen: Cell                       // the colors and looks of what is written next
+    line_color: u32, link: usize
+    saved: Saved, other_saved: Saved
+    tabs: Vec[bool]
+    lines: [bool; 2], shift: usize  // whether letters are parts of boxes
+    last: u32                       // the last character
+
+    origin: bool, wraps: bool, inserts: bool, new_lines: bool
+    export cursor_keys: bool, export keypad: bool, export paste: bool, export focus: bool
+    export mouse: Mouse, export exact_mouse: bool, export wheel_keys: bool
+    export cursor_shown: bool, export cursor_look: u32, look_before: u32
+    export holding: bool            // the program is in the middle of a change
+    export keys: u32, key_stack: Vec[u32] // the newer way to report keys
+
+    state: State
+    args: [u32; 32], parts: [bool; 32], count: usize // of a control code
+    prefix: u8, middle: u8
+    text: Vec[u8], kind: u8         // of a longer code
+    code: u32, need: u32, least: u32 // of a character with several bytes
+
+    export replies: Vec[u8]         // for the program
+    export title: String, export new_title: bool, titles: Vec[String]
+    export bell: bool
+    export copied: String?          // for the clipboard
+    export folder: String           // where the shell is
+    export palette: Vec[u32]        // 256 colors, the text, the background and the cursor
+    usual: Vec[u32]
+    export clusters: Vec[String], cluster_numbers: Map[String, u32]
+    export extras: Vec[Extra], extra_numbers: Map[Extra, u32]
+    export links: Vec[String], link_numbers: Map[String, usize]
+
+    export shows_pictures: bool     // otherwise programs are told that there are none
+    export cell_wide: f32, export cell_high: f32 // the size of a cell in pixels
+    export pictures: Map[u32, Picture], export placements: Map[u32, Placement]
+    last_picture: u32, last_placement: u32
+    loading: Order?, loaded: Vec[u8] // a picture that comes in several parts
+}
+
+export const Text: usize = 256
+export const Background: usize = 257
+export const Cursor: usize = 258
+
+const MostText: usize = 400_000_000
+const MostPictures: usize = 400_000_000 // bytes
+
+nothing_saved(): Saved = Saved(0, 0, false, Cell(), false, [false, false], 0)
+
+// Parts of boxes, for the letters from ` to ~
+const Boxes: [u32; 31] = [
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0xB0, 0xB1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
+    0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x3C0, 0x2260, 0xA3, 0xB7
+]
+
+tab_stops(wide: usize): Vec[bool] {
+    var tabs = Vec[bool].filled(false, len: wide)
+    for x in 0..<wide { tabs[x] = x % 8 == 0 }
+    tabs
+}
+
+fill_in(edit cells: [Cell], text: [u8], pen: Cell) {
+    var cell = pen
+    for (edit c, b) in zip(edit cells, text) {
+        cell.char = u32(b)
+        c = cell
+    }
+}
+
+type Made = Good(Picture) | Bad(String)
+
+clear_in(edit row: Row, gone: [u32]) {
+    for edit c in row.cells { if c.char == grid.Picture and gone.contains(c.ink) { c = Cell() } }
+}
+
+Screen has {
+    // `palette` has 256 colors, and those of the text, the background and the cursor.
+    export new(wide: usize, high: usize, most: usize, palette: [u32]): Screen {
+        let (wide, high) = (wide.max(2), high.max(1))
+        Screen(
+            wide, high, Grid.new(wide, high), Grid.new(wide, high), History.new(most), 0, false, 0, high,
+            Cell(), 0, 0, nothing_saved(), nothing_saved(), tab_stops(wide), [false, false], 0, 32,
+            false, true, false, false, false, false, false, false, Nothing, false, true, true, 0, 0, false, 0, Vec[u32].new(),
+            Ground, [0; 32], [false; 32], 0, 0, 0, Vec[u8].new(), 0, 0, 0, 0,
+            Vec[u8].new(), String.new(), false, Vec[String].new(), false, None, String.new(),
+            Vec[u32].from(palette), Vec[u32].from(palette),
+            Vec[String].new(), Map[String, u32].new(), Vec[Extra].from([Extra(0, 0)]), Map[Extra, u32].new(),
+            Vec[String].from([String.new()]), Map[String, usize].new(),
+            false, 8.0, 16.0, Map[u32, Picture].new(), Map[u32, Placement].new(), 0, 0, None, Vec[u8].new()
+        )
+    }
+
+    // ---- Rows by their number since the start
+
+    export first_row(self): u64 = if self.alternate { self.gone } else { self.gone - u64(self.history.count()) }
+    export end_row(self): u64 = self.gone + u64(self.high)
+    // A row that exists; ask `first_row` and `end_row`.
+    export row(self, n: u64): Row from self {
+        if n >= self.gone { self.grid.rows[self.grid.at(usize(n - self.gone))] } else {
+            self.history.row(self.history.count() - usize(self.gone - n))
+        }
+    }
+
+    export resize(edit self, wide: usize, high: usize) {
+        let (wide, high) = (wide.max(2), high.max(1))
+        if wide == self.wide and high == self.high { return }
+        if self.alternate {
+            self.grid.cut(wide, high)
+            let more = grid.refit(edit self.other, edit self.history, wide, high)
+            self.gone = u64((i64(self.gone) + more).max(i64(self.history.count())))
+        } else {
+            let more = grid.refit(edit self.grid, edit self.history, wide, high)
+            self.gone = u64((i64(self.gone) + more).max(i64(self.history.count())))
+            self.other.cut(wide, high)
+        }
+        self.wide = wide
+        self.high = high
+        self.from = 0
+        self.to = high
+        self.tabs = tab_stops(wide)
+        for s in [0, 1] {
+            var old = if s == 0 { self.saved } else { self.other_saved }
+            old.x = old.x.min(wide - 1)
+            old.y = old.y.min(high - 1)
+            if s == 0 { self.saved = old } else { self.other_saved = old }
+        }
+    }
+
+    // ---- Writing
+
+    blank(self): Cell = Cell(0, 0, self.pen.paper, 0)
+
+    // Moves the text of the scrolling part up, and what leaves the screen into
+    // the history.
+    scroll_up(edit self, n: usize) {
+        for _ in 0..<n.min(self.to - self.from) {
+            if self.from == 0 and not self.alternate {
+                let r = self.grid.at(0)
+                self.history.add(self.grid.rows[r])
+                self.gone += 1
+            }
+            self.grid.turn_up(self.from, self.to)
+            self.grid.clear_row(self.to - 1, self.blank())
+        }
+    }
+    scroll_down(edit self, n: usize) {
+        for _ in 0..<n.min(self.to - self.from) {
+            self.grid.turn_down(self.from, self.to)
+            self.grid.clear_row(self.from, self.blank())
+        }
+    }
+
+    line_feed(edit self) {
+        if self.grid.y + 1 == self.to { self.scroll_up(1) } else if self.grid.y + 1 < self.high { self.grid.y += 1 }
+        self.grid.late = false
+    }
+
+    wrap(edit self) {
+        let r = self.grid.at(self.grid.y)
+        self.grid.rows[r].wrapped = true
+        self.grid.x = 0
+        self.line_feed()
+    }
+
+    // Half of a wide character can't stay when the other half is replaced.
+    open(edit self, r: usize, from: usize, to: usize) {
+        let blank = Cell(0, 0, self.grid.rows[r].cells[from].paper, 0)
+        if from > 0 and self.grid.rows[r].cells[from].look & grid.Tail != 0 { self.grid.rows[r].cells[from - 1] = blank }
+        if to < self.wide and self.grid.rows[r].cells[to].look & grid.Tail != 0 { self.grid.rows[r].cells[to] = blank }
+    }
+
+    // Letters, digits and signs of ASCII, which are most of what is written
+    put_plain(edit self, text: [u8]) {
+        var i = 0usize
+        while i < text.len {
+            if self.grid.late and self.wraps { self.wrap() }
+            let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+            let n = (text.len - i).min(self.wide - x)
+            self.open(r, x, x + n)
+            fill_in(edit self.grid.rows[r].cells[x..<x + n], text[i..<i + n], self.pen)
+            i += n
+            self.last = u32(text[i - 1])
+            self.grid.x = x + n
+            if self.grid.x == self.wide {
+                self.grid.x = self.wide - 1
+                self.grid.late = true
+                if not self.wraps and i < text.len {
+                    // Only the last letter stays.
+                    i = text.len - 1
+                    self.grid.late = false
+                }
+            }
+        }
+    }
+
+    put(edit self, char: u32) {
+        let n = width_of(char)
+        if n == 0 or self.belongs(char) {
+            self.join(char)
+            return
+        }
+        if self.grid.late and self.wraps { self.wrap() }
+        if n == 2 and self.grid.x + 1 >= self.wide {
+            if self.wraps {
+                self.erase(self.grid.y, self.grid.x, self.wide)
+                self.wrap()
+            } else { self.grid.x = self.wide - 2 }
+        }
+        if self.inserts { self.insert_cells(n) }
+        let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+        self.open(r, x, x + n)
+        var cell = self.pen
+        cell.char = char
+        if n == 2 {
+            cell.look |= grid.Wide
+            self.grid.rows[r].cells[x + 1] = Cell(0, self.pen.ink, self.pen.paper, self.pen.look | grid.Tail)
+        }
+        self.grid.rows[r].cells[x] = cell
+        self.last = char
+        self.grid.x = x + n
+        if self.grid.x >= self.wide {
+            self.grid.x = self.wide - 1
+            self.grid.late = true
+        }
+    }
+
+    // The cell of the character that was written last
+    before(self): (usize, usize)? {
+        let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+        let x = if self.grid.late { x } else if x > 0 { x - 1 } else { return None }
+        let x = if self.grid.rows[r].cells[x].look & grid.Tail != 0 and x > 0 { x - 1 } else { x }
+        if self.grid.rows[r].cells[x].char == 0 { None } else { Some((r, x)) }
+    }
+
+    last_of(self, char: u32): u32 {
+        if char < grid.Cluster { return char }
+        var last = 0u32
+        for c in self.clusters[usize(char - grid.Cluster)].chars() { last = u32(c) }
+        last
+    }
+
+    // Whether an emoji is one picture with the one before: a family, a flag or
+    // another color of the skin
+    belongs(self, char: u32): bool {
+        if char < 0x2190 { return false }
+        let flag = char >= 0x1F1E6 and char <= 0x1F1FF
+        let skin = char >= 0x1F3FB and char <= 0x1F3FF
+        let Some((r, x)) = self.before() else { return false }
+        let old = self.grid.rows[r].cells[x]
+        if skin { return old.look & grid.Wide != 0 }
+        if flag { return old.char >= 0x1F1E6 and old.char <= 0x1F1FF }
+        old.char >= grid.Cluster and self.last_of(old.char) == 0x200D
+    }
+
+    // Adds a sign to the character before it.
+    join(edit self, char: u32) {
+        let Some((r, x)) = self.before() else { return }
+        let old = self.grid.rows[r].cells[x]
+        var text = String.new()
+        if old.char >= grid.Cluster { text = copy self.clusters[usize(old.char - grid.Cluster)] } else { text.push(char_of(old.char)) }
+        if text.len > 60 { return }
+        text.push(char_of(char))
+        let number = if self.cluster_numbers.get(text) is Some(n) { n } else {
+            let n = grid.Cluster + u32(self.clusters.len)
+            if self.clusters.len > 1_000_000 { return }
+            self.clusters.push(copy text)
+            self.cluster_numbers.insert(move text, n)
+            n
+        }
+        self.grid.rows[r].cells[x].char = number
+        // Two letters are one flag, which takes two cells.
+        let flag = char >= 0x1F1E6 and char <= 0x1F1FF
+        if flag and old.look & grid.Wide == 0 and not self.grid.late and x + 1 < self.wide {
+            self.grid.rows[r].cells[x].look |= grid.Wide
+            self.open(r, x + 1, x + 2)
+            self.grid.rows[r].cells[x + 1] = Cell(0, old.ink, old.paper, old.look | grid.Tail)
+            self.grid.x = x + 2
+            if self.grid.x >= self.wide {
+                self.grid.x = self.wide - 1
+                self.grid.late = true
+            }
+        }
+    }
+
+    // ---- Erasing and moving parts of a row
+
+    // The first column that erasing has to take away. Behind the last letter
+    // of a full row, there is nothing.
+    after(self): usize = if self.grid.late { self.wide } else { self.grid.x }
+
+    erase(edit self, y: usize, from: usize, to: usize) {
+        let to = to.min(self.wide)
+        if from >= to { return }
+        let r = self.grid.at(y)
+        self.open(r, from, to)
+        let blank = self.blank()
+        self.grid.rows[r].cells[from..<to].fill(blank)
+        if to == self.wide { self.grid.rows[r].wrapped = false }
+    }
+
+    insert_cells(edit self, n: usize) {
+        if self.grid.late { return }
+        let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+        let n = n.min(self.wide - x)
+        self.open(r, x, x)
+        for i in (x + n..<self.wide).rev() { self.grid.rows[r].cells[i] = self.grid.rows[r].cells[i - n] }
+        for i in x..<x + n { self.grid.rows[r].cells[i] = self.blank() }
+        // A wide character at the end may have lost its other half.
+        if self.grid.rows[r].cells[self.wide - 1].look & grid.Wide != 0 { self.grid.rows[r].cells[self.wide - 1] = self.blank() }
+    }
+
+    delete_cells(edit self, n: usize) {
+        if self.grid.late { return }
+        let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+        let n = n.min(self.wide - x)
+        self.open(r, x, x + n)
+        for i in x..<self.wide - n { self.grid.rows[r].cells[i] = self.grid.rows[r].cells[i + n] }
+        for i in self.wide - n..<self.wide { self.grid.rows[r].cells[i] = self.blank() }
+        self.grid.rows[r].wrapped = false
+    }
+
+    go(edit self, x: usize, y: usize) {
+        self.grid.x = x.min(self.wide - 1)
+        self.grid.y = y.min(self.high - 1)
+        self.grid.late = false
+    }
+    // With the origin mode, rows count from the start of the scrolling part.
+    go_row(edit self, x: usize, y: usize) {
+        if self.origin { self.go(x, (self.from + y).min(self.to - 1)) } else { self.go(x, y) }
+    }
+
+    save(edit self) {
+        self.saved = Saved(self.grid.x, self.grid.y, self.grid.late, self.pen, self.origin, self.lines, self.shift)
+    }
+    restore(edit self) {
+        let s = self.saved
+        self.go(s.x, s.y)
+        self.grid.late = s.late
+        self.pen = s.pen
+        self.origin = s.origin
+        self.lines = s.lines
+        self.shift = s.shift
+    }
+
+    show_other(edit self, other: bool) {
+        if other == self.alternate { return }
+        self.alternate = other
+        let (x, y) = (self.grid.x, self.grid.y)
+        mem.swap(edit self.grid, edit self.other)
+        mem.swap(edit self.saved, edit self.other_saved)
+        self.go(x, y)
+        // Editors often leave their own cursor behind.
+        if other { self.look_before = self.cursor_look } else { self.cursor_look = self.look_before }
+    }
+
+    reset(edit self) {
+        self.show_other(false)
+        let (wide, high) = (self.wide, self.high)
+        self.grid = Grid.new(wide, high)
+        self.other = Grid.new(wide, high)
+        self.saved = nothing_saved()
+        self.other_saved = nothing_saved()
+        self.tabs = tab_stops(wide)
+        self.palette = copy self.usual
+        self.soft_reset()
+        self.mouse = Nothing
+        self.exact_mouse = false
+        self.wheel_keys = true
+        self.paste = false
+        self.focus = false
+        self.holding = false
+        self.key_stack.clear()
+        self.keys = 0
+    }
+    soft_reset(edit self) {
+        self.from = 0
+        self.to = self.high
+        self.pen = Cell()
+        self.line_color = 0
+        self.link = 0
+        self.lines = [false, false]
+        self.shift = 0
+        self.origin = false
+        self.wraps = true
+        self.inserts = false
+        self.new_lines = false
+        self.cursor_keys = false
+        self.keypad = false
+        self.cursor_shown = true
+        self.cursor_look = 0
+    }
+
+    // ---- From bytes to actions
+
+    reply(edit self, text: str) { self.replies.extend_from(text.bytes()) }
+
+    export feed(edit self, data: [u8]) {
+        var i = 0usize
+        while i < data.len {
+            let b = data[i]
+            when self.state {
+                Ground -> {
+                    if b >= 32 and b < 127 and self.need == 0 and not self.inserts and not self.lines[self.shift] {
+                        let start = i
+                        while i < data.len and data[i] >= 32 and data[i] < 127 { i += 1 }
+                        self.put_plain(data[start..<i])
+                        continue
+                    }
+                    self.take_byte(b)
+                }
+                Escape -> self.take_escape(b)
+                Charset -> {
+                    let which = if self.middle == b'(' { 0usize } else { 1usize }
+                    if self.middle == b'(' or self.middle == b')' { self.lines[which] = b == b'0' }
+                    self.state = Ground
+                }
+                Hash -> {
+                    if b == b'8' { for y in 0..<self.high { self.grid.clear_row(y, Cell(69, 0, 0, 0)) } }
+                    self.state = Ground
+                }
+                Csi -> self.take_csi(b)
+                Text -> {
+                    // Most of a long text can be copied at once.
+                    let start = i
+                    while i < data.len and data[i] != 0x1B and data[i] != 7 and data[i] != 0x18 and data[i] != 0x1A { i += 1 }
+                    if self.text.len + (i - start) < MostText and self.kind != b'X' and (self.kind != b'_' or self.shows_pictures) { self.text.extend_from(data[start..<i]) }
+                    if i == data.len { break }
+                    when data[i] {
+                        0x1B -> { self.state = TextEscape }
+                        7 -> {
+                            self.state = Ground
+                            self.end_text(true)
+                        }
+                        else -> { self.state = Ground }
+                    }
+                }
+                TextEscape -> {
+                    self.state = Ground
+                    self.end_text(false)
+                    if b != b'\\' {
+                        self.state = Escape
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    take_byte(edit self, b: u8) {
+        if self.need > 0 {
+            if b & 0xC0 == 0x80 {
+                self.code = self.code << 6 | u32(b & 0x3F)
+                self.need -= 1
+                if self.need == 0 {
+                    let c = self.code
+                    let bad = c < self.least or c > 0x10FFFF or c >= 0xD800 and c <= 0xDFFF
+                    self.put(if bad { 0xFFFD } else { c })
+                }
+                return
+            }
+            self.need = 0
+            self.put(0xFFFD)
+        }
+        if b < 32 { self.control(b); return }
+        when b {
+            127 -> {}
+            0xC2..=0xDF -> { self.code = u32(b & 0x1F); self.need = 1; self.least = 0x80 }
+            0xE0..=0xEF -> { self.code = u32(b & 0x0F); self.need = 2; self.least = 0x800 }
+            0xF0..=0xF4 -> { self.code = u32(b & 0x07); self.need = 3; self.least = 0x10000 }
+            0x80..=0xC1 | 0xF5..=0xFF -> self.put(0xFFFD)
+            else -> self.put(if self.lines[self.shift] and b >= 0x60 { Boxes[usize(b - 0x60)] } else { u32(b) })
+        }
+    }
+
+    control(edit self, b: u8) {
+        when b {
+            7 -> { self.bell = true }
+            8 -> {
+                if self.grid.x > 0 { self.grid.x -= 1 }
+                self.grid.late = false
+            }
+            9 -> self.tab(1)
+            10 | 11 | 12 -> {
+                self.line_feed()
+                if self.new_lines { self.grid.x = 0 }
+            }
+            13 -> {
+                self.grid.x = 0
+                self.grid.late = false
+            }
+            14 -> { self.shift = 1 }
+            15 -> { self.shift = 0 }
+            0x18 | 0x1A -> { self.state = Ground }
+            0x1B -> {
+                self.state = Escape
+                self.middle = 0
+            }
+            else -> {}
+        }
+    }
+
+    tab(edit self, n: usize) {
+        for _ in 0..<n.min(self.wide) {
+            if self.grid.x + 1 >= self.wide { break }
+            self.grid.x += 1
+            while self.grid.x + 1 < self.wide and not self.tabs[self.grid.x] { self.grid.x += 1 }
+        }
+    }
+    tab_back(edit self, n: usize) {
+        for _ in 0..<n.min(self.wide) {
+            if self.grid.x == 0 { break }
+            self.grid.x -= 1
+            while self.grid.x > 0 and not self.tabs[self.grid.x] { self.grid.x -= 1 }
+        }
+        self.grid.late = false
+    }
+
+    take_escape(edit self, b: u8) {
+        self.state = Ground
+        when b {
+            b'[' -> {
+                self.state = Csi
+                self.args = [0; 32]
+                self.parts = [false; 32]
+                self.count = 0
+                self.prefix = 0
+                self.middle = 0
+            }
+            b']' | b'P' | b'_' | b'^' | b'X' -> {
+                self.state = Text
+                self.text.clear()
+                self.kind = if b == b'^' { b'X' } else { b }
+            }
+            b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'%' | b' ' -> {
+                self.state = Charset
+                self.middle = b
+            }
+            b'#' -> { self.state = Hash }
+            b'7' -> self.save()
+            b'8' -> self.restore()
+            b'D' -> self.line_feed()
+            b'E' -> {
+                self.grid.x = 0
+                self.line_feed()
+            }
+            b'M' -> {
+                if self.grid.y == self.from { self.scroll_down(1) } else if self.grid.y > 0 { self.grid.y -= 1 }
+                self.grid.late = false
+            }
+            b'H' -> { self.tabs[self.grid.x] = true }
+            b'Z' -> self.introduce()
+            b'c' -> self.reset()
+            b'=' -> { self.keypad = true }
+            b'>' -> { self.keypad = false }
+            else -> { if b < 32 { self.control(b) } }
+        }
+    }
+
+    take_csi(edit self, b: u8) {
+        when b {
+            b'0'..=b'9' -> {
+                if self.count == 0 { self.count = 1 }
+                let i = self.count - 1
+                self.args[i] = (self.args[i] * 10 + u32(b - b'0')).min(100_000_000)
+            }
+            b';' | b':' -> {
+                if self.count == 0 { self.count = 1 }
+                if self.count < 32 {
+                    self.count += 1
+                    self.parts[self.count - 1] = b == b':'
+                }
+            }
+            b'<'..=b'?' -> { self.prefix = b }
+            0x20..=0x2F -> { self.middle = b }
+            0x40..=0x7E -> {
+                self.state = Ground
+                self.run(b)
+            }
+            0..=0x1F -> self.control(b)
+            else -> {}
+        }
+    }
+
+    // A number of the code, or something else if it is missing or 0
+    arg(self, i: usize, otherwise: usize): usize {
+        if i < self.count and self.args[i] != 0 { usize(self.args[i]) } else { otherwise }
+    }
+
+    run(edit self, b: u8) {
+        if self.middle != 0 {
+            when (self.middle, b) {
+                (b' ', b'q') -> { self.cursor_look = u32(self.arg(0, 0)) }
+                (b'!', b'p') -> self.soft_reset()
+                (b'$', b'p') -> {
+                    let mode = self.arg(0, 0)
+                    let set = if self.prefix == b'?' { self.mode(mode) } else { None }
+                    let mark = if self.prefix == b'?' { "?" } else { "" }
+                    self.reply("\x1b[{mark}{mode};{if set is Some(on) { if on { 1 } else { 2 } } else { 0 }}$y")
+                }
+                else -> {}
+            }
+            return
+        }
+        if self.prefix != 0 { self.run_private(b); return }
+        let n = self.arg(0, 1)
+        let (x, y) = (self.grid.x, self.grid.y)
+        when b {
+            b'A' -> self.go(x, if y >= self.from { self.from.max(y - n.min(y)) } else { y - n.min(y) })
+            b'B' | b'e' -> self.go(x, if y < self.to { (y + n).min(self.to - 1) } else { y + n })
+            b'C' | b'a' -> self.go(x + n, y)
+            b'D' -> self.go(x - n.min(x), y)
+            b'E' -> self.go(0, if y < self.to { (y + n).min(self.to - 1) } else { y + n })
+            b'F' -> self.go(0, if y >= self.from { self.from.max(y - n.min(y)) } else { y - n.min(y) })
+            b'G' | b'`' -> self.go(n - 1, y)
+            b'H' | b'f' -> self.go_row(self.arg(1, 1) - 1, n - 1)
+            b'd' -> self.go_row(x, n - 1)
+            b'I' -> self.tab(n)
+            b'Z' -> self.tab_back(n)
+            b'J' -> self.erase_screen(self.arg(0, 0))
+            b'K' -> {
+                when self.arg(0, 0) {
+                    0 -> self.erase(y, self.after(), self.wide)
+                    1 -> self.erase(y, 0, x + 1)
+                    2 -> self.erase(y, 0, self.wide)
+                    else -> {}
+                }
+            }
+            b'L' | b'M' -> {
+                if y < self.from or y >= self.to { return }
+                for _ in 0..<n.min(self.to - y) {
+                    if b == b'L' {
+                        self.grid.turn_down(y, self.to)
+                        self.grid.clear_row(y, self.blank())
+                    } else {
+                        // Not `scroll_up`: these rows don't go to the history.
+                        if y == 0 and self.to == self.high { self.grid.turn_up(0, self.high) } else { self.grid.turn_up(y, self.to) }
+                        self.grid.clear_row(self.to - 1, self.blank())
+                    }
+                }
+                self.go(0, y)
+            }
+            b'@' -> self.insert_cells(n)
+            b'P' -> self.delete_cells(n)
+            b'X' -> self.erase(y, self.after(), x + n)
+            b'S' -> self.scroll_up(n)
+            b'T' -> { if self.count <= 1 { self.scroll_down(n) } }
+            b'b' -> { for _ in 0..<n.min(self.wide * self.high) { self.put(self.last) } }
+            b'c' -> self.introduce()
+            b'g' -> {
+                if self.arg(0, 0) == 0 { self.tabs[x] = false } else if self.arg(0, 0) == 3 { self.tabs.fill(false) }
+            }
+            b'h' | b'l' -> {
+                for i in 0..<self.count {
+                    if self.args[i] == 4 { self.inserts = b == b'h' }
+                    if self.args[i] == 20 { self.new_lines = b == b'h' }
+                }
+            }
+            b'm' -> self.set_looks()
+            b'n' -> {
+                if self.arg(0, 0) == 5 { self.reply("\x1b[0n") }
+                if self.arg(0, 0) == 6 {
+                    let row = if self.origin { y - self.from.min(y) } else { y }
+                    self.reply("\x1b[{row + 1};{x + 1}R")
+                }
+            }
+            b'r' -> {
+                let (from, to) = (n - 1, self.arg(1, self.high).min(self.high))
+                if from + 1 < to {
+                    self.from = from
+                    self.to = to
+                    self.go_row(0, 0)
+                }
+            }
+            b's' -> self.save()
+            b'u' -> self.restore()
+            b't' -> {
+                when self.arg(0, 0) {
+                    14 -> self.reply("\x1b[4;{u32(f32(self.high) * self.cell_high)};{u32(f32(self.wide) * self.cell_wide)}t")
+                    16 -> self.reply("\x1b[6;{u32(self.cell_high)};{u32(self.cell_wide)}t")
+                    18 -> self.reply("\x1b[8;{self.high};{self.wide}t")
+                    22 -> { if self.titles.len < 20 { self.titles.push(copy self.title) } }
+                    23 -> {
+                        if self.titles.pop() is Some(old) {
+                            self.title = move old
+                            self.new_title = true
+                        }
+                    }
+                    else -> {}
+                }
+            }
+            else -> {}
+        }
+    }
+
+    erase_screen(edit self, what: usize) {
+        let y = self.grid.y
+        when what {
+            0 -> {
+                self.erase(y, self.after(), self.wide)
+                for k in y + 1..<self.high { self.grid.clear_row(k, self.blank()) }
+            }
+            1 -> {
+                for k in 0..<y { self.grid.clear_row(k, self.blank()) }
+                self.erase(y, 0, self.grid.x + 1)
+            }
+            2 -> { for k in 0..<self.high { self.grid.clear_row(k, self.blank()) } }
+            3 -> self.history.clear()
+            else -> {}
+        }
+    }
+
+    run_private(edit self, b: u8) {
+        when (self.prefix, b) {
+            (b'?', b'h') | (b'?', b'l') -> { for i in 0..<self.count { self.set_mode(usize(self.args[i]), b == b'h') } }
+            (b'?', b'J') -> self.erase_screen(self.arg(0, 0))
+            (b'?', b'S') -> {
+                // How many colors Sixel pictures may have, and how large they may be
+                if self.shows_pictures and self.arg(0, 0) == 1 { self.reply("\x1b[?1;0;1024S") }
+                if self.shows_pictures and self.arg(0, 0) == 2 {
+                    self.reply("\x1b[?2;0;{u32(f32(self.wide) * self.cell_wide)};{u32(f32(self.high) * self.cell_high)}S")
+                }
+            }
+            (b'?', b'n') -> {
+                if self.arg(0, 0) == 6 { self.reply("\x1b[?{self.grid.y + 1};{self.grid.x + 1}R") }
+                // Whether the colors are dark or light
+                if self.arg(0, 0) == 996 { self.reply("\x1b[?997;{if self.is_dark() { 1 } else { 2 }}n") }
+            }
+            (b'>', b'c') -> self.reply("\x1b[>1;10;0c")
+            (b'>', b'q') -> self.reply("\x1bP>|AETHER terminal 0.1\x1b\\")
+            // The keyboard protocol of kitty. Only its first part is supported:
+            // keys that would look the same otherwise get their own codes.
+            (b'?', b'u') -> self.reply("\x1b[?{self.keys}u")
+            (b'>', b'u') -> {
+                if self.key_stack.len < 64 { self.key_stack.push(self.keys) }
+                self.keys = u32(self.arg(0, 0)) & 1
+            }
+            (b'<', b'u') -> { for _ in 0..<self.arg(0, 1).min(64) { self.keys = self.key_stack.pop() else 0 } }
+            (b'=', b'u') -> {
+                let new = u32(self.arg(0, 0)) & 1
+                self.keys = when self.arg(1, 1) { 2 -> self.keys | new, 3 -> self.keys & ~new, else -> new }
+            }
+            else -> {}
+        }
+    }
+
+    is_dark(self): bool {
+        let c = self.palette[Background]
+        ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255) < 1280
+    }
+
+    mode(self, n: usize): bool? {
+        when n {
+            1 -> Some(self.cursor_keys)
+            6 -> Some(self.origin)
+            7 -> Some(self.wraps)
+            25 -> Some(self.cursor_shown)
+            47 | 1047 | 1049 -> Some(self.alternate)
+            9 -> Some(self.mouse == Presses)
+            1000 -> Some(self.mouse == Clicks)
+            1002 -> Some(self.mouse == Drags)
+            1003 -> Some(self.mouse == Moves)
+            1004 -> Some(self.focus)
+            1006 -> Some(self.exact_mouse)
+            1007 -> Some(self.wheel_keys)
+            2004 -> Some(self.paste)
+            2026 -> Some(self.holding)
+            else -> None
+        }
+    }
+
+    set_mode(edit self, n: usize, on: bool) {
+        when n {
+            1 -> { self.cursor_keys = on }
+            6 -> {
+                self.origin = on
+                self.go_row(0, 0)
+            }
+            7 -> { self.wraps = on }
+            25 -> { self.cursor_shown = on }
+            9 -> { self.mouse = if on { Presses } else { Nothing } }
+            1000 -> { self.mouse = if on { Clicks } else { Nothing } }
+            1002 -> { self.mouse = if on { Drags } else { Nothing } }
+            1003 -> { self.mouse = if on { Moves } else { Nothing } }
+            1004 -> { self.focus = on }
+            1006 -> { self.exact_mouse = on }
+            1007 -> { self.wheel_keys = on }
+            47 -> self.show_other(on)
+            1047 -> {
+                if not on and self.alternate { for y in 0..<self.high { self.grid.clear_row(y, Cell()) } }
+                self.show_other(on)
+            }
+            1048 -> { if on { self.save() } else { self.restore() } }
+            1049 -> {
+                if on {
+                    self.save()
+                    self.show_other(true)
+                    for y in 0..<self.high { self.grid.clear_row(y, self.blank()) }
+                } else if self.alternate {
+                    self.show_other(false)
+                    self.restore()
+                }
+            }
+            2004 -> { self.paste = on }
+            2026 -> { self.holding = on }
+            else -> {}
+        }
+    }
+
+    // ---- Colors and looks (SGR)
+
+    // Reads the color that starts at `i`: `5;n` or `2;r;g;b`, also with colons.
+    // Returns it, and where the next code is.
+    color(self, i: usize): (u32?, usize) {
+        let colons = i < self.count and self.parts[i]
+        var end = i
+        if colons { while end < self.count and self.parts[end] { end += 1 } }
+        let at = (k: usize) => if k < self.count { self.args[k] } else { 0 }
+        when at(i) {
+            5 -> (Some(grid.Palette | at(i + 1) & 255), if colons { end } else { i + 2 })
+            2 -> {
+                // With colons, there may be a color space before the three numbers.
+                let k = if colons and end - i >= 5 { i + 2 } else { i + 1 }
+                let c = (at(k).min(255) << 16) | (at(k + 1).min(255) << 8) | at(k + 2).min(255)
+                (Some(grid.Exact | c), if colons { end } else { i + 4 })
+            }
+            else -> (None, if colons { end } else { i + 1 })
+        }
+    }
+
+    set_looks(edit self) {
+        if self.count == 0 { self.count = 1 }
+        var i = 0usize
+        while i < self.count {
+            let n = self.args[i]
+            i += 1
+            when n {
+                0 -> {
+                    self.pen = Cell()
+                    self.line_color = 0
+                    self.mark()
+                }
+                1 -> { self.pen.look |= grid.Bold }
+                2 -> { self.pen.look |= grid.Dim }
+                3 -> { self.pen.look |= grid.Italic }
+                4 -> {
+                    var kind = 1u32
+                    if i < self.count and self.parts[i] {
+                        kind = self.args[i].min(5)
+                        i += 1
+                    }
+                    self.pen.look = self.pen.look & ~grid.Under | kind << grid.UnderShift
+                }
+                5 | 6 -> { self.pen.look |= grid.Blinking }
+                7 -> { self.pen.look |= grid.Reverse }
+                8 -> { self.pen.look |= grid.Hidden }
+                9 -> { self.pen.look |= grid.Struck }
+                21 -> { self.pen.look = self.pen.look & ~grid.Under | 2 << grid.UnderShift }
+                22 -> { self.pen.look &= ~(grid.Bold | grid.Dim) }
+                23 -> { self.pen.look &= ~grid.Italic }
+                24 -> { self.pen.look &= ~grid.Under }
+                25 -> { self.pen.look &= ~grid.Blinking }
+                27 -> { self.pen.look &= ~grid.Reverse }
+                28 -> { self.pen.look &= ~grid.Hidden }
+                29 -> { self.pen.look &= ~grid.Struck }
+                30..=37 -> { self.pen.ink = grid.Palette | (n - 30) }
+                38 -> {
+                    let (c, next) = self.color(i)
+                    if c is Some(c) { self.pen.ink = c }
+                    i = next
+                }
+                39 -> { self.pen.ink = 0 }
+                40..=47 -> { self.pen.paper = grid.Palette | (n - 40) }
+                48 -> {
+                    let (c, next) = self.color(i)
+                    if c is Some(c) { self.pen.paper = c }
+                    i = next
+                }
+                49 -> { self.pen.paper = 0 }
+                53 -> { self.pen.look |= grid.Over }
+                55 -> { self.pen.look &= ~grid.Over }
+                58 -> {
+                    let (c, next) = self.color(i)
+                    self.line_color = c else 0
+                    i = next
+                    self.mark()
+                }
+                59 -> {
+                    self.line_color = 0
+                    self.mark()
+                }
+                90..=97 -> { self.pen.ink = grid.Palette | (n - 82) }
+                100..=107 -> { self.pen.paper = grid.Palette | (n - 92) }
+                else -> {}
+            }
+        }
+    }
+
+    // Puts the number of the link and of the line's color into the pen.
+    mark(edit self) {
+        let e = Extra(self.line_color, self.link)
+        let number = if e == Extra(0, 0) { 0 } else if self.extra_numbers.get(e) is Some(n) { n } else if self.extras.len > 65535 { 0 } else {
+            let n = u32(self.extras.len)
+            self.extras.push(e)
+            self.extra_numbers.insert(e, n)
+            n
+        }
+        self.pen.look = self.pen.look & 0xFFFF | number << grid.ExtraShift
+    }
+
+    // ---- Longer codes: titles, links, the clipboard
+
+    end_text(edit self, short: bool) {
+        let bytes = mem.take(edit self.text)
+        if self.kind == b'_' {
+            if bytes.len > 0 and bytes[0] == b'G' { self.picture_order(bytes[1..<bytes.len]) }
+            return
+        }
+        if self.kind == b'P' {
+            // Sixel: a few numbers, and then a q
+            var i = 0usize
+            while i < bytes.len and (bytes[i] >= b'0' and bytes[i] <= b'9' or bytes[i] == b';') { i += 1 }
+            if i < bytes.len and bytes[i] == b'q' {
+                self.take_sixel(bytes[i + 1..<bytes.len])
+                return
+            }
+            // Questions about what this terminal can do; the answer is always
+            // that it isn't known.
+            if bytes.len > 2 and bytes[0] == b'+' and bytes[1] == b'q' { self.reply("\x1bP0+r\x1b\\") }
+            if bytes.len > 2 and bytes[0] == b'$' and bytes[1] == b'q' { self.reply("\x1bP0$r\x1b\\") }
+            return
+        }
+        if self.kind != b']' { return }
+        if bytes.starts_with("1337;File=".bytes()) {
+            self.take_file(bytes["1337;File=".len..<bytes.len])
+            return
+        }
+        let text = String.from_utf8_lossy(bytes)
+        let (code, rest) = text.split_once(';') else (text, "")
+        let end = if short { "\x07" } else { "\x1b\\" }
+        when parse[u32](code) else 9999 {
+            0 | 2 -> {
+                self.title = String.from(rest)
+                self.new_title = true
+            }
+            4 -> {
+                var number: usize? = None
+                for part in rest.split(';') {
+                    if number is Some(n) {
+                        if part == "?" { self.reply("\x1b]4;{n};{long_color(self.palette[n])}{end}") } else if color_of(part) is Some(c) {
+                            self.palette[n] = c
+                        }
+                        number = None
+                    } else { number = Some(usize((parse[u32](part) else 0) & 255)) }
+                }
+            }
+            7 -> {
+                // file://computer/folder
+                if rest.strip_prefix("file://") is Some(place) and place.find('/') is Some(at) {
+                    self.folder = String.from(place[at..<place.len])
+                }
+            }
+            8 -> {
+                let (_, link) = rest.split_once(';') else ("", "")
+                self.link = if link.is_empty() { 0 } else if self.link_numbers.get(String.from(link)) is Some(n) { n } else {
+                    let n = self.links.len
+                    self.links.push(String.from(link))
+                    self.link_numbers.insert(String.from(link), n)
+                    n
+                }
+                self.mark()
+            }
+            10 -> self.special_color(Text, 10, rest, end)
+            11 -> self.special_color(Background, 11, rest, end)
+            12 -> self.special_color(Cursor, 12, rest, end)
+            52 -> {
+                // Programs may write to the clipboard, but not read it.
+                let (_, data) = rest.split_once(';') else ("", "?")
+                if data != "?" { 
+                    var plain = Vec[u8].new()
+                    from_base64(data.bytes(), edit plain)
+                    self.copied = Some(String.from_utf8_lossy(plain))
+                }
+            }
+            104 -> { if rest.is_empty() { for i in 0usize..<256 { self.palette[i] = self.usual[i] } } else {
+                for part in rest.split(';') {
+                    let i = usize((parse[u32](part) else 0) & 255)
+                    self.palette[i] = self.usual[i]
+                }
+            } }
+            110 -> { self.palette[Text] = self.usual[Text] }
+            111 -> { self.palette[Background] = self.usual[Background] }
+            112 -> { self.palette[Cursor] = self.usual[Cursor] }
+            else -> {}
+        }
+    }
+
+    special_color(edit self, i: usize, code: u32, value: str, end: str) {
+        if value == "?" { self.reply("\x1b]{code};{long_color(self.palette[i])}{end}") } else if color_of(value) is Some(c) {
+            self.palette[i] = c
+        }
+    }
+
+    // What this terminal can do: colors, writing to the clipboard, and Sixel
+    introduce(edit self) { self.reply(if self.shows_pictures { "\x1b[?62;4;22;52c" } else { "\x1b[?62;22;52c" }) }
+
+    // ---- Pictures
+
+    // An order of kitty's protocol. Large pictures come in many parts.
+    picture_order(edit self, bytes: [u8]) {
+        var end = 0usize
+        while end < bytes.len and bytes[end] != b';' { end += 1 }
+        let data = if end < bytes.len { bytes[end + 1..<bytes.len] } else { bytes[bytes.len..<bytes.len] }
+        var o = pictures.read_order(String.from_utf8_lossy(bytes[0..<end]))
+        let first = self.loading.is_none()
+        if self.loading is Some(started) {
+            let more = o.more
+            o = started
+            o.more = more
+        }
+        if o.action == b't' or o.action == b'T' or o.action == b'q' {
+            if first { self.loaded.clear() }
+            if self.loaded.len < MostText { from_base64(data, edit self.loaded) }
+            self.loading = if o.more { Some(o) } else { None }
+            if o.more { return }
+            let all = mem.take(edit self.loaded)
+            let made = self.read_picture(o, move all)
+            when move made {
+                Good(p) -> {
+                    if o.action == b'q' { self.answer(o, ""); return }
+                    var p = move p
+                    if o.number != 0 and o.id == 0 {
+                        // The program leaves it to the terminal to find an id.
+                        p.id = 0x40000000 + self.last_picture
+                        o.id = p.id
+                    }
+                    // A new picture with the same id takes the place of the old one.
+                    var older = 0u32
+                    if o.id != 0 {
+                        older = self.forget(o.id, None)
+                        while self.picture_with(Order(id: o.id)) is Some(n) { self.pictures.remove(n) }
+                    }
+                    let number = self.keep(move p)
+                    if o.action == b'T' and not o.hidden { self.place(number, o, older) }
+                    self.answer(o, "")
+                }
+                Bad(why) -> self.answer(o, why)
+            }
+            return
+        }
+        when o.action {
+            b'p' -> {
+                let found = self.picture_with(o)
+                if found is Some(n) {
+                    o.id = self.pictures[n].id
+                    let older = if o.part_id != 0 { self.forget(o.id, Some(o.part_id)) } else { 0 }
+                    if not o.hidden { self.place(n, o, older) }
+                    self.answer(o, "")
+                } else { self.answer(o, "ENOENT:no such picture") }
+            }
+            b'd' -> self.delete_pictures(o)
+            else -> {}
+        }
+    }
+
+    answer(edit self, o: Order, problem: str) {
+        if o.id == 0 and o.number == 0 or o.quiet >= 2 or o.quiet == 1 and problem.is_empty() { return }
+        var what: String = "i={o.id}"
+        if o.number != 0 { what.push_str(",I={o.number}") }
+        if o.part_id != 0 { what.push_str(",p={o.part_id}") }
+        self.reply("\x1b_G{what};{if problem.is_empty() { "OK" } else { problem }}\x1b\\")
+    }
+
+    picture_with(self, o: Order): u32? {
+        var found: u32? = None
+        for (n, p) in self.pictures {
+            if (if o.id != 0 { p.id == o.id } else { o.number != 0 and p.number == o.number }) and n >= (found else 0) { found = Some(n) }
+        }
+        found
+    }
+
+    // Makes a picture of what the program has sent: the data, or the name of a
+    // file.
+    read_picture(self, o: Order, move data: Vec[u8]): Made {
+        var source: pictures.Source = Data(Vec[u8].new())
+        var (start, size) = (Vec[u8].new(), 0usize)
+        if o.medium == b'd' {
+            size = data.len
+            source = Data(move data)
+        } else {
+            let name = String.from_utf8_lossy(data)
+            let path: String = if o.medium == b's' { "/dev/shm/{name.trim_start().strip_prefix("/") else name}" } else { copy name }
+            let shared = o.medium == b's' and not path["/dev/shm/".len..<path.len].contains("/")
+            let system = ["/proc/", "/sys/", "/dev/"].any(p => path.starts_with(p)) and not shared
+            let opened = if system or not path.starts_with("/") { None } else { files.open(path) }
+            // Such files are only made for the terminal.
+            let temporary = o.medium == b't' and path.contains("tty-graphics-protocol") and (path.starts_with("/tmp/") or path.starts_with("/dev/shm/"))
+            if temporary or shared and opened.is_some() { files.remove(path) }
+            let Some(file) = move opened else { return Bad(String.from("EBADF:the file can't be read")) }
+            if o.from != 0 or o.size != 0 and o.size < file.size() {
+                let part = file.read(o.from, if o.size == 0 { usize.MAX } else { o.size })
+                size = part.len
+                source = Data(move part)
+            } else {
+                size = file.size()
+                start = file.read(0, 1_000_000)
+                source = Stored(move file)
+            }
+        }
+        if o.kind == 24 or o.kind == 32 {
+            let bytes = usize(o.kind / 8)
+            if o.width == 0 or o.height == 0 or o.width > 20_000 or o.height > 20_000 { return Bad(String.from("EINVAL:the size is missing")) }
+            if not o.packed and size < o.width * o.height * bytes { return Bad(String.from("ENODATA:there is not enough data")) }
+            let kind = if o.packed { if bytes == 3 { decode.Kind.RgbPacked } else { decode.Kind.RgbaPacked } } else if bytes == 3 { decode.Kind.Rgb } else { decode.Kind.Rgba }
+            return Good(Picture(kind, o.width, o.height, 1, move source, size, o.id, o.number))
+        }
+        let seen = if source is Data(b) { pictures.look_at(b) } else { pictures.look_at(start) }
+        let Some((kind, wide, high, turned)) = seen else { return Bad(String.from("EINVAL:this isn't a picture")) }
+        if wide == 0 or high == 0 { return Bad(String.from("EINVAL:this isn't a picture")) }
+        Good(Picture(kind, wide, high, turned, move source, size, o.id, o.number))
+    }
+
+    keep(edit self, move p: Picture): u32 {
+        self.last_picture += 1
+        self.pictures.insert(self.last_picture, move p)
+        // The oldest ones have to go when there are too many.
+        var total = 0usize
+        for (_, p) in self.pictures { total += p.bytes }
+        while total > MostPictures or self.pictures.len > 400 {
+            var oldest = u32.MAX
+            for (n, _) in self.pictures { oldest = oldest.min(n) }
+            if oldest == self.last_picture { break }
+            if self.pictures.remove(oldest) is Some(p) { total -= p.bytes }
+        }
+        self.last_picture
+    }
+
+    // Shows a picture at the cursor. `older` is a placement that it replaces.
+    place(edit self, number: u32, o: Order, older: u32) {
+        let (wide, high) = self.pictures[number].seen()
+        let x = o.x.min(wide - 1)
+        let y = o.y.min(high - 1)
+        let w = (if o.w == 0 { wide } else { o.w }).min(wide - x)
+        let h = (if o.h == 0 { high } else { o.h }).min(high - y)
+        let left = self.grid.x
+        let room = f32(self.wide - left)
+        var (across, down) = (f32(w) / self.cell_wide, f32(h) / self.cell_high)
+        if o.cols != 0 and o.rows != 0 {
+            across = f32(o.cols)
+            down = f32(o.rows)
+        } else if o.cols != 0 {
+            down *= f32(o.cols) / across
+            across = f32(o.cols)
+        } else if o.rows != 0 {
+            across *= f32(o.rows) / down
+            down = f32(o.rows)
+        } else if across > room {
+            // Larger than the screen: it is made smaller.
+            down *= room / across
+            across = room
+        }
+        let cols = usize((across - 0.01).ceil().max(1.0).min(60_000.0))
+        let rows = usize((down - 0.01).ceil().max(1.0).min(2000.0))
+        self.last_placement += 1
+        let n = self.last_placement
+        self.placements.insert(n, Placement(number, o.id, o.part_id, x, y, w, h, cols, rows, across, down, older))
+        let shown = cols.min(self.wide - left)
+        let (top, late) = (self.grid.y, self.grid.late)
+        for row in 0..<rows {
+            if row > 0 {
+                if o.stays {
+                    if self.grid.y + 1 >= self.high { break }
+                    self.grid.y += 1
+                } else { self.line_feed() }
+            }
+            let r = self.grid.at(self.grid.y)
+            self.open(r, left, left + shown)
+            for c in 0..<shown {
+                self.grid.rows[r].cells[left + c] = Cell(grid.Picture, n, u32(row) << 16 | u32(c), if c + 1 == shown and shown < cols { grid.Cut } else { 0 })
+            }
+        }
+        if o.stays {
+            self.grid.y = top
+            self.grid.late = late
+            return
+        }
+        self.grid.late = false
+        self.grid.x = left + shown
+        if self.grid.x >= self.wide {
+            self.grid.x = self.wide - 1
+            self.grid.late = true
+        }
+    }
+
+    // Takes placements off the screen: all of a picture, or one of them.
+    // Returns the last one.
+    forget(edit self, id: u32, part_id: u32?): u32 {
+        var gone = Vec[u32].new()
+        for (n, p) in self.placements { if p.id == id and (part_id is None or part_id is Some(k) and k == p.part_id) { gone.push(n) } }
+        self.clear_placements(gone)
+        gone.max() else 0
+    }
+
+    clear_placements(edit self, gone: [u32]) {
+        if gone.is_empty() { return }
+        for r in 0..<self.grid.rows.len { clear_in(edit self.grid.rows[r], gone) }
+        let count = self.history.count()
+        for i in count - count.min(1000)..<count { self.history.edit_row(i, edit row => clear_in(edit row, gone)) }
+        for n in gone { self.placements.remove(n) }
+    }
+
+    delete_pictures(edit self, o: Order) {
+        // Large letters also forget the data.
+        let kind = if o.delete >= b'a' { o.delete - 32 } else { o.delete }
+        var gone = Vec[u32].new()
+        if kind == b'I' or kind == b'N' {
+            let picture = self.picture_with(o)
+            for (n, p) in self.placements {
+                if picture is Some(k) and p.picture == k and (o.part_id == 0 or p.part_id == o.part_id) { gone.push(n) }
+            }
+        } else if kind == b'A' {
+            for row in self.grid.rows { for c in row.cells { if c.char == grid.Picture and not gone.contains(c.ink) { gone.push(c.ink) } } }
+        } else if kind == b'C' or kind == b'P' {
+            // At the cursor, or at a cell
+            let (x, y) = if kind == b'C' { (self.grid.x, self.grid.y) } else { (o.x.max(1) - 1, o.y.max(1) - 1) }
+            if x < self.wide and y < self.high {
+                let c = self.grid.rows[self.grid.at(y)].cells[x]
+                if c.char == grid.Picture { gone.push(c.ink) }
+            }
+        }
+        var data = Vec[u32].new()
+        if o.delete < b'a' {
+            for n in gone { if self.placements.get(n) is Some(p) { data.push(p.picture) } }
+            if kind == b'I' or kind == b'N' { if self.picture_with(o) is Some(k) { data.push(k) } }
+        }
+        self.clear_placements(gone)
+        for n in data { if not self.is_placed(n) { self.pictures.remove(n) } }
+    }
+
+    // iTerm2: `name=...;inline=1;width=20:` and the file in base64
+    take_file(edit self, bytes: [u8]) {
+        var end = 0usize
+        while end < bytes.len and bytes[end] != b':' { end += 1 }
+        if end == bytes.len or not self.shows_pictures { return }
+        var o = Order(kind: 100)
+        var shown = false
+        let whole = (value: str, all: usize, cell: f32) => {
+            // A number of cells, of pixels, or a part of the window
+            if value.strip_suffix("px") is Some(n) { usize(((parse[f32](n) else 0.0) / cell).ceil().max(0.0).min(10_000.0)) } else if value.strip_suffix("%") is Some(n) {
+                usize(((parse[f32](n) else 0.0) / 100.0 * f32(all)).round().max(0.0).min(10_000.0))
+            } else { (parse[usize](value) else 0).min(10_000) }
+        }
+        let text = String.from_utf8_lossy(bytes[0..<end])
+        var keeps = true
+        for part in text.split(';') {
+            let (key, value) = part.split_once('=') else ("", "")
+            when key {
+                "inline" -> { shown = value == "1" }
+                "width" -> { o.cols = whole(value, self.wide, self.cell_wide) }
+                "height" -> { o.rows = whole(value, self.high, self.cell_high) }
+                "preserveAspectRatio" -> { keeps = value != "0" }
+                else -> {}
+            }
+        }
+        // Files that aren't meant to be shown would be saved, which nobody asked for.
+        if not shown { return }
+        var data = Vec[u8].new()
+        from_base64(bytes[end + 1..<bytes.len], edit data)
+        if self.read_picture(o, move data) is Good(p) {
+            if keeps and o.cols != 0 and o.rows != 0 {
+                // It has to fit into both.
+                let (w, h) = p.seen()
+                let by_cols = f32(o.cols) * self.cell_wide / f32(w) * f32(h) / self.cell_high
+                if by_cols > f32(o.rows) { o.cols = 0 } else { o.rows = 0 }
+            }
+            let n = self.keep(move p)
+            self.place(n, o, 0)
+        }
+    }
+
+    take_sixel(edit self, bytes: [u8]) {
+        if not self.shows_pictures { return }
+        let (w, h) = pictures.sixel_size(bytes)
+        if w == 0 or h == 0 or w > 20_000 or h > 20_000 { return }
+        let n = self.keep(Picture(decode.Kind.Sixel, w, h, 1, Data(Vec[u8].from(bytes)), bytes.len, 0, 0))
+        let left = self.grid.x
+        self.place(n, Order(), 0)
+        // The text goes on below it.
+        self.line_feed()
+        self.grid.x = left
+    }
+
+    // Forgets placements that nothing shows any more.
+    export tidy(edit self) {
+        var used = Map[u32, bool].new()
+        let see = (row: Row) => { for c in row.cells { if c.char == grid.Picture { used.insert(c.ink, true) } } }
+        for r in self.grid.rows { see(r) }
+        for r in self.other.rows { see(r) }
+        for i in 0..<self.history.count() { see(self.history.row(i)) }
+        var gone = Vec[u32].new()
+        for (n, _) in self.placements { if not used.contains(n) { gone.push(n) } }
+        for n in gone { self.placements.remove(n) }
+        // Pictures without an id can't be shown again.
+        var free = Vec[u32].new()
+        for (n, p) in self.pictures { if p.id == 0 and not self.is_placed(n) { free.push(n) } }
+        for n in free { self.pictures.remove(n) }
+    }
+
+    is_placed(self, picture: u32): bool {
+        for (_, p) in self.placements { if p.picture == picture { return true } }
+        false
+    }
+
+    // ---- Text that was selected
+
+    // The text of the row `n` from column `from` up to `to`
+    export row_text(self, n: u64, from: usize, to: usize): String {
+        self.text_in(self.row(n), from, to)
+    }
+
+    export text_in(self, row: Row, from: usize, to: usize): String {
+        var text = String.new()
+        // The last cell of a row is empty if a wide character had no room there.
+        if row.cells.is_empty() { return text }
+        let last = row.cells.len - 1
+        let end = to.min(if not row.wrapped { row.used() } else if row.cells[last].char == 0 { last } else { last + 1 })
+        for x in from..<end.max(from) {
+            let c = row.cells[x]
+            if c.look & grid.Tail != 0 { continue }
+            if c.char >= grid.Cluster { text.push_str(self.clusters[usize(c.char - grid.Cluster)]) } else {
+                text.push(if c.char == 0 or c.char == grid.Picture { ' ' } else { char_of(c.char) })
+            }
+        }
+        text
+    }
+}
+
+export char_of(c: u32): char = if c >= 0xD800 and c <= 0xDFFF or c > 0x10FFFF { '\u{FFFD}' } else { char(c) }
+
+hex_digit(n: u32): char = char(if n < 10 { 48 + n } else { 87 + n })
+
+// `rgb:ffff/8080/0000`
+long_color(c: u32): String {
+    var text = String.from("rgb:")
+    for shift in [16u32, 8, 0] {
+        let part = (c >> shift) & 255
+        for _ in 0..<2 {
+            text.push(hex_digit(part / 16))
+            text.push(hex_digit(part % 16))
+        }
+        if shift > 0 { text.push('/') }
+    }
+    text
+}
+
+from_hex(text: str): u32? {
+    if text.is_empty() or text.len > 8 { return None }
+    var n = 0u32
+    for c in text.chars() {
+        let Some(d) = c.to_digit(16) else { return None }
+        n = n << 4 | d
+    }
+    Some(n)
+}
+
+// Reads `#ff8000` and `rgb:ff/80/00`.
+export color_of(text: str): u32? {
+    if text.strip_prefix("#") is Some(hex) {
+        let Some(n) = from_hex(hex) else { return None }
+        return when hex.len {
+            6 -> Some(n)
+            3 -> Some((n >> 8) * 17 << 16 | ((n >> 4) & 15) * 17 << 8 | (n & 15) * 17)
+            else -> None
+        }
+    }
+    let Some(parts) = text.strip_prefix("rgb:") else { return None }
+    var (color, count) = (0u32, 0)
+    for part in parts.split('/') {
+        let Some(n) = from_hex(part) else { return None }
+        // From any number of digits to two
+        let most = (1u64 << (u64(part.len) * 4)) - 1
+        color = color << 8 | u32(u64(n) * 255 / most)
+        count += 1
+    }
+    if count == 3 { Some(color) } else { None }
+}

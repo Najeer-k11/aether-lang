@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1699,6 +1700,27 @@ static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
     e.events = EPOLLONESHOT;
     epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e);
     return good;
+}
+
+// Waits until one of these files can be read, or until the time is over.
+static bool ae_wait_files(ae_slice files, int32_t milliseconds, const char* at) {
+    const int32_t* fds = files.ptr;
+    if (ae_events < 0) ae_events = epoll_create1(EPOLL_CLOEXEC);
+    for (size_t i = 0; i < files.len; i++) {
+        struct epoll_event e = {.events = EPOLLIN | EPOLLONESHOT, .data.ptr = ae_current};
+        if (epoll_ctl(ae_events, EPOLL_CTL_ADD, fds[i], &e) && errno != EEXIST)
+            ae_trap(at, "waiting for this file isn't possible: %s", strerror(errno));
+    }
+    ae_socket_waits++;
+    ae_wait(0, ae_now() + (int64_t)(milliseconds > 0 ? milliseconds : 0) * 1000000, at);
+    ae_socket_waits--;
+    bool ready = false;
+    for (size_t i = 0; i < files.len; i++) {
+        epoll_ctl(ae_events, EPOLL_CTL_DEL, fds[i], 0);
+        struct pollfd p = {.fd = fds[i], .events = POLLIN};
+        if (poll(&p, 1, 0) > 0) ready = true;
+    }
+    return ready;
 }
 
 // Small messages are sent at once instead of waiting for more.

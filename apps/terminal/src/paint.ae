@@ -1,0 +1,260 @@
+// Draws the screen of a terminal.
+import std.ui
+import std.ui.{Rect, Point, Color, Font, rgb}
+import terminal.{grid, boxes, screen}
+import terminal.grid.{Cell, Row, Spot, before}
+import terminal.search.Found
+import terminal.gallery.Gallery
+import terminal.screen.Screen
+
+// Everything that decides how the screen looks, besides what is on it
+export type Look {
+    export area: Rect, export cell: Point, export size: f32
+    export up: f32                  // how far it is scrolled back
+    export ligatures: bool          // signs such as -> are drawn as one
+    export from: Spot, export to: Spot // what is selected, without the cell at `to`
+    export marked: Color, export marked_ink: Color?
+    export cursor: u32              // 0 for none, 1 for a block, 2 a line below, 3 a line before, 4 a frame
+    export link_from: Spot, export link_to: Spot // the link below the mouse
+    export found: Vec[Found], export current: Found? // what a search has found, and the one that is looked at
+}
+
+const FoundColor: Color = Color(0.72, 0.6, 0.33)
+const FoundNow: Color = Color(1.0, 0.72, 0.25)
+const FoundInk: Color = Color(0.05, 0.05, 0.05)
+
+color(s: Screen, c: u32, otherwise: usize): Color {
+    if c & grid.Exact != 0 { rgb(c & 0xFFFFFF) } else if c & grid.Palette != 0 { rgb(s.palette[usize(c & 255)]) } else { rgb(s.palette[otherwise]) }
+}
+
+// The colors of a cell: the text, and what is behind it if that isn't the
+// background of the window
+colors(s: Screen, c: Cell): (Color, Color?) {
+    var ink = color(s, c.ink, screen.Text)
+    var paper: Color? = if c.paper == 0 { None } else { Some(color(s, c.paper, screen.Background)) }
+    if c.look & grid.Reverse != 0 {
+        let old = ink
+        ink = if paper is Some(p) { p } else { rgb(s.palette[screen.Background]) }
+        paper = Some(old)
+    }
+    if c.look & grid.Dim != 0 {
+        let behind = if paper is Some(p) { p } else { rgb(s.palette[screen.Background]) }
+        ink = ink.mix(behind, 0.4)
+    }
+    (ink, paper)
+}
+
+font_of(c: Cell, size: f32): Font = Font(
+    size: size, weight: if c.look & grid.Bold != 0 { 700 } else { 400 }, family: Mono, italic: c.look & grid.Italic != 0
+)
+
+export draw(s: Screen, l: Look, g: Gallery) {
+    let (first, end) = (s.first_row(), s.end_row())
+    // The upper edge of the row `n`
+    let top = (n: u64) => ui.whole_pixels(l.area.y + f32(i64(n) - i64(s.gone)) * l.cell.y + l.up)
+    let above = u64(((l.up / l.cell.y).ceil().max(0.0) + 1.0).min(4_000_000.0))
+    let from = if s.gone - first > above { s.gone - above } else { first }
+    ui.clip(Rect(0.0, l.area.y, ui.size().x, l.area.h)) {
+        // First everything behind the text, because some signs are larger than
+        // their cell.
+        for n in from..<end {
+            let y = top(n)
+            if y + l.cell.y <= l.area.y { continue }
+            if y >= l.area.y + l.area.h { break }
+            if s.placements.len == 0 { draw_back(s, l, s.row(n), n, y) } else {
+                draw_back(s, l, g.dress(s, s.row(n)), n, y)
+                g.draw(s, s.row(n), l.area.x, y, l.cell)
+            }
+        }
+        for n in from..<end {
+            let y = top(n)
+            if y + l.cell.y <= l.area.y { continue }
+            if y >= l.area.y + l.area.h { break }
+            if s.placements.len == 0 { draw_row(s, l, s.row(n), n, y) } else { draw_row(s, l, g.dress(s, s.row(n)), n, y) }
+        }
+    }
+}
+
+draw_back(s: Screen, l: Look, row: Row, n: u64, y: f32) {
+    // Neighbours with the same color are one rectangle.
+    var (start, last): (usize, Color?) = (0, None)
+    let finish = (from: usize, to: usize, c: Color?) => {
+        if c is Some(c) { ui.fill(Rect(l.area.x + f32(from) * l.cell.x, y, f32(to - from) * l.cell.x, l.cell.y), c) }
+    }
+    for (x, c) in row.cells.enumerate() {
+        let paper = if c.paper == 0 and c.look & grid.Reverse == 0 { None } else { colors(s, c).1 }
+        if paper == last { continue }
+        finish(start, x, last)
+        start = x
+        last = paper
+    }
+    finish(start, row.cells.len, last)
+
+    for f in l.found {
+        if n < f.from.row or n > f.to.row { continue }
+        let from = if n == f.from.row { f.from.x } else { 0 }
+        let to = if n == f.to.row { f.to.x } else { s.wide }
+        finish(from, to.max(from), Some(if l.current is Some(c) and c == f { FoundNow } else { FoundColor }))
+    }
+    if not before(l.from, l.to) or n < l.from.row or n > l.to.row { return }
+    let from = if n == l.from.row { l.from.x } else { 0 }
+    let to = if n == l.to.row { l.to.x } else { s.wide }
+    finish(from, to.max(from), Some(l.marked))
+}
+
+draw_row(s: Screen, l: Look, row: Row, n: u64, y: f32) {
+    let (w, h) = (l.cell.x, l.cell.y)
+    let here = n == s.gone + u64(s.grid.y)
+    let marked = before(l.from, l.to) and n >= l.from.row and n <= l.to.row
+    let linked = before(l.link_from, l.link_to) and n >= l.link_from.row and n <= l.link_to.row
+    var found = Vec[Found].new()
+    for f in l.found { if n >= f.from.row and n <= f.to.row { found.push(f) } }
+    var words_end = 0usize // of a word that was drawn as a whole
+    for (x, c) in row.cells.enumerate() {
+        let at_cursor = here and x == s.grid.x and l.cursor != 0
+        let look = c.look
+        if c.char <= 32 and look & (grid.Under | grid.Struck | grid.Over) == 0 and not at_cursor and not linked { continue }
+        if look & grid.Tail != 0 and not at_cursor { continue }
+        let cells = if look & grid.Wide != 0 { 2 } else { 1 }
+        let place = Rect(l.area.x + f32(x) * w, y, w * f32(cells), h)
+        var (ink, paper) = colors(s, c)
+        if marked and not before(Spot(n, x), l.from) and before(Spot(n, x), l.to) {
+            if l.marked_ink is Some(i) { ink = i }
+        }
+        if not found.is_empty() and found.any(f => not before(Spot(n, x), f.from) and before(Spot(n, x), f.to)) { ink = FoundInk }
+        if at_cursor { ink = draw_cursor(s, l, place, ink, paper) }
+        if look & grid.Hidden != 0 { continue }
+        if x < words_end {
+            draw_marks(s, l, c, n, x, place, ink, linked)
+            continue
+        }
+        if joins_neighbours(s, c) {
+            words_end = draw_word(s, row, x, place, ink, l.size)
+        } else if c.char >= grid.Cluster {
+            // Several signs in one cell need the real layout.
+            ui.draw_text(s.clusters[usize(c.char - grid.Cluster)], Point(place.x, place.y), ink, font_of(c, l.size))
+        } else if c.char > 32 {
+            let signs_end = if l.ligatures and is_sign(c) { end_of_signs(s, l, row, n, x, here, found) } else { x }
+            if signs_end > x + 1 and draw_joined(row, x, signs_end, place, ink, font_of(c, l.size)) { words_end = signs_end } else if boxes.draws(c.char) {
+                boxes.draw(c.char, place, ink)
+            } else {
+                ui.draw_char(c.char, place, ink, font_of(c, l.size), wide: cells == 2)
+            }
+        }
+        draw_marks(s, l, c, n, x, place, ink, linked)
+    }
+}
+
+// Lines below, above and through a character
+draw_marks(s: Screen, l: Look, c: Cell, n: u64, x: usize, place: Rect, ink: Color, linked: bool) {
+    let link = linked and not before(Spot(n, x), l.link_from) and before(Spot(n, x), l.link_to)
+    if c.look & (grid.Under | grid.Struck | grid.Over) != 0 or link { draw_lines(s, c, place, ink, link) }
+}
+
+is_sign(c: Cell): bool {
+    let k = c.char
+    k > 32 and k < 127 and c.look & grid.Alone == 0 and not (k >= 48 and k <= 57 or k >= 65 and k <= 90 or k >= 97 and k <= 122)
+}
+
+// Where signs end that look the same: they may be drawn as one.
+end_of_signs(s: Screen, l: Look, row: Row, n: u64, from: usize, here: bool, found: [Found]): usize {
+    let first = row.cells[from]
+    var end = from
+    // A block hides one letter, so the letters below it stay apart.
+    let block = here and l.cursor == 1
+    let kind = (x: usize) => {
+        let at = Spot(n, x)
+        let marked = not before(at, l.from) and before(at, l.to)
+        (marked, found.any(f => not before(at, f.from) and before(at, f.to)))
+    }
+    let look = kind(from)
+    while end < row.cells.len and end - from < 64 {
+        let c = row.cells[end]
+        if not is_sign(c) or c.ink != first.ink or c.paper != first.paper or c.look != first.look { break }
+        if block and end == s.grid.x { return from }
+        if kind(end) != look { break }
+        end += 1
+    }
+    end
+}
+
+draw_joined(row: Row, from: usize, to: usize, place: Rect, ink: Color, font: Font): bool {
+    var signs = String.new()
+    for c in row.cells[from..<to] { signs.push(char(c.char)) }
+    ui.draw_signs(signs, place, ink, font)
+}
+
+// Scripts from Hebrew to Sinhala, and some more: their letters change their
+// form, or are read from right to left, so that a word is drawn as a whole.
+joins_neighbours(s: Screen, c: Cell): bool {
+    if c.char < 0x590 { return false }
+    var first = c.char
+    if c.char >= grid.Cluster { for k in s.clusters[usize(c.char - grid.Cluster)].chars() { first = u32(k); break } }
+    first >= 0x590 and first < 0xE00 or first >= 0x1000 and first < 0x10A0 or first >= 0x1780 and first < 0x1800
+}
+
+// Returns where the word ends.
+draw_word(s: Screen, row: Row, from: usize, place: Rect, ink: Color, size: f32): usize {
+    var word = String.new()
+    var end = from
+    while end < row.cells.len and joins_neighbours(s, row.cells[end]) {
+        let c = row.cells[end].char
+        if c >= grid.Cluster { word.push_str(s.clusters[usize(c - grid.Cluster)]) } else { word.push(screen.char_of(c)) }
+        end += 1
+    }
+    // It has as much room as its cells, and is made smaller if it needs more.
+    let room = place.w * f32(end - from)
+    var font = font_of(row.cells[from], size)
+    let old = ui.measure(word, font)
+    if old.x > room { font.size = size * room / old.x }
+    let new = ui.measure(word, font)
+    ui.draw_text(word, Point(place.x + ((room - new.x) / 2.0).max(0.0), place.y + (place.h - new.y) / 2.0), ink, font)
+    end
+}
+
+// Draws the cursor and returns the color that the text on it has.
+draw_cursor(s: Screen, l: Look, place: Rect, ink: Color, paper: Color?): Color {
+    let color = rgb(s.palette[screen.Cursor])
+    let thick = ui.whole_pixels(l.cell.y / 12.0).max(ui.pixel())
+    when l.cursor {
+        1 -> {
+            ui.fill(place, color)
+            return if paper is Some(p) { p } else { rgb(s.palette[screen.Background]) }
+        }
+        2 -> ui.fill(Rect(place.x, place.y + place.h - thick, place.w, thick), color)
+        3 -> ui.fill(Rect(place.x, place.y, thick, place.h), color)
+        else -> ui.outline(place, color, width: ui.pixel())
+    }
+    ink
+}
+
+draw_lines(s: Screen, c: Cell, r: Rect, ink: Color, link: bool) {
+    let thin = ui.whole_pixels(r.h / 18.0).max(ui.pixel())
+    if c.look & grid.Struck != 0 { ui.fill(Rect(r.x, ui.whole_pixels(r.y + r.h * 0.52), r.w, thin), ink) }
+    if c.look & grid.Over != 0 { ui.fill(Rect(r.x, r.y, r.w, thin), ink) }
+    let kind = (c.look & grid.Under) >> grid.UnderShift
+    let own = s.extras[usize(c.look >> grid.ExtraShift)].color
+    let color = if own == 0 { ink } else { color(s, own, screen.Text) }
+    let y = ui.whole_pixels(r.y + r.h - thin * 2.0)
+    when kind {
+        0 -> { if link { ui.fill(Rect(r.x, y, r.w, thin), ink) } }
+        1 -> ui.fill(Rect(r.x, y, r.w, thin), color)
+        2 -> {
+            ui.fill(Rect(r.x, y + thin, r.w, thin), color)
+            ui.fill(Rect(r.x, y - thin, r.w, thin), color)
+        }
+        3 -> {
+            // A wave
+            let (quarter, high) = (r.w / 4.0, thin * 1.5)
+            let middle = y + thin / 2.0 - high * 0.3
+            var old = Point(r.x, middle)
+            for i in 1..=4 {
+                let next = Point(r.x + quarter * f32(i), if i == 1 { middle - high * 0.8 } else if i == 3 { middle + high * 0.8 } else { middle })
+                ui.line(old, next, color, width: thin)
+                old = next
+            }
+        }
+        4 -> { for i in 0..<2 { ui.fill(Rect(ui.whole_pixels(r.x + r.w * (0.1 + 0.5 * f32(i))), y, thin * 2.0, thin), color) } }
+        else -> ui.fill(Rect(r.x, y, ui.whole_pixels(r.w * 0.6), thin), color)
+    }
+}

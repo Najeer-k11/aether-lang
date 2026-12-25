@@ -1,0 +1,91 @@
+// The settings: colors, sizes and the like. They are read from
+// ~/.config/aether/terminal.conf. Without that file, those of kitty are used,
+// whose files look the same: a name and a value on each line.
+import std.{env, fs}
+import std.ui.{Color, rgb}
+import terminal.screen
+import terminal.gallery.Mode
+import terminal.screen.color_of
+
+export type Config {
+    export font: String        // or nothing for the one of the system
+    export font_size: f32      // in points, 72 for an inch
+    export ligatures: bool     // draw signs such as -> as one
+    export pad: f32
+    export palette: Vec[u32]   // 256 colors, the text, the background and the cursor
+    export marked: Color, export marked_ink: Color? // what is selected
+    export cursor_look: u32    // as programs set it: 1 is a block, 3 a line below, 5 a line before
+    export history: usize
+    export shell: String
+    export pictures: Mode      // as letters, as they are, or not at all
+    // The tabs: the one that is shown, and the others
+    export tab: Color, export tab_ink: Color, export other_tab: Color?, export other_ink: Color?
+} can Copy
+
+const Basic: [u32; 16] = [
+    0x1A1A1A, 0xCC6666, 0x9BBB72, 0xD9A75F, 0x6F9FCF, 0xB08BBF, 0x79B8B0, 0xC9C9C9,
+    0x5A5A5A, 0xE08080, 0xB2D188, 0xECC07A, 0x8AB8E6, 0xC8A5D8, 0x93D0C8, 0xECECEC
+]
+
+usual(): Config {
+    var palette = Vec[u32].from(Basic)
+    // 216 colors, and then 24 shades of gray
+    let step = (n: u32) => if n == 0 { 0u32 } else { 55 + n * 40 }
+    for i in 0u32..<216 { palette.push(step(i / 36) << 16 | step(i / 6 % 6) << 8 | step(i % 6)) }
+    for i in 0u32..<24 { palette.push((8 + i * 10) * 0x10101) }
+    palette.push(0xD4D4D4)
+    palette.push(0x121212)
+    palette.push(0xD4D4D4)
+    let shell = if env.get("SHELL") is Some(s) { String.from(s) } else { String.from("/bin/sh") }
+    Config(String.new(), 11.0, true, 10.0, move palette, rgb(0x3A5F8A), None, 1, 20_000, move shell, Letters, rgb(0x3A5F8A), rgb(0xFFFFFF), None, None)
+}
+
+export load(): Config {
+    var c = usual()
+    let home = env.get("HOME") else ""
+    let own: String = "{home}/.config/aether/terminal.conf"
+    let kitty: String = "{home}/.config/kitty/kitty.conf"
+    let text = fs.read_text(own) else (fs.read_text(kitty) else String.new())
+    for line in text.lines() {
+        let line = line.trim()
+        if line.is_empty() or line.starts_with("#") { continue }
+        var words = Vec[String].new()
+        for w in line.split_whitespace() { words.push(String.from(w)) }
+        // The names of fonts have spaces.
+        if words.len >= 2 and words[0] == "font_family" {
+            let name = line["font_family".len..<line.len].trim()
+            c.font = if name == "monospace" or name == "auto" or name.contains("=") { String.new() } else { String.from(name) }
+        } else if words.len >= 2 { set(edit c, words[0], words[1]) }
+    }
+    c
+}
+
+set(edit c: Config, name: str, value: str) {
+    let color = color_of(value)
+    let number = parse[f64](value) else -1.0
+    when name {
+        "font_size" -> { if number >= 4.0 and number <= 200.0 { c.font_size = f32(number) } }
+        "ligatures" -> { c.ligatures = value != "no" }
+        "disable_ligatures" -> { c.ligatures = value != "always" }
+        "pictures" -> { c.pictures = when value { "real" -> Real, "off" | "no" -> Off, else -> Letters } }
+        "window_padding_width" -> { if number >= 0.0 and number <= 200.0 { c.pad = f32(number) } }
+        "scrollback_lines" -> { if number >= 0.0 { c.history = usize(number.min(1_000_000.0)) } }
+        "foreground" -> { c.palette[screen.Text] = color else c.palette[screen.Text] }
+        "background" -> { c.palette[screen.Background] = color else c.palette[screen.Background] }
+        "cursor" -> { c.palette[screen.Cursor] = color else c.palette[screen.Cursor] }
+        "selection_background" -> { if color is Some(n) { c.marked = rgb(n) } }
+        "selection_foreground" -> { if color is Some(n) { c.marked_ink = Some(rgb(n)) } }
+        "active_tab_background" -> { if color is Some(n) { c.tab = rgb(n) } }
+        "active_tab_foreground" -> { if color is Some(n) { c.tab_ink = rgb(n) } }
+        "inactive_tab_background" -> { if color is Some(n) { c.other_tab = Some(rgb(n)) } }
+        "inactive_tab_foreground" -> { if color is Some(n) { c.other_ink = Some(rgb(n)) } }
+        "cursor_shape" -> { c.cursor_look = when value { "beam" -> 5, "underline" -> 3, else -> 1 } }
+        "shell" -> { if value != "." { c.shell = String.from(value) } }
+        else -> {
+            if name.strip_prefix("color") is Some(digits) {
+                let i = parse[u32](digits) else 256
+                if i < 256 and color is Some(n) { c.palette[usize(i)] = n }
+            }
+        }
+    }
+}

@@ -1,0 +1,685 @@
+// Turns the file of a picture into pixels, in exactly the size in which they
+// are needed. This runs in a second process: the terminal goes on meanwhile,
+// and a broken picture can't harm it. The file is the input of that process,
+// and the pixels are its output: red, green, blue and alpha, with the colors
+// already multiplied by alpha.
+//
+// Pictures are often much larger than their place in the terminal. So the
+// decoders skip as much of the work as they can.
+import core.ptr
+
+extern "c" {
+    seek(file: i32, to: i64, from: i32): i64 = "lseek"
+    map_memory(at: *u8, size: usize, use: i32, kind: i32, file: i32, from: i64): *var u8 = "mmap"
+    advise(at: *var u8, size: usize, what: i32): i32 = "madvise"
+    write_from(file: i32, from: *u8, size: usize): i64 = "write"
+    copy_memory(to: *var u8, from: *u8, size: usize): *var u8 = "memcpy"
+    limit(what: i32, most: [u64]): i32 = "setrlimit"
+}
+
+extern "c" from "turbojpeg" {
+    type Jpeg
+    new_jpeg(): *var Jpeg = "tjInitDecompress"
+    read_header(
+        j: *var Jpeg, from: *u8, size: u64, edit width: i32, edit height: i32, edit parts: i32, edit colors: i32
+    ): i32 = "tjDecompressHeader3"
+    read_jpeg(j: *var Jpeg, from: *u8, size: u64, to: *var u8, width: i32, row: i32, height: i32, format: i32, flags: i32): i32 =
+        "tjDecompress2"
+}
+
+extern "c" from "deflate" {
+    type Unpacker
+    new_unpacker(): *var Unpacker = "libdeflate_alloc_decompressor"
+    unpack(u: *var Unpacker, from: *u8, size: usize, to: *var u8, room: usize, edit made: usize): i32 = "libdeflate_zlib_decompress"
+}
+
+extern "c" from "png" {
+    start_png(image: *var u8, from: *u8, size: usize): i32 = "png_image_begin_read_from_memory"
+    finish_png(image: *var u8, background: *u8, to: *var u8, row: i32, colors: *u8): i32 = "png_image_finish_read"
+}
+
+extern "c" from "webp" {
+    prepare_webp(config: *var u8, version: i32): i32 = "WebPInitDecoderConfigInternal"
+    read_webp(from: *u8, size: usize, config: *var u8): i32 = "WebPDecode"
+}
+
+// What a file contains
+export type Kind = Png | Jpeg | Webp | Gif | Sixel | Rgb | Rgba | RgbPacked | RgbaPacked
+Kind can Eq, Copy, Debug
+
+export type Order {
+    export kind: Kind
+    export width: usize, export height: usize   // of the whole picture
+    export turned: u32                          // how a camera was held, 1 to 8 as in EXIF
+    export x: usize, export y: usize, export w: usize, export h: usize // the part that is wanted
+    export across: usize, export down: usize    // the size that is wanted
+} can Copy
+
+// As arguments for the second process
+number_of(k: Kind): u32 = when k {
+    Png -> 1, Jpeg -> 2, Webp -> 3, Gif -> 4, Sixel -> 5, Rgb -> 6, Rgba -> 7, RgbPacked -> 8, RgbaPacked -> 9
+}
+kind_of(n: usize): Kind = when n {
+    1 -> Png, 2 -> Jpeg, 3 -> Webp, 4 -> Gif, 5 -> Sixel, 6 -> Rgb, 7 -> Rgba, 8 -> RgbPacked, else -> RgbaPacked
+}
+
+Order has {
+    export words(self): Vec[String] {
+        var words = Vec[String].new()
+        words.push(String.from("{number_of(self.kind)}"))
+        for n in [self.width, self.height, usize(self.turned), self.x, self.y, self.w, self.h, self.across, self.down] { words.push(String.from("{n}")) }
+        words
+    }
+    export from_words(words: [String]): Order? {
+        if words.len != 10 { return None }
+        var n = [0usize; 10]
+        for (i, w) in words.enumerate() { n[i] = parse[usize](w) else { return None } }
+        Some(Order(kind_of(n[0]), n[1], n[2], u32(n[3] % 9), n[4], n[5], n[6], n[7], n[8], n[9]))
+    }
+}
+
+const MostPoints: usize = 600_000_000
+
+// Fresh memory. Large pages make the first use of it much faster.
+memory(size: usize): *var u8 {
+    trust "the result is checked" {
+        let size = size.max(1)
+        let place = map_memory(null, size, 3, 0x4022, -1, 0)
+        if place.address() == usize.MAX { return null }
+        if size > 4_000_000 { advise(place, size, 14) }
+        place
+    }
+}
+
+// ---- Making it smaller: each new point is the average of the ones that it
+// covers. The rows come one after the other.
+
+// The points of the source for a new one: the first and the last one may
+// belong to it only in part.
+type Span { from: usize, to: usize, first: f32, last: f32 } can Copy
+
+spans(source: usize, wanted: usize): Vec[Span] {
+    var list = Vec[Span].with_capacity(wanted)
+    let step = f64(source) / f64(wanted)
+    for i in 0..<wanted {
+        let (a, b) = (f64(i) * step, f64(i + 1) * step)
+        let from = usize(a.floor()).min(source - 1)
+        let to = usize((b - 0.000001).ceil().max(0.0)).max(from + 1).min(source)
+        let first = f32((f64(from + 1).min(b.max(a + 0.000001)) - a).max(0.000001))
+        let last = if to - from > 1 { f32((b - f64(to - 1)).max(0.000001).min(1.0)) } else { 0.0 }
+        list.push(Span(from, to, first, last))
+    }
+    list
+}
+
+type Shrinker {
+    x: usize, w: usize                  // the part of each row that is wanted
+    y: usize                            // the first wanted row
+    size: usize                         // how many bytes a point has: 1 for gray, 2 with alpha, 3 for colors, 4 with alpha
+    columns: Vec[Span], rows: Vec[Span]
+    skip: usize                         // only every so many rows are looked at
+    next: usize                         // the new row that is being made
+    sums: Vec[u32], weight: u32         // of the rows of the source for it
+    clean: Vec[u8]                      // a row whose colors are multiplied by alpha
+    made: Vec[u8]
+}
+
+// Adds a row to the sums. This is most of the work, so it is kept simple
+// enough for the processor to do many points at once.
+add_up(sums: *var u32, row: *u8, len: usize, weight: u32) {
+    trust "both have `len` places" {
+        for i in 0..<len { sums.offset(i).write(sums.offset(i).read().wrapping_add(u32(row.offset(i).read()).wrapping_mul(weight))) }
+    }
+}
+
+Shrinker has {
+    new(o: Order, size: usize): Shrinker = Shrinker(
+        o.x, o.w, o.y, size, spans(o.w, o.across), spans(o.h, o.down), (o.h / o.down / 4).max(1), 0,
+        Vec[u32].filled(0, len: o.w * size), 0, Vec[u8].filled(0, len: if size % 2 == 0 { o.w * size } else { 0 }),
+        Vec[u8].filled(0, len: o.across * o.down * 4)
+    )
+
+    // Whether a row of the source is needed at all
+    wants(self, y: usize): bool {
+        if y < self.y or self.next == self.rows.len { return false }
+        let r = self.rows[self.next]
+        let y = y - self.y
+        self.skip == 1 or y >= r.from and (y - r.from) % self.skip == 0 or y + 1 >= r.to
+    }
+
+    // Adds the row `y` of the source. The rows come in their order.
+    add(edit self, y: usize, row: *u8) {
+        let y = y - self.y
+        trust "the row has all points of the source" {
+            var row = row.offset(self.x * self.size)
+            if self.size % 2 == 0 {
+                // Clear points have no color.
+                let last = self.size - 1
+                for p in 0..<self.w {
+                    let at = p * self.size
+                    let k = u32(row.offset(at + last).read())
+                    for c in 0..<last { self.clean[at + c] = u8((u32(row.offset(at + c).read()) * k + 127) / 255) }
+                    self.clean[at + last] = u8(k)
+                }
+                row = ptr_of(ptr.of(edit self.clean[0]))
+            }
+            while self.next < self.rows.len {
+                let r = self.rows[self.next]
+                if y < r.from { return }
+                // How much of the row belongs here, in 256 parts
+                let part = if self.skip > 1 { 1.0 } else if y == r.from { r.first } else if y + 1 == r.to { r.last } else { 1.0 }
+                let weight = u32((part * 256.0).round().max(1.0))
+                add_up(ptr.of(edit self.sums[0]), row, self.sums.len, weight)
+                self.weight += weight
+                if y + 1 < r.to { return }
+                self.finish_row()
+            }
+        }
+    }
+
+    finish_row(edit self) {
+        let (across, size) = (self.columns.len, self.size)
+        let start = self.next * across * 4
+        let whole = f32(self.weight)
+        for (i, s) in self.columns.enumerate() {
+            var sum: [f32; 4] = [0.0; 4]
+            let count = if s.to - s.from > 1 { s.first + s.last + f32(s.to - s.from - 2) } else { s.first }
+            let by = 1.0 / (whole * count)
+            for c in 0..<size {
+                var middle: u64 = 0
+                for p in s.from + 1..<s.to.max(s.from + 2) - 1 { middle += u64(self.sums[p * size + c]) }
+                var v = f32(middle) + f32(self.sums[s.from * size + c]) * s.first
+                if s.to - s.from > 1 { v += f32(self.sums[(s.to - 1) * size + c]) * s.last }
+                sum[c] = v * by + 0.5
+            }
+            let (r, g, b, k) = when size {
+                1 -> (sum[0], sum[0], sum[0], 255.0f32)
+                2 -> (sum[0], sum[0], sum[0], sum[1])
+                3 -> (sum[0], sum[1], sum[2], 255.0f32)
+                else -> (sum[0], sum[1], sum[2], sum[3])
+            }
+            self.made[start + i * 4] = u8(r.min(255.0))
+            self.made[start + i * 4 + 1] = u8(g.min(255.0))
+            self.made[start + i * 4 + 2] = u8(b.min(255.0))
+            self.made[start + i * 4 + 3] = u8(k.min(255.0))
+        }
+        self.sums.fill(0)
+        self.weight = 0
+        self.next += 1
+    }
+}
+
+// Makes a whole picture in memory smaller.
+shrink(o: Order, from: *u8, row: usize, size: usize): Vec[u8] {
+    var s = Shrinker.new(o, size)
+    for y in o.y..<o.y + o.h {
+        if s.wants(y) { trust "the picture has all rows" { s.add(y, from.offset(y * row)) } }
+    }
+    move s.made
+}
+
+// ---- The formats. Each one returns the pixels, or nothing if the file is
+// broken.
+
+jpeg(o: Order, from: *u8, size: usize): Vec[u8]? {
+    trust "the buffer is as large as the library was told" {
+        let j = new_jpeg()
+        var (width, height, parts, colors) = (0, 0, 0, 0)
+        if j.is_null() or read_header(j, from, u64(size), edit width, edit height, edit parts, edit colors) != 0 { return None }
+        if usize(width) != o.width or usize(height) != o.height { return None }
+        // The library can leave out details that would be lost anyway.
+        var by = 1usize
+        for n in [8usize, 4, 2] { if (o.w + n - 1) / n >= o.across and (o.h + n - 1) / n >= o.down { by = n; break } }
+        let (w, h) = ((o.width + by - 1) / by, (o.height + by - 1) / by)
+        let printed = colors == 3 or colors == 4
+        let bytes = if printed { 4usize } else { 3usize }
+        let pixels = memory(w * h * bytes)
+        if pixels.is_null() { return None }
+        // Damaged files still give a part of the picture. 0 is RGB, 11 is CMYK.
+        read_jpeg(j, from, u64(size), pixels, i32(w), i32(w * bytes), i32(h), if printed { 11 } else { 0 }, if by > 1 { 256 | 2048 } else { 0 })
+        if printed {
+            for i in 0..<w * h {
+                let at = pixels.offset(i * 4)
+                let k = u32(at.offset(3).read())
+                for c in 0usize..<3 { at.offset(c).write(u8(u32(at.offset(c).read()) * k / 255)) }
+                at.offset(3).write(255)
+            }
+        }
+        var part = o
+        part.x = (o.x / by).min(w - 1)
+        part.y = (o.y / by).min(h - 1)
+        part.w = ((o.w + by - 1) / by).min(w - part.x)
+        part.h = ((o.h + by - 1) / by).min(h - part.y)
+        Some(shrink(part, ptr_of(pixels), w * bytes, bytes))
+    }
+}
+
+ptr_of(p: *var u8): *u8 = p
+
+webp(o: Order, from: *u8, size: usize): Vec[u8]? {
+    // The settings are a large C record. These are the places in it that matter.
+    var config = [0u64; 32]
+    var made = Vec[u8].filled(0, len: o.across * o.down * 4)
+    let whole = o.w == o.width and o.h == o.height
+    trust "the record has 240 bytes, and the library writes no more than it was told" {
+        let c = ptr.of(edit config).cast[u8]()
+        let set = (at: usize, value: i32) => c.offset(at).cast[i32]().write(value)
+        if prepare_webp(c, 0x210) == 0 { return None }
+        set(40, 7) // red, green, blue and alpha, already multiplied
+        set(200, 1) // several threads
+        let (w, h) = if whole { (o.across, o.down) } else { (o.width, o.height) }
+        if whole {
+            set(188, 1)
+            set(192, i32(w))
+            set(196, i32(h))
+        }
+        let pixels = memory(w * h * 4)
+        if pixels.is_null() { return None }
+        set(52, 1)
+        c.offset(56).cast[usize]().write(pixels.address())
+        set(64, i32(w * 4))
+        c.offset(72).cast[usize]().write(w * h * 4)
+        if read_webp(from, size, c) != 0 { return None }
+        if whole {
+            for i in 0..<made.len { made[i] = pixels.offset(i).read() }
+            return Some(move made)
+        }
+        let cut = shrink(o, ptr_of(pixels), w * 4, 4)
+        Some(move cut)
+    }
+}
+
+big(from: *u8, at: usize): usize {
+    trust "whoever asks has checked the size" {
+        usize(from.offset(at).read()) << 24 | usize(from.offset(at + 1).read()) << 16 | usize(from.offset(at + 2).read()) << 8 | usize(from.offset(at + 3).read())
+    }
+}
+
+// PNG files say for each row how it was made from the one above and from the
+// points on the left. This undoes that.
+unfilter(kind: u8, row: *var u8, above: *u8, len: usize, size: usize) {
+    trust "both rows have `len` bytes" {
+        when kind {
+            1 -> { for i in size..<len { row.offset(i).write(row.offset(i).read().wrapping_add(row.offset(i.wrapping_sub(size)).read())) } }
+            2 -> { for i in 0..<len { row.offset(i).write(row.offset(i).read().wrapping_add(above.offset(i).read())) } }
+            3 -> {
+                for i in 0..<len {
+                    let left = if i >= size { u32(row.offset(i - size).read()) } else { 0 }
+                    row.offset(i).write(row.offset(i).read().wrapping_add(u8((left + u32(above.offset(i).read())) / 2)))
+                }
+            }
+            4 -> {
+                // Each color for itself: left, above, and above that on the left
+                for c in 0..<size {
+                    var (a, d): (i32, i32) = (0, 0)
+                    var i = c
+                    while i < len {
+                        let b = i32(above.offset(i).read())
+                        let pa = b.wrapping_sub(d)
+                        let pb = a.wrapping_sub(d)
+                        let pc = pa.wrapping_add(pb)
+                        let (x, y, z) = (if pa < 0 { 0i32.wrapping_sub(pa) } else { pa }, if pb < 0 { 0i32.wrapping_sub(pb) } else { pb }, if pc < 0 { 0i32.wrapping_sub(pc) } else { pc })
+                        let near = if x <= y and x <= z { a } else if y <= z { b } else { d }
+                        a = (i32(row.offset(i).read()).wrapping_add(near)) & 255
+                        row.offset(i).write(u8(a))
+                        d = b
+                        i = i.wrapping_add(size)
+                    }
+                }
+            }
+            else -> {}
+        }
+    }
+}
+
+png(o: Order, from: *u8, size: usize): Vec[u8]? {
+    trust "each place is checked against the size of the file" {
+        if size < 45 { return None }
+        let (depth, colors, woven) = (from.offset(24).read(), from.offset(25).read(), from.offset(28).read())
+        if depth != 8 or woven != 0 or big(from, 16) != o.width or big(from, 20) != o.height { return other_png(o, from, size) }
+        let bytes = when colors { 0 -> 1usize, 2 -> 3, 3 -> 1, 4 -> 2, 6 -> 4, else -> { return None } }
+
+        // The packed pixels may be in many parts.
+        var palette = Vec[u8].filled(255, len: 1024)
+        var (parts, packed) = (Vec[(usize, usize)].new(), 0usize)
+        var at = 8usize
+        while at + 12 <= size {
+            let (len, name) = (big(from, at), big(from, at + 4))
+            if len > size - at - 12 {
+                // The file was cut off.
+                if name == 0x49444154 { parts.push((at + 8, size - at - 8)); packed += size - at - 8 }
+                break
+            }
+            let data = at + 8
+            when name {
+                0x504C5445 -> { for i in 0..<(len / 3).min(256) { for c in 0usize..<3 { palette[i * 4 + c] = from.offset(data + i * 3 + c).read() } } }
+                0x74524E53 -> {
+                    // One color that is clear is rare; the slow way can do that.
+                    if colors != 3 { return other_png(o, from, size) }
+                    for i in 0..<len.min(256) { palette[i * 4 + 3] = from.offset(data + i).read() }
+                }
+                0x49444154 -> { parts.push((data, len)); packed += len }
+                0x49454E44 -> break
+                else -> {}
+            }
+            at = data + len + 4
+        }
+        if parts.is_empty() { return None }
+        var source = from.offset(parts[0].0)
+        if parts.len > 1 {
+            let whole = memory(packed)
+            if whole.is_null() { return None }
+            var n = 0usize
+            for (at, len) in parts { copy_memory(whole.offset(n), from.offset(at), len); n += len }
+            source = ptr_of(whole)
+        }
+        let line = o.width * bytes
+        // One empty row before the first one
+        let room = (line + 1) * o.height
+        let all = memory(room + line + 1)
+        if all.is_null() { return None }
+        let raw = all.offset(line + 1)
+        var made = 0usize
+        let result = unpack(new_unpacker(), source, packed, raw, room, edit made)
+        if result != 0 { return other_png(o, from, size) }
+
+        var s = Shrinker.new(o, if colors == 3 { 4 } else { bytes })
+        var wide = Vec[u8].filled(0, len: if colors == 3 { o.width * 4 } else { 0 })
+        for y in 0..<o.y + o.h {
+            let row = raw.offset(y * (line + 1) + 1)
+            let above = all.offset(y * (line + 1) + 1)
+            unfilter(raw.offset(y * (line + 1)).read(), row, ptr_of(above), line, bytes)
+            if not s.wants(y) { continue }
+            if colors == 3 {
+                for x in 0..<o.width {
+                    let c = usize(row.offset(x).read()) * 4
+                    for k in 0usize..<4 { wide[x * 4 + k] = palette[c + k] }
+                }
+                s.add(y, ptr_of(ptr.of(edit wide[0])))
+            } else { s.add(y, ptr_of(row)) }
+        }
+        Some(move s.made)
+    }
+}
+
+// Rare kinds of PNG files, with the usual library
+other_png(o: Order, from: *u8, size: usize): Vec[u8]? {
+    var image = [0u64; 13]
+    trust "the record has 104 bytes, and the picture has the size that it says" {
+        let i = ptr.of(edit image).cast[u8]()
+        i.offset(8).cast[u32]().write(1)
+        if start_png(i, from, size) == 0 { return None }
+        if usize(i.offset(12).cast[u32]().read()) != o.width or usize(i.offset(16).cast[u32]().read()) != o.height { return None }
+        i.offset(20).cast[u32]().write(3)
+        // Pictures with 16 bits are like all others if they don't say more.
+        i.offset(24).cast[u32]().write(i.offset(24).cast[u32]().read() | 4)
+        let pixels = memory(o.width * o.height * 4)
+        if pixels.is_null() { return None }
+        finish_png(i, null, pixels, i32(o.width * 4), null)
+        Some(shrink(o, ptr_of(pixels), o.width * 4, 4))
+    }
+}
+
+// The first picture of a GIF file
+gif(o: Order, from: *u8, size: usize): Vec[u8]? {
+    let byte = (i: usize) => if i < size { trust "it was just checked" { usize(from.offset(i).read()) } } else { 0usize }
+    let two = (i: usize) => byte(i) | byte(i + 1) << 8
+    var pixels = Vec[u8].filled(0, len: o.width * o.height * 4)
+    var at = 13usize
+    var colors = 13usize
+    if byte(10) & 128 != 0 { at += 3 << (byte(10) & 7) + 1 }
+    var clear = 256usize
+    while at < size {
+        when byte(at) {
+            0x21 -> {
+                if byte(at + 1) == 0xF9 and byte(at + 3) & 1 != 0 { clear = byte(at + 6) }
+                at += 2
+                while byte(at) != 0 { at += byte(at) + 1 }
+                at += 1
+            }
+            0x2C -> {
+                let (left, top, w, h, look) = (two(at + 1), two(at + 3), two(at + 5), two(at + 7), byte(at + 9))
+                at += 10
+                if look & 128 != 0 {
+                    colors = at
+                    at += 3 << (look & 7) + 1
+                }
+                let least = byte(at)
+                at += 1
+                if least < 2 or least > 8 or w == 0 { return None }
+                // LZW: each code is an earlier one and one more point.
+                var (before, last) = (Vec[u16].filled(0, len: 4096), Vec[u8].filled(0, len: 4096))
+                for i in 0..<1usize << least { last[i] = u8(i) }
+                let (fresh, end) = (1usize << least, (1usize << least) + 1)
+                var (count, wide, old, first) = (end + 1, least + 1, 4096usize, 0u8)
+                var (bits, have, left_in) = (0usize, 0usize, 0usize)
+                var stack = Vec[u8].new()
+                var n = 0usize
+                let total = w * h
+                while n < total {
+                    while have < wide {
+                        if left_in == 0 {
+                            left_in = byte(at)
+                            at += 1
+                            if left_in == 0 { break }
+                        }
+                        bits |= byte(at) << have
+                        at += 1
+                        left_in -= 1
+                        have += 8
+                    }
+                    if have < wide { break }
+                    let code = bits & (1 << wide) - 1
+                    bits = bits >> wide
+                    have -= wide
+                    if code == fresh {
+                        count = end + 1
+                        wide = least + 1
+                        old = 4096
+                        continue
+                    }
+                    if code == end or code > count { break }
+                    var c = code
+                    if code == count {
+                        if old == 4096 { break }
+                        stack.push(first)
+                        c = old
+                    }
+                    while c > end { stack.push(last[c]); c = usize(before[c]) }
+                    first = last[c]
+                    stack.push(first)
+                    if old != 4096 and count < 4096 {
+                        before[count] = u16(old)
+                        last[count] = first
+                        count += 1
+                        if count == 1 << wide and wide < 12 { wide += 1 }
+                    }
+                    old = code
+                    while stack.pop() is Some(p) {
+                        if n >= total { break }
+                        var y = n / w
+                        if look & 64 != 0 { y = woven_row(y, h) }
+                        let (x, y) = (left + n % w, top + y)
+                        n += 1
+                        if x >= o.width or y >= o.height or usize(p) == clear { continue }
+                        let to = (y * o.width + x) * 4
+                        for k in 0usize..<3 { pixels[to + k] = u8(byte(colors + usize(p) * 3 + k)) }
+                        pixels[to + 3] = 255
+                    }
+                }
+                break
+            }
+            else -> break
+        }
+    }
+    trust "the picture has the size that it was made with" { Some(shrink(o, ptr_of(ptr.of(edit pixels[0])), o.width * 4, 4)) }
+}
+
+// Woven pictures have every eighth row first, then those between.
+woven_row(n: usize, h: usize): usize {
+    var n = n
+    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+        let count = if h > start { (h - start + step - 1) / step } else { 0 }
+        if n < count { return start + n * step }
+        n -= count
+    }
+    h
+}
+
+const VtColors: [u32; 16] = [
+    0x000000, 0x3333CC, 0xCC2121, 0x33CC33, 0xCC33CC, 0x33CCCC, 0xCCCC33, 0x878787,
+    0x424242, 0x545499, 0x994242, 0x549954, 0x995499, 0x549999, 0x999954, 0xCCCCCC
+]
+
+// Sixels: each letter is six points above each other.
+sixel(o: Order, from: *u8, size: usize): Vec[u8]? {
+    var pixels = Vec[u8].filled(0, len: o.width * o.height * 4)
+    var palette = Vec[u32].filled(0, len: 1024)
+    for i in 0usize..<16 { palette[i] = VtColors[i] }
+    var (x, y, color, i) = (0usize, 0usize, 0usize, 0usize)
+    let byte = (i: usize) => if i < size { trust "it was just checked" { from.offset(i).read() } } else { 0u8 }
+    var numbers = [0usize; 8]
+    while i < size {
+        let b = byte(i)
+        i += 1
+        var again = 1usize
+        var letter = b
+        if b == b'!' or b == b'#' or b == b'"' {
+            var count = 0usize
+            numbers = [0; 8]
+            repeat {
+                let d = byte(i)
+                if d >= b'0' and d <= b'9' { if count < 8 { numbers[count] = (numbers[count] * 10 + usize(d - b'0')).min(1_000_000) } } else if d == b';' { count += 1 } else { break }
+                i += 1
+            }
+            if b == b'#' {
+                color = numbers[0] % 1024
+                if count >= 4 {
+                    let part = (n: usize) => u32(numbers[n].min(100) * 255 / 100)
+                    palette[color] = if numbers[1] == 1 { from_hue(numbers[2], numbers[3], numbers[4]) } else { part(2) << 16 | part(3) << 8 | part(4) }
+                }
+                continue
+            }
+            if b == b'"' { continue }
+            again = numbers[0].max(1)
+            letter = byte(i)
+            i += 1
+        }
+        if letter == b'$' { x = 0 } else if letter == b'-' {
+            x = 0
+            y += 6
+        } else if letter >= 63 and letter <= 126 {
+            let bits = letter - 63
+            let c = palette[color]
+            for k in 0usize..<6 {
+                if bits >> u32(k) & 1 == 0 or y + k >= o.height { continue }
+                for p in x..<(x + again).min(o.width) {
+                    let to = ((y + k) * o.width + p) * 4
+                    pixels[to] = u8((c >> 16) & 255)
+                    pixels[to + 1] = u8((c >> 8) & 255)
+                    pixels[to + 2] = u8(c & 255)
+                    pixels[to + 3] = 255
+                }
+            }
+            x += again
+        }
+    }
+    trust "the picture has the size that it was made with" { Some(shrink(o, ptr_of(ptr.of(edit pixels[0])), o.width * 4, 4)) }
+}
+
+// Hue, lightness and saturation; blue is at 0 degrees.
+from_hue(h: usize, l: usize, s: usize): u32 {
+    let (l, s) = (f32(l.min(100)) / 100.0, f32(s.min(100)) / 100.0)
+    let h = f32((h + 240) % 360) / 60.0
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let m = l - c / 2.0
+    let x = c * (1.0 - (h - (h / 2.0).floor() * 2.0 - 1.0).abs())
+    let (r, g, b) = if h < 1.0 { (c, x, 0.0f32) } else if h < 2.0 { (x, c, 0.0f32) } else if h < 3.0 { (0.0f32, c, x) } else if h < 4.0 { (0.0f32, x, c) } else if h < 5.0 { (x, 0.0f32, c) } else { (c, 0.0f32, x) }
+    let part = (v: f32) => u32(((v + m) * 255.0 + 0.5).max(0.0).min(255.0))
+    part(r) << 16 | part(g) << 8 | part(b)
+}
+
+// Pixels without any format, maybe packed
+raw(o: Order, from: *u8, size: usize): Vec[u8]? {
+    let bytes = if o.kind == Rgb or o.kind == RgbPacked { 3usize } else { 4usize }
+    let need = o.width * o.height * bytes
+    trust "there are at least as many bytes as the picture needs" {
+        if o.kind == Rgb or o.kind == Rgba { return if size < need { None } else { Some(shrink(o, from, o.width * bytes, bytes)) } }
+        let all = memory(need)
+        var made = 0usize
+        if all.is_null() or unpack(new_unpacker(), from, size, all, need, edit made) != 0 { return None }
+        Some(shrink(o, ptr_of(all), o.width * bytes, bytes))
+    }
+}
+
+// Turns a picture as its camera was held.
+turn(pixels: [u8], w: usize, h: usize, how: u32): Vec[u8] {
+    let (across, down) = if how >= 5 { (h, w) } else { (w, h) }
+    var made = Vec[u8].filled(0, len: pixels.len)
+    for y in 0..<down {
+        for x in 0..<across {
+            let (u, v) = when how {
+                2 -> (w - 1 - x, y)
+                3 -> (w - 1 - x, h - 1 - y)
+                4 -> (x, h - 1 - y)
+                5 -> (y, x)
+                6 -> (y, h - 1 - x)
+                7 -> (w - 1 - y, h - 1 - x)
+                8 -> (w - 1 - y, x)
+                else -> (x, y)
+            }
+            for c in 0usize..<4 { made[(y * across + x) * 4 + c] = pixels[(v * w + u) * 4 + c] }
+        }
+    }
+    made
+}
+
+// The second process: reads the picture, and writes the pixels. Returns
+// whether that worked.
+export run(o: Order): bool {
+    var o = o
+    if o.width == 0 or o.height == 0 or o.across == 0 or o.down == 0 { return false }
+    if o.width > 100_000 or o.height > 100_000 or o.width * o.height > MostPoints or o.across > 16384 or o.down > 16384 { return false }
+    if o.w == 0 or o.x + o.w > o.width or o.h == 0 or o.y + o.h > o.height {
+        o.x = 0
+        o.y = 0
+        o.w = o.width
+        o.h = o.height
+    }
+    trust "the file stays as it is, and every reader checks its size" {
+        // Not more than 30 seconds, whatever the file says
+        limit(0, [30u64, 30])
+        let size = seek(0, 0, 2)
+        if size <= 0 { return false }
+        let size = usize(size)
+        let from = map_memory(null, size, 1, 2, 0, 0)
+        if from.address() == usize.MAX { return false }
+        let turned = o.turned > 1 and o.turned <= 8
+        if turned {
+            // The size is meant for the turned picture.
+            o.x = 0
+            o.y = 0
+            o.w = o.width
+            o.h = o.height
+            if o.turned >= 5 { (o.across, o.down) = (o.down, o.across) }
+        }
+        let from = ptr_of(from)
+        let made = when o.kind {
+            Png -> png(o, from, size)
+            Jpeg -> jpeg(o, from, size)
+            Webp -> webp(o, from, size)
+            Gif -> gif(o, from, size)
+            Sixel -> sixel(o, from, size)
+            else -> raw(o, from, size)
+        }
+        let Some(pixels) = move made else { return false }
+        var pixels = if turned { turn(pixels, o.across, o.down, o.turned) } else { move pixels }
+        var done = 0usize
+        while done < pixels.len {
+            let n = write_from(1, ptr_of(ptr.of(edit pixels[done])), pixels.len - done)
+            if n <= 0 { return false }
+            done += usize(n)
+        }
+        true
+    }
+}

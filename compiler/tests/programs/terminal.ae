@@ -1,0 +1,200 @@
+// What the terminal in apps/terminal makes of what programs write
+import terminal.grid
+import terminal.{art, pictures, screen}
+import terminal.screen.Screen
+import terminal.search.Search
+
+new(wide: usize, high: usize): Screen = Screen.new(wide, high, 100, Vec[u32].filled(0x808080, len: 259))
+
+show(name: str, s: Screen) {
+    print("{name}: cursor {s.grid.x} {s.grid.y}{if s.grid.late { " late" } else { "" }}")
+    for n in s.first_row()..<s.end_row() {
+        let text = s.row_text(n, 0, s.wide)
+        if n < s.gone or not text.is_empty() { print("  {if n < s.gone { "old " } else { "" }}{text}{if s.row(n).wrapped { "\\" } else { "" }}") }
+    }
+}
+
+after(name: str, text: str): Screen {
+    var s = new(10, 4)
+    s.feed(text.bytes())
+    show(name, s)
+    s
+}
+
+// All text, with wrapped rows put together again
+all_text(s: Screen): String {
+    var text = String.new()
+    for n in s.first_row()..<s.end_row() {
+        let part = s.row_text(n, 0, s.wide)
+        if s.row(n).wrapped { text.push_str(part) } else { text.push_str(part.trim_end()); text.push('\n') }
+    }
+    String.from(text.trim_end())
+}
+
+replies(name: str, text: str) {
+    var s = new(10, 4)
+    s.feed(text.bytes())
+    print("{name}: {String.from_utf8_lossy(s.replies):?}")
+}
+
+main() {
+    after("wraps", "0123456789ab\r\n")
+    after("full row", "0123456789")
+    after("nothing behind the last letter", "0123456789\x1b[K\x1b[Px")
+    after("history", "1\r\n2\r\n3\r\n4\r\n5\r\n6")
+    after("moves", "\x1b[3;5Hx\x1b[Ay\x1b[2Dz\x1b[1Gw\x1b[10Bv")
+    after("erases", "aaaa\r\nbbbb\r\ncccc\r\ndddd\x1b[2;3H\x1b[K\x1b[3;3H\x1b[1K\x1b[4;1H\x1b[2X")
+    after("cells", "abcdef\x1b[3G\x1b[2@\x1b[1G\x1b[P")
+    after("rows", "1\r\n2\r\n3\r\n4\x1b[2H\x1b[L\x1b[4H\x1b[M")
+    after("region", "1\r\n2\r\n3\r\n4\x1b[2;3r\x1b[3H\nx\x1b[r")
+    after("wide", "漢字漢字漢字")
+    after("half of a wide one", "漢字\x1b[2Gx")
+    after("joined", "e\u{301} \u{1F44D}\u{1F3FD} \u{1F1EE}\u{1F1F3}|")
+    after("boxes", "\x1b(0lqk\x1b(B lqk")
+    after("tabs", "a\tb\r\x1b[2Ic")
+    after("split code", "a\x1b[3\x18b\x1b[2;2Hc")
+    var broken = new(10, 4)
+    broken.feed([0xE6u8, 0xBC, 0xA2, 0xFF, 97, 0xE6, 98])
+    show("broken characters", broken)
+
+    // Programs for the whole screen leave the old text as it was.
+    var s = after("whole screen", "shell\r\n$ \x1b[?1049h\x1b[2 q\x1b[Hvim")
+    s.feed("\x1b[?1049l".bytes())
+    show("afterwards", s)
+    print("cursor {s.cursor_look}")
+
+    var looks = new(20, 2)
+    looks.feed("\x1b[1;38;5;9;48:2::1:2:3ma\x1b[22;4:3;58;5;1mb\x1b[0mc\x1b[97md\x1b]8;;http://x\x1b\\e".bytes())
+    for x in 0usize..<5 {
+        let c = looks.grid.rows[0].cells[x]
+        let extra = looks.extras[usize(c.look >> grid.ExtraShift)]
+        print("{x}: {c.ink} {c.paper} {c.look & 0xFFFF} {extra.color} {looks.links[extra.link]}")
+    }
+
+    replies("cursor", "ab\x1b[6n")
+    replies("device", "\x1b[c")
+    replies("mode", "\x1b[?25$p\x1b[?2026$p\x1b[?77$p")
+    replies("colors", "\x1b]11;?\x07\x1b]4;1;rgb:ff/00/80\x1b\\\x1b]4;1;?\x1b\\")
+    replies("keys", "\x1b[?u\x1b[>1u\x1b[?u\x1b[<u\x1b[?u")
+
+    var t = new(10, 4)
+    t.feed("\x1b]2;a title\x07\x1b]7;file://pc/home/me\x1b\\\x1b]52;c;aGkgdGhlcmU=\x07".bytes())
+    print("{t.title} {t.folder} {t.copied:?}")
+
+    // Another size wraps the lines again, and loses nothing.
+    var r = Screen.new(20, 5, 5000, Vec[u32].filled(0, len: 259))
+    var wanted = String.new()
+    for i in 0..<14 {
+        let line: String = "{i}: {"漢字 and words, ".repeat(usize(i) % 5)}end"
+        wanted.push_str(line)
+        wanted.push('\n')
+        r.feed(line.bytes())
+        r.feed("\r\n".bytes())
+    }
+    r.feed("$ prompt".bytes())
+    wanted.push_str("$ prompt")
+    var good = true
+    for (wide, high) in [(7usize, 5usize), (33, 3), (2, 9), (80, 40), (11, 1), (20, 5), (19, 6)] {
+        r.resize(wide, high)
+        good = good and all_text(r) == wanted
+    }
+    r.feed("!".bytes())
+    print("resized {good} {all_text(r).ends_with("$ prompt!")}")
+
+    find_all()
+    show_pictures()
+}
+
+find_all() {
+    var s = new(10, 3)
+    s.feed("one Two\r\nlong words wrap around\r\ntwo e\u{301}t\r\n$ ".bytes())
+    for text in ["two", "Two", "ds wrap", "e\u{301}", "o", "none", ""] {
+        var f = Search.new()
+        f.start(text, s)
+        while not f.go_on(s, () => true) { }
+        var found = String.new()
+        for i in 0..<f.count() {
+            let one = f.get(i)
+            found.push_str(" {one.from.row}:{one.from.x}-{one.to.row}:{one.to.x}")
+        }
+        print("find {text:?}:{found}")
+    }
+}
+
+// The cells of pictures are shown as letters: a for the first placement.
+map(name: str, s: Screen) {
+    print("{name}: cursor {s.grid.x} {s.grid.y}, {s.pictures.len} pictures, {s.placements.len} placements")
+    for n in s.first_row()..<s.end_row() {
+        var text = String.new()
+        for c in s.row(n).cells {
+            if c.char == grid.Picture { text.push(char(96 + c.ink)); text.push_str("{c.paper >> 16}{c.paper & 0xFFFF}") } else { text.push(if c.char == 0 { '.' } else { screen_char(c.char) }) }
+        }
+        print("  {text}{if s.row(n).wrapped { "\\" } else { "" }}")
+    }
+}
+screen_char(c: u32): char = if c < 127 { screen.char_of(c) } else { '?' }
+
+send_to(edit s: Screen, text: str) { s.feed(text.bytes()) }
+
+with_pictures(text: str): Screen {
+    var s = new(8, 4)
+    s.shows_pictures = true
+    s.feed(text.bytes())
+    s
+}
+
+show_pictures() {
+    // Two points wide and one high: "/w8AAP8A" are a red and a green one.
+    let send = "f=24,s=2,v=1;/wAAAP8A"
+    var s = with_pictures("ab\x1b_Ga=T,c=3,r=2,i=7,{send}\x1b\\cd")
+    map("a picture", s)
+    print("{String.from_utf8_lossy(s.replies):?}")
+    s.feed("\r\nx\r\ny\r\nz".bytes())
+    map("scrolled", s)
+    s.resize(4, 4)
+    map("narrow", s)
+    s.resize(8, 4)
+    map("wide again", s)
+    s.feed("\x1b_Ga=d,d=I,i=7\x1b\\".bytes())
+    map("deleted", s)
+
+    s = with_pictures("\x1b[3;7H\x1b_Ga=T,c=4,r=3,C=1,{send}\x1b\\!")
+    map("the cursor stays", s)
+    s = with_pictures("\x1b_Ga=T,c=2,r=1,i=1,m=1,f=24,s=2,v=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\\x1b_Ga=p,i=1,c=1,r=1;\x1b\\")
+    map("in parts, and shown twice", s)
+    send_to(edit s, "\x1b[H\x1b_Ga=T,c=2,r=1,i=1,{send}\x1b\\")
+    s.tidy()
+    map("replaced", s)
+    s.feed("\x1b[2J".bytes())
+    s.tidy()
+    map("erased", s)
+    s = with_pictures("\x1bP0;1q\"1;1;16;32#0;2;0;0;0#0~~\x1b\\x")
+    map("sixel", s)
+    s = with_pictures("\x1b_Gi=3,s=9,v=9,f=24;AAAA\x1b\\\x1b_Gi=4,a=p\x1b\\\x1b_Gi=5,f=100;AAAA\x1b\\\x1b_G\x1b\\\x1b_G;;=,\x1b\\\x1b]1337;File=:\x07\x1b]1337;File=inline=1:QUJD\x07")
+    // Programs can't write the cell of a picture themselves.
+    s.feed([0xF4u8, 0x90, 0x80, 0x80])
+    map("mistakes", s)
+    print("{String.from_utf8_lossy(s.replies):?}")
+    var off = new(8, 4)
+    send_to(edit off, "\x1b_Ga=T,c=2,r=1,i=1,{send}\x1b\\\x1b[c")
+    map("switched off", off)
+
+    print("{pictures.sixel_size("#1~~$!5~-~".bytes()):?} {pictures.look_at("GIF89a\x05\x00\x03\x00...".bytes()):?}")
+    var bytes = Vec[u8].new()
+    pictures.from_base64("aGVs\nbG8=".bytes(), edit bytes)
+    print("{String.from_utf8_lossy(bytes)}")
+
+    // Bright on the right, dark on the left, and then the other way round
+    var pixels = Vec[u8].new()
+    for _ in 0usize..<art.Down {
+        for x in 0usize..<art.Across * 4 {
+            let v = if x < 4 or x >= 10 { 0u8 } else { 250 }
+            pixels.extend_from([v, v, v, 255])
+        }
+    }
+    for paper in [0u32, 0xFFFFFF] {
+        var text = String.new()
+        for c in art.draw(pixels, 4, 1, paper) { text.push(screen_char(c.char)) }
+        print("art {text:?}")
+    }
+}

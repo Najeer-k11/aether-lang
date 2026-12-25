@@ -1,0 +1,271 @@
+// Runs a program in a terminal of its own, a "pseudoterminal": what the
+// program writes can be read here, and what is written here is its input.
+import core.ptr
+import std.{env, fs}
+
+@repr(C)
+type Area { rows: u16, columns: u16, across: u16, down: u16 }
+
+extern "c" {
+    open_terminal(flags: i32): i32 = "posix_openpt"
+    allow(file: i32): i32 = "grantpt"
+    unlock(file: i32): i32 = "unlockpt"
+    name_of(file: i32, edit name: [u8], size: usize): i32 = "ptsname_r"
+    set_area(file: i32, what: u64, edit area: Area): i32 = "ioctl"
+    read_bytes(file: i32, edit to: [u8], size: usize): i64 = "read"
+    write_bytes(file: i32, from: [u8], size: usize): i64 = "write"
+    close_file(file: i32): i32 = "close"
+    set_variable(name: str, value: str, again: i32): i32 = "setenv"
+    forget_variable(name: str): i32 = "unsetenv"
+    own_text(text: str): *var u8 = "strdup"
+    find_symbol(library: *var u8, name: str): *var *var u8 = "dlsym"
+    may_use(name: str, how: i32): i32 = "access"
+    wait_for(child: i32, edit status: i32, options: i32): i32 = "waitpid"
+    wait_for_files(edit file: Waiting, count: u64, milliseconds: i32): i32 = "poll"
+
+    start_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_init"
+    stop_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_destroy"
+    free_text(text: *var u8) = "free"
+    stop(child: i32, signal: i32): i32 = "kill"
+    then_open(edit a: [u64], to: i32, name: *u8, flags: i32, mode: u32): i32 = "posix_spawn_file_actions_addopen"
+    then_copy(edit a: [u64], from: i32, to: i32): i32 = "posix_spawn_file_actions_adddup2"
+    then_go(edit a: [u64], folder: *var u8): i32 = "posix_spawn_file_actions_addchdir_np"
+    make_pipe(edit ends: [i32], how: i32): i32 = "pipe2"
+    front_group(file: i32): i32 = "tcgetpgrp"
+    target_of(link: str, edit to: [u8], size: usize): i64 = "readlink"
+    then_close(edit a: [u64], from: i32): i32 = "posix_spawn_file_actions_addclosefrom_np"
+    start_rules(edit a: [u64]): i32 = "posix_spawnattr_init"
+    set_rules(edit a: [u64], flags: i16): i32 = "posix_spawnattr_setflags"
+    set_normal(edit a: [u64], signals: [u64]): i32 = "posix_spawnattr_setsigdefault"
+    set_blocked(edit a: [u64], signals: [u64]): i32 = "posix_spawnattr_setsigmask"
+    spawn_program(
+        edit child: i32, program: str, actions: [u64], rules: [u64], arguments: [*var u8], environment: *var u8
+    ): i32 = "posix_spawnp"
+}
+
+@repr(C)
+type Waiting { file: i32, wanted: i16, happened: i16 }
+
+const ReadWrite: i32 = 0x2
+const NotOurs: i32 = 0x100
+const NoWaiting: i32 = 0x800
+const CloseLater: i32 = 0x80000
+const SetSize: u64 = 0x5414
+
+// A second process of the terminal itself, for work that takes long. `done` can
+// be read when it has ended.
+export type Helper { child: i32, export done: i32, ended: bool }
+Helper can Drop {
+    drop(move self) {
+        var status = 0
+        trust "the file is open" {
+            close_file(self.done)
+            if not self.ended {
+                stop(self.child, 9)
+                wait_for(self.child, edit status, 0)
+            }
+        }
+    }
+}
+
+Helper has {
+    export is_done(self): bool {
+        var w = Waiting(self.done, 1, 0)
+        trust "there is one file" { wait_for_files(edit w, 1, 0) > 0 }
+    }
+    // Returns whether all went well.
+    export end(edit self): bool {
+        var status = 0
+        self.ended = true
+        trust "the process exists until this has asked for its end" { wait_for(self.child, edit status, 0) > 0 and status == 0 }
+    }
+}
+
+// Runs this program again with an order. It reads one file and writes another.
+export start_helper(order: str, arguments: [String], input: i32, output: i32): Helper? {
+    trust "every list is as long as the C function expects, and lives until it returns" {
+        var ends = [0i32; 2]
+        if make_pipe(edit ends, 0x80000) != 0 { return None }
+        var actions = [0u64; 32]
+        start_actions(edit actions)
+        // The numbers 0 to 3 may be in use for something else until they are set.
+        then_copy(edit actions, input, 100)
+        then_copy(edit actions, output, 101)
+        then_copy(edit actions, ends[1], 102)
+        then_copy(edit actions, 100, 0)
+        then_copy(edit actions, 101, 1)
+        then_copy(edit actions, 102, 3)
+        then_close(edit actions, 4)
+        var rules = [0u64; 64]
+        start_rules(edit rules)
+        var list = Vec[*var u8].new()
+        list.push(own_text("aether-terminal"))
+        list.push(own_text(order))
+        for a in arguments { list.push(own_text(a)) }
+        list.push(null)
+        let environment = find_symbol(null, "environ")
+        var child = 0
+        let result = if environment.is_null() { 1 } else { spawn_program(edit child, "/proc/self/exe", actions, rules, list, environment.read()) }
+        for text in list { free_text(text) }
+        stop_actions(edit actions)
+        close_file(ends[1])
+        if result != 0 {
+            close_file(ends[0])
+            return None
+        }
+        Some(Helper(child, ends[0], false))
+    }
+}
+
+export type Shell { export file: i32, child: i32, waiting: Vec[u8], buffer: Vec[u8], export ended: bool }
+
+// Sets a variable for the programs that are started later.
+export set_env(name: str, value: str) { trust "there are no other threads yet" { set_variable(name, value, 1) } }
+export unset_env(name: str) { trust "there are no other threads yet" { forget_variable(name) } }
+
+// Starts a program in a folder, or in the current one if that is empty.
+// Returns nothing if that isn't possible.
+export start(program: str, arguments: [String], folder: str, columns: usize, rows: usize): Shell? {
+    trust "every list is as long as the C function expects, and lives until it returns" {
+        let file = open_terminal(ReadWrite | NotOurs | NoWaiting | CloseLater)
+        if file < 0 { return None }
+        var name = [0u8; 128]
+        if allow(file) != 0 or unlock(file) != 0 or name_of(file, edit name, 128) != 0 { return None }
+
+        // The program opens the terminal as its input, so that it belongs to
+        // it, and has no other files.
+        var actions = [0u64; 32]
+        start_actions(edit actions)
+        then_open(edit actions, 0, ptr.of(edit name).cast[u8](), ReadWrite, 0)
+        then_copy(edit actions, 0, 1)
+        then_copy(edit actions, 0, 2)
+        then_close(edit actions, 3)
+        if not folder.is_empty() and can_open(folder) { then_go(edit actions, own_text(folder)) }
+
+        // It starts a new session, and signals work as usual.
+        var rules = [0u64; 64]
+        start_rules(edit rules)
+        set_rules(edit rules, 0x80 | 0x08 | 0x04)
+        var signals = [0u64; 16]
+        set_blocked(edit rules, signals)
+        signals[0] = 0x7FFFFFFF
+        set_normal(edit rules, signals)
+
+        var list = Vec[*var u8].new()
+        for a in arguments { list.push(own_text(a)) }
+        list.push(null)
+        let environment = find_symbol(null, "environ")
+        if environment.is_null() { return None }
+
+        var shell = Shell(file, 0, Vec[u8].new(), Vec[u8].filled(0, len: 65536), false)
+        shell.resize(columns, rows, 0.0, 0.0)
+        var child = 0
+        if spawn_program(edit child, program, actions, rules, list, environment.read()) != 0 {
+            close_file(file)
+            return None
+        }
+        shell.child = child
+        Some(move shell)
+    }
+}
+
+// Whether a folder exists and may be used
+can_open(folder: str): bool { trust "this only asks" { may_use(folder, 1) == 0 } }
+
+// The end of a path, or ~ for the home folder
+short(path: str): String {
+    if env.get("HOME") is Some(home) and path == home { return String.from("~") }
+    var last = path
+    for part in path.split('/') { if not part.is_empty() { last = part } }
+    String.from(last)
+}
+
+Shell has {
+    // The program that has the terminal now: the shell, or one that it runs
+    in_front(self): i32 {
+        trust "the file is open" {
+            let group = front_group(self.file)
+            if group > 0 { group } else { self.child }
+        }
+    }
+
+    // Whether the shell runs another program
+    export is_busy(self): bool = self.in_front() != self.child
+
+    // The folder in which that program is
+    export folder(self): String {
+        var place = [0u8; 4096]
+        trust "the list is as long as it says" {
+            let n = target_of("/proc/{self.in_front()}/cwd", edit place, 4096)
+            if n <= 0 { String.new() } else { String.from_utf8_lossy(place[0..<usize(n)]) }
+        }
+    }
+
+    // What runs here: the name of the program, or the folder if it is the shell
+    export name(self): String {
+        let now = self.in_front()
+        if now == self.child { return short(self.folder()) }
+        let name = fs.read_text("/proc/{now}/comm") else String.new()
+        String.from(name.trim())
+    }
+
+    // `across` and `down` are the size in pixels, or 0.
+    export resize(self, columns: usize, rows: usize, across: f32, down: f32) {
+        var area = Area(u16(rows.min(60000)), u16(columns.min(60000)), u16(across.max(0.0).min(60000.0)), u16(down.max(0.0).min(60000.0)))
+        trust "the file is open" { set_area(self.file, SetSize, edit area) }
+    }
+
+    // Reads what is there, without waiting. `use` gets it.
+    export read(edit self, use: ([u8]) -> ()): bool {
+        trust "the buffer is as large as it says" {
+            let n = read_bytes(self.file, edit self.buffer, self.buffer.len)
+            if n > 0 {
+                use(self.buffer[0..<usize(n)])
+                return true
+            }
+            // Nothing is there yet, or the program has ended.
+            if n == 0 or not self.is_open() { self.ended = true }
+            false
+        }
+    }
+
+    is_open(self): bool {
+        var w = Waiting(self.file, 1, 0)
+        trust "there is one file" { wait_for_files(edit w, 1, 0) }
+        w.happened & 0x10 == 0 or w.happened & 1 != 0
+    }
+
+    // Waits a moment for an answer. Returns whether there is one.
+    export wait(self, milliseconds: i32): bool {
+        var w = Waiting(self.file, 1, 0)
+        trust "there is one file" { wait_for_files(edit w, 1, milliseconds) > 0 }
+    }
+
+    export send(edit self, bytes: [u8]) { self.waiting.extend_from(bytes) }
+
+    // Writes as much as the program takes now. Returns whether some is left.
+    export flush(edit self): bool {
+        trust "the list is as long as it says" {
+            var done = 0usize
+            while done < self.waiting.len {
+                let n = write_bytes(self.file, self.waiting[done..<self.waiting.len], self.waiting.len - done)
+                if n <= 0 { break }
+                done += usize(n)
+            }
+            if done == self.waiting.len { self.waiting.clear() } else if done > 0 {
+                self.waiting = Vec[u8].from(self.waiting[done..<self.waiting.len])
+            }
+        }
+        self.waiting.len > 0
+    }
+
+    // Closes the terminal, which tells the program to end.
+    export close(self): i32 {
+        var status = 0
+        trust "the file is open" {
+            close_file(self.file)
+            wait_for(self.child, edit status, 1)
+        }
+        status
+    }
+}

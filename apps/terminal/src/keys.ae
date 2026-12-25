@@ -1,0 +1,125 @@
+// Which bytes a program gets for keys and the mouse, as xterm sends them
+import std.ui.{Key, KeyPress}
+import terminal.screen.{Screen, Mouse}
+
+put(edit to: Vec[u8], text: str) { to.extend_from(text.bytes()) }
+
+// What the letter becomes together with Ctrl
+control_byte(c: char): u8? {
+    when c {
+        'a'..='z' -> Some(u8(u32(c) - 96))
+        '@' | '2' | ' ' -> Some(0)
+        '[' | '3' -> Some(27)
+        '\\' | '4' -> Some(28)
+        ']' | '5' -> Some(29)
+        '^' | '6' -> Some(30)
+        '_' | '7' | '/' | '-' -> Some(31)
+        '8' | '?' -> Some(127)
+        else -> None
+    }
+}
+
+// ESC [ A, or ESC O A for programs that asked for it
+named(edit to: Vec[u8], code: str, held: i32, short: bool) {
+    if held > 1 { put(edit to, "\x1b[1;{held}{code}") } else if short { put(edit to, "\x1bO{code}") } else { put(edit to, "\x1b[{code}") }
+}
+numbered(edit to: Vec[u8], n: i32, held: i32) {
+    if held > 1 { put(edit to, "\x1b[{n};{held}~") } else { put(edit to, "\x1b[{n}~") }
+}
+
+// Keys that are the same as a letter with Ctrl, unless the program wants to
+// know the difference
+plain(edit to: Vec[u8], code: i32, usual: str, held: i32, apart: bool) {
+    if apart and held > 1 { put(edit to, "\x1b[{code};{held}u"); return }
+    if (held - 1) & 2 != 0 { put(edit to, "\x1b") }
+    put(edit to, usual)
+}
+
+// Adds what a key sends. `typed` is the text that it makes, if any.
+export key_bytes(edit to: Vec[u8], key: KeyPress?, typed: str, s: Screen) {
+    let Some(k) = key else {
+        put(edit to, typed)
+        return
+    }
+    // The number for held keys: 1, and more for Shift, Alt and Ctrl
+    let held = 1 + (if k.shift { 1 } else { 0 }) + (if k.alt { 2 } else { 0 }) + (if k.ctrl { 4 } else { 0 })
+    let apart = s.keys & 1 != 0
+    when k.key {
+        Up -> named(edit to, "A", held, s.cursor_keys)
+        Down -> named(edit to, "B", held, s.cursor_keys)
+        Right -> named(edit to, "C", held, s.cursor_keys)
+        Left -> named(edit to, "D", held, s.cursor_keys)
+        Home -> named(edit to, "H", held, s.cursor_keys)
+        End -> named(edit to, "F", held, s.cursor_keys)
+        Insert -> numbered(edit to, 2, held)
+        Delete -> numbered(edit to, 3, held)
+        PageUp -> numbered(edit to, 5, held)
+        PageDown -> numbered(edit to, 6, held)
+        F(1) -> named(edit to, "P", held, true)
+        F(2) -> named(edit to, "Q", held, true)
+        F(3) -> { if apart { numbered(edit to, 13, held) } else { named(edit to, "R", held, true) } }
+        F(4) -> named(edit to, "S", held, true)
+        F(n) -> numbered(edit to, when n {
+            5 -> 15, 6 -> 17, 7 -> 18, 8 -> 19, 9 -> 20, 10 -> 21, 11 -> 23, 12 -> 24
+            13 -> 25, 14 -> 26, 15 -> 28, 16 -> 29, 17 -> 31, 18 -> 32, 19 -> 33, else -> 34
+        }, held)
+        Enter -> plain(edit to, 13, "\r", held, apart)
+        Escape -> { if apart and held == 1 { put(edit to, "\x1b[27u") } else { plain(edit to, 27, "\x1b", held, apart) } }
+        Backspace -> plain(edit to, 127, if k.ctrl { "\x08" } else { "\x7f" }, held, apart)
+        Tab -> { if held == 2 { put(edit to, "\x1b[Z") } else { plain(edit to, 9, "\t", held, apart) } }
+        Space -> {
+            if k.ctrl or k.alt { plain(edit to, 32, if k.ctrl { "\0" } else { " " }, held, apart) } else {
+                put(edit to, if typed.is_empty() { " " } else { typed })
+            }
+        }
+        Letter(c) -> {
+            // Without Ctrl and Alt, the text says it all.
+            if not k.ctrl and not k.alt { put(edit to, typed); return }
+            // Some signs need Alt on some keyboards.
+            if k.alt and not k.ctrl and not typed.is_empty() and not apart {
+                put(edit to, "\x1b")
+                put(edit to, typed)
+                return
+            }
+            if apart { put(edit to, "\x1b[{u32(c)};{held}u"); return }
+            if k.alt { put(edit to, "\x1b") }
+            if k.ctrl and control_byte(c) is Some(b) { to.push(b); return }
+            var text = String.new()
+            text.push(c)
+            if k.shift { text = text.to_uppercase() }
+            put(edit to, text)
+        }
+        Unknown(_) -> put(edit to, typed)
+    }
+}
+
+// Adds what an action of the mouse sends. `button` is 0 to 2 for the buttons,
+// 3 for none, and 64 and 65 for the wheel. The cells count from 0.
+export mouse_bytes(edit to: Vec[u8], button: u32, x: usize, y: usize, down: bool, moved: bool, held: u32, s: Screen) {
+    let code = button + held + (if moved { 32 } else { 0 })
+    if s.exact_mouse {
+        put(edit to, "\x1b[<{code};{x + 1};{y + 1}{if down { "M" } else { "m" }}")
+        return
+    }
+    // The old way has one byte for each number, and can't say which button
+    // was released.
+    if x > 222 or y > 222 { return }
+    put(edit to, "\x1b[M")
+    to.push(u8(32 + (if down { code } else { 3 + held })))
+    to.push(u8(33 + x))
+    to.push(u8(33 + y))
+}
+
+// Adds a text from the clipboard. Programs that know about it can tell it from
+// typing, and nothing in it can be taken for the end of the text.
+export paste_bytes(edit to: Vec[u8], text: str, s: Screen) {
+    if s.paste { put(edit to, "\x1b[200~") }
+    for b in text.bytes() {
+        when b {
+            0x1B | 0x9B -> { if b == 0x9B { to.push(b) } }
+            b'\n' -> { to.push(if s.paste { b } else { b'\r' }) }
+            else -> to.push(b)
+        }
+    }
+    if s.paste { put(edit to, "\x1b[201~") }
+}

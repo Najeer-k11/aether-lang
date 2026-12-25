@@ -105,6 +105,11 @@ extern "c" from "SDL3" {
     export poll(edit event: Event): bool = "SDL_PollEvent"
     export push(edit event: Event): bool = "SDL_PushEvent"
     ticks(): u64 = "SDL_GetTicksNS"
+    window_properties(window: *var Window): u32 = "SDL_GetWindowProperties"
+    get_pointer(properties: u32, name: str, otherwise: *var Connection): *var Connection = "SDL_GetPointerProperty"
+    set_window_title(window: *var Window, title: str): bool = "SDL_SetWindowTitle"
+    window_flags(window: *var Window): u64 = "SDL_GetWindowFlags"
+    open_url(url: str): bool = "SDL_OpenURL"
     type Cursor
     type Area { x: i32, y: i32, w: i32, h: i32 }
     start_typing(window: *var Window): bool = "SDL_StartTextInput"
@@ -172,6 +177,11 @@ extern "c" from "SDL3" {
     destroy_surface(surface: *var Surface) = "SDL_DestroySurface"
 }
 
+extern "c" from "wayland-client" {
+    type Connection
+    connection_file(to: *var Connection): i32 = "wl_display_get_fd"
+}
+
 extern "c" {
     copy_shapes(to: *var u8, from: [Shape], size: usize): *var u8 = "memcpy"
     copy_pixels(to: *var u8, from: [u8], size: usize): *var u8 = "memcpy"
@@ -197,7 +207,24 @@ export type Screen {
     glyphs: *var Texture
     glyph_rows: i32
     sampler: *var Sampler
+    smooth: *var Sampler // for pictures, which may be made larger or smaller
 }
+
+// Pictures that apps draw. They have numbers, because the app makes and drops
+// them at times when nothing can be sent to the card.
+type NewPicture { number: u32, width: u32, height: u32, pixels: Vec[u8] }
+type Pictures { last: u32, waiting: Vec[NewPicture], dropped: Vec[u32], sent: Map[u32, *var Texture] }
+static var Album: Pictures = Pictures(0, Vec[NewPicture].new(), Vec[u32].new(), Map[u32, *var Texture].new())
+
+export keep_picture(width: u32, height: u32, pixels: [u8]): u32 {
+    trust "used by one task" {
+        Album.last += 1
+        Album.waiting.push(NewPicture(Album.last, width, height, Vec[u8].from(pixels)))
+        Album.last
+    }
+}
+
+export drop_picture(number: u32) { trust "used by one task" { Album.dropped.push(number) } }
 
 // The text that an event points to. SDL keeps it until the next event.
 export text_of(event: Event): String {
@@ -224,6 +251,8 @@ export set_selected(text: str) { trust "SDL copies the text" { set_selected_text
 
 export no_event(): Event = Event(0, 0, 0, 0, 0, 0, 0, 0, [0; 23])
 
+export open_link(url: str) { trust "SDL copies the text" { open_url(url) } }
+
 // What SDL says about the last thing that failed
 export problem(): String {
     trust "the text is copied at once" { ptr.text(get_error()) }
@@ -246,7 +275,7 @@ make_pipeline(device: *var Device, format: i32): *var Pipeline {
         var vertex_code = shaders.Vertex
         var fragment_code = shaders.Fragment
         let vertex = make_shader(device, ptr.of(edit vertex_code).cast[u8](), vertex_code.len * 4, 0, 0, 1)
-        let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 1, 0)
+        let fragment = make_shader(device, ptr.of(edit fragment_code).cast[u8](), fragment_code.len * 4, 1, 2, 0)
         if vertex.is_null() or fragment.is_null() { return null }
         var layout = BufferLayout(0, u32(mem.size_of[Shape]()), 1, 0)
         var attributes: [Attribute; 5] = [
@@ -310,8 +339,10 @@ export open(title: str?, width: i32, height: i32): Screen? {
         if pipeline.is_null() { return None }
         var info = SamplerInfo(0, 0, 0, 2, 2, 2, 0.0, 0.0, 0, 0.0, 0.0, false, false, 0)
         let sampler = create_sampler(device, edit info)
-        if sampler.is_null() { return None }
-        Some(Screen(device, window, pipeline, null, null, 0, null, 0, sampler))
+        var smooth_info = SamplerInfo(1, 1, 0, 2, 2, 2, 0.0, 0.0, 0, 0.0, 0.0, false, false, 0)
+        let smooth = create_sampler(device, edit smooth_info)
+        if sampler.is_null() or smooth.is_null() { return None }
+        Some(Screen(device, window, pipeline, null, null, 0, null, 0, sampler, smooth))
     }
 }
 
@@ -347,6 +378,23 @@ Screen has {
             if rate >= 20.0 { rate } else { 60.0 }
         }
     }
+
+    // The open file through which the system sends the input, if there is one
+    // to wait for
+    export events_file(self): i32? {
+        trust "the connection exists as long as the window" {
+            let to = get_pointer(window_properties(self.window), "SDL.window.wayland.display", null)
+            if to.is_null() { None } else { Some(connection_file(to)) }
+        }
+    }
+
+    // Whether nobody can see the window: it is minimized, behind others, or on
+    // a workspace that isn't shown
+    export is_hidden(self): bool {
+        trust "the window exists as long as the screen" { window_flags(self.window) & 0x4C != 0 }
+    }
+
+    export title(self, name: str) { trust "SDL copies the text" { set_window_title(self.window, name) } }
 
     // Whether keys make text, and where that text goes, so that a list of
     // suggestions can be next to it
@@ -398,6 +446,54 @@ Screen has {
         }
     }
 
+    // Sends new pictures, and forgets those that the app has dropped.
+    send_pictures(self, copying: *var Copying) {
+        trust "used by one task; the card keeps textures until nothing uses them" {
+            let gone = mem.take(edit Album.dropped)
+            for p in Album.waiting {
+                if gone.contains(p.number) { continue }
+                let size = p.width * p.height * 4
+                var info = TextureInfo(0, Rgba8, 1, p.width, p.height, 1, 1, 0, 0)
+                let texture = create_texture(self.device, edit info)
+                var buffer_info = BufferInfo(0, size, 0)
+                let buffer = create_transfer(self.device, edit buffer_info)
+                if texture.is_null() or buffer.is_null() { continue }
+                copy_pixels(map(self.device, buffer, false), p.pixels, usize(size))
+                unmap(self.device, buffer)
+                var source = TextureTransfer(buffer, 0, 0, 0)
+                var part = TexturePart(texture, 0, 0, 0, 0, 0, p.width, p.height, 1)
+                upload_texture(copying, edit source, edit part, false)
+                release_transfer(self.device, buffer)
+                Album.sent.insert(p.number, texture)
+            }
+            Album.waiting.clear()
+            for n in gone { if Album.sent.remove(n) is Some(t) { release_texture(self.device, t) } }
+        }
+    }
+
+    // Draws the shapes. All between two pictures are drawn at once.
+    draw_all(self, drawing: *var Drawing, shapes: [Shape]) {
+        trust "all of these belong to this screen" {
+            var letters = TextureSampler(self.glyphs, self.sampler)
+            bind_samplers(drawing, 0, edit letters, 1)
+            bind_samplers(drawing, 1, edit letters, 1)
+            var (start, shown) = (0usize, 0u32)
+            for (i, s) in shapes.enumerate() {
+                if s.kind != 3.0 { continue }
+                let number = u32(s.border)
+                if number == shown { continue }
+                if i > start { draw_shapes(drawing, 4, u32(i - start), 0, u32(start)) }
+                start = i
+                shown = number
+                if Album.sent.get(number) is Some(t) {
+                    var picture = TextureSampler(t, self.smooth)
+                    bind_samplers(drawing, 1, edit picture, 1)
+                }
+            }
+            if shapes.len > start { draw_shapes(drawing, 4, u32(shapes.len - start), 0, u32(start)) }
+        }
+    }
+
     make_room(edit self, count: usize) {
         if count <= self.room { return }
         let room = count.max(self.room * 2).max(256)
@@ -431,6 +527,7 @@ Screen has {
                 var to = BufferPart(self.shapes, 0, u32(size))
                 upload(copying, edit from, edit to, true)
                 glyphs.with_atlas(atlas => self.send_glyphs(copying, atlas))
+                self.send_pictures(copying)
                 end_copy(copying)
             }
             var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
@@ -439,10 +536,8 @@ Screen has {
                 bind_pipeline(drawing, self.pipeline)
                 var place = BufferPlace(self.shapes, 0)
                 bind_buffers(drawing, 0, edit place, 1)
-                var letters = TextureSampler(self.glyphs, self.sampler)
-                bind_samplers(drawing, 0, edit letters, 1)
                 set_uniforms(commands, 0, [width, height, scale, 0.0], 16)
-                draw_shapes(drawing, 4, u32(shapes.len), 0, 0)
+                self.draw_all(drawing, shapes)
             }
             end_drawing(drawing)
         }
@@ -499,7 +594,10 @@ Screen has {
                 release_transfer(self.device, self.upload)
             }
             if not self.glyphs.is_null() { release_texture(self.device, self.glyphs) }
+            for (_, t) in Album.sent { release_texture(self.device, t) }
+            Album.sent = Map[u32, *var Texture].new()
             release_sampler(self.device, self.sampler)
+            release_sampler(self.device, self.smooth)
             release_pipeline(self.device, self.pipeline)
             if not self.window.is_null() {
                 release_window(self.device, self.window)

@@ -51,7 +51,16 @@ extern "c" from "harfbuzz" {
     set_script(b: *var Buffer, script: u32) = "hb_buffer_set_script"
     set_language(b: *var Buffer, language: *Language) = "hb_buffer_set_language"
     default_language(): *Language = "hb_language_get_default"
-    shape_buffer(font: *var ShapeFont, b: *var Buffer, features: *u8, count: u32) = "hb_shape"
+    shape_buffer(font: *var ShapeFont, b: *var Buffer, features: [Feature], count: u32) = "hb_shape"
+    type FontTables
+    // A way in which a font can change its glyphs, by a name of four letters
+    type Feature { tag: u32, on: u32, from: u32, to: u32 }
+    tables_of(font: *var ShapeFont): *var FontTables = "hb_font_get_face"
+    feature_tags(tables: *var FontTables, table: u32, start: u32, edit count: u32, edit tags: [u32]): u32 = "hb_ot_layout_table_get_feature_tags"
+    feature_names(
+        tables: *var FontTables, table: u32, feature: u32, edit name: u32, tip: *u32, sample: *u32, more: *u32, first: *u32
+    ): i32 = "hb_ot_layout_feature_get_name_ids"
+    read_name(tables: *var FontTables, name: u32, language: *Language, edit size: u32, edit text: [u8]): u32 = "hb_ot_name_get_utf8"
     get_infos(b: *var Buffer, edit len: u32): *GlyphInfo = "hb_buffer_get_glyph_infos"
     get_places(b: *var Buffer, edit len: u32): *GlyphPlace = "hb_buffer_get_glyph_positions"
     unicode_data(): *var UnicodeData = "hb_unicode_funcs_get_default"
@@ -224,7 +233,16 @@ type LayoutKey { text: String, style: Style, width: i32 } can Eq, Hash
 // Where the picture of a glyph is
 export type Slot {
     export x: i32, export y: i32, export w: i32, export h: i32, left: i32, top: i32, export colored: bool
+    advance: f32
 } can Copy
+// A character on its own, in the style of a text around it
+type CharKey { char: u32, style: Style, room: i32 } can Eq, Hash, Copy
+// Where its picture is, and where that belongs, in pixels from the upper left
+// corner of the character's place
+type Placed { slot: Slot, x: f32, y: f32 } can Copy
+// Signs that a font draws as one, such as an arrow from - and >. Without
+// glyphs, the font has nothing special for them.
+type SignsKey { text: String, style: Style } can Eq, Hash
 type SlotKey { face: usize, id: u32, size: i32, shift: i32 } can Eq, Hash, Copy
 
 // The picture with all glyphs: red, green, blue and alpha, already multiplied
@@ -241,16 +259,19 @@ type Fonts {
     faces: Vec[Face], files: Map[String, usize]
     main: Map[Style, usize], others: Map[u64, usize]
     layouts: Map[LayoutKey, Layout], older: Map[LayoutKey, Layout]
-    slots: Map[SlotKey, Slot]
+    slots: Map[SlotKey, Slot], singles: Map[CharKey, Placed]
     atlas: Atlas
     full: bool   // a glyph had no room
     empty: bool  // the picture was empty when this frame started
+    signs: Map[SignsKey, Vec[Placed]], features: Map[usize, Vec[Feature]] // that fonts have for signs
+    mono: String // the font for `Mono`, or nothing for the one of the system
 }
 
 static var Now: Fonts = Fonts(
     null, null, Vec[Face].new(), Map[String, usize].new(), Map[Style, usize].new(), Map[u64, usize].new(),
-    Map[LayoutKey, Layout].new(), Map[LayoutKey, Layout].new(), Map[SlotKey, Slot].new(),
-    Atlas(Vec[u8].new(), 0, 0, 0, 0, 0, 0), false, true
+    Map[LayoutKey, Layout].new(), Map[LayoutKey, Layout].new(), Map[SlotKey, Slot].new(), Map[CharKey, Placed].new(),
+    Atlas(Vec[u8].new(), 0, 0, 0, 0, 0, 0), false, true,
+    Map[SignsKey, Vec[Placed]].new(), Map[usize, Vec[Feature]].new(), String.new()
 )
 
 // ---- Finding fonts
@@ -298,6 +319,7 @@ open_font(file: *u8, index: i32, slant: bool, thicker: bool): usize? {
 search(style: Style, char: u32, family: str): usize? {
     trust "all patterns are freed at the end" {
         let wanted = new_pattern()
+        if family == "monospace" and not Now.mono.is_empty() { set_text(wanted, "family", Now.mono) }
         set_text(wanted, "family", family)
         set_number(wanted, "weight", if style.weight >= 800 { 205 } else if style.weight >= 700 { 200 }
             else if style.weight >= 600 { 180 } else if style.weight >= 500 { 100 } else if style.weight >= 400 { 80 } else { 50 })
@@ -434,7 +456,7 @@ find_runs(chars: [u32], style: Style, main: usize, levels: [i8]): Vec[Run] {
 }
 
 // Adds the glyphs of a run in the order in which they are seen.
-shape_run(chars: [u32], edit run: Run, size: i32, edit pieces: Vec[Piece]) {
+shape_run(chars: [u32], edit run: Run, size: i32, features: [Feature], edit pieces: Vec[Piece]) {
     use_size(run.font, size)
     trust "the lists belong to the buffer, which isn't changed meanwhile" {
         let b = Now.buffer
@@ -443,7 +465,7 @@ shape_run(chars: [u32], edit run: Run, size: i32, edit pieces: Vec[Piece]) {
         set_direction(b, if run.level % 2 == 1 { 5 } else { 4 })
         set_script(b, run.script)
         set_language(b, default_language())
-        shape_buffer(Now.faces[run.font].font, b, null, 0)
+        shape_buffer(Now.faces[run.font].font, b, features, u32(features.len))
         var len: u32 = 0
         let infos = get_infos(b, edit len)
         let places = get_places(b, edit len)
@@ -538,7 +560,7 @@ place_paragraph(chars: [u32], bytes: [usize], style: Style, most: f32, top: f32,
     var widths = Vec[f32].filled(0.0, len: chars.len)
     for i in 0..<runs.len {
         var run = runs[i]
-        shape_run(chars, edit run, style.size, edit pieces)
+        shape_run(chars, edit run, style.size, [], edit pieces)
         runs[i] = run
     }
     // Where each cluster ends: the characters that HarfBuzz puts together
@@ -668,6 +690,148 @@ export each_glyph(text: str, style: Style, most: f32, x: f32, y: f32, use: (Slot
     })
 }
 
+// ---- Characters on a grid, as in a terminal
+//
+// Each one has a place of its own, so there is nothing to lay out.
+
+// How wide a character is, how high a line is, and where the letters stand, in
+// whole pixels
+export grid_size(style: Style): (f32, f32, f32) {
+    prepare()
+    let font = main_font(style)
+    use_size(font, style.size)
+    trust "the font is open" {
+        if font >= Now.faces.len { return (8.0, 16.0, 12.0) }
+        var e = Extents(0, 0, 0, [0; 9])
+        get_extents(Now.faces[font].font, edit e)
+        let id = char_index(Now.faces[font].face, 77)
+        load_glyph(Now.faces[font].face, id, Unhinted)
+        let wide = f32(i64(Now.faces[font].face.glyph.before[16])) / 64.0
+        let ascent = f32(e.ascender) / 64.0
+        (wide.round().max(1.0), (f32(e.ascender - e.descender + e.gap) / 64.0).ceil().max(1.0), ascent.round())
+    }
+}
+
+// Symbols that fonts for programmers add. They may be wider than a letter.
+is_symbol(c: u32): bool = c >= 0xE000 and c <= 0xF8FF or c >= 0xF0000
+
+// Finds the picture of a character. `room` is how wide its place is.
+export single(char: u32, style: Style, room: i32, wide: bool): (Slot, f32, f32)? {
+    trust "used by one task" {
+        let key = CharKey(char, style, room)
+        if Now.singles.get(key) is Some(p) { return Some((p.slot, p.x, p.y)) }
+        prepare()
+        let main = main_font(style)
+        if main >= Now.faces.len { return None }
+        let emoji = is_emoji(char) or wide and not is_wide(char) and not (char >= 0xAC00 and char <= 0xD7A3)
+        let font = font_for(style, main, char, emoji)
+        let id = char_index(Now.faces[font].face, u64(char))
+        let Some(slot) = slot_of(SlotKey(font, id, style.size, 0)) else { return None }
+        var slot = slot
+        let (_, _, ascent) = grid_size(style)
+        let most = f32(room) * (if is_symbol(char) and not wide { 2.0 } else { 1.0 })
+        // What is wider than its place is made smaller.
+        let reach = slot.advance.max(f32(slot.w))
+        if (font != main or is_symbol(char)) and reach > most + 1.0 {
+            let size = i32(f32(style.size) * most / reach)
+            let Some(smaller) = slot_of(SlotKey(font, id, size, 0)) else { return None }
+            slot = smaller
+        }
+        let x = if font != main and not is_symbol(char) { ((f32(room) - slot.advance) / 2.0).round() } else { 0.0 }
+        let p = Placed(slot, x + f32(slot.left), ascent - f32(slot.top))
+        Now.singles.insert(key, p)
+        Some((p.slot, p.x, p.y))
+    }
+}
+
+// Chooses the font for `Mono`.
+export use_mono(name: str) {
+    trust "used by one task" {
+        if name == Now.mono { return }
+        Now.mono = String.from(name)
+        Now.main = Map[Style, usize].new()
+        Now.others = Map[u64, usize].new()
+        Now.layouts = Map[LayoutKey, Layout].new()
+        Now.older = Map[LayoutKey, Layout].new()
+        Now.singles = Map[CharKey, Placed].new()
+        Now.signs = Map[SignsKey, Vec[Placed]].new()
+    }
+}
+
+const Substitutions: u32 = 0x47535542
+
+// Some fonts have their signs for programmers in an optional set. It is found
+// by its name, such as "Coding ligatures".
+sign_features(font: usize): Vec[Feature] {
+    trust "the lists are as long as they say" {
+        if Now.features.get(font) is Some(f) { return copy f }
+        var found = Vec[Feature].new()
+        let tables = tables_of(Now.faces[font].font)
+        var tags = Vec[u32].filled(0, len: 512)
+        var count: u32 = 512
+        feature_tags(tables, Substitutions, 0, edit count, edit tags)
+        for i in 0u32..<count.min(512) {
+            let tag = tags[usize(i)]
+            // ss01 and so on
+            if tag >> 16 != 0x7373 or found.any(f => f.tag == tag) { continue }
+            var name: u32 = 0
+            if feature_names(tables, Substitutions, i, edit name, null, null, null, null) == 0 { continue }
+            var text = [0u8; 100]
+            var size: u32 = 100
+            read_name(tables, name, null, edit size, edit text)
+            let named = String.from_utf8_lossy(text[0..<usize(size.min(99))]).to_lowercase()
+            if named.contains("ligature") { found.push(Feature(tag, 1, 0, u32.MAX)) }
+        }
+        Now.features.insert(font, copy found)
+        found
+    }
+}
+
+// Draws signs that stand next to each other on a grid as the font joins them.
+// Returns false if it doesn't.
+export joined(text: str, style: Style, use: (Slot, f32, f32) -> ()): bool {
+    prepare()
+    trust "used by one task" {
+        let key = SignsKey(String.from(text), style)
+        if Now.signs.get(key) is None { Now.signs.insert(SignsKey(String.from(text), style), join_signs(text, style)) }
+        let Some(all) = Now.signs.get(key) else { return false }
+        for p in all { if p.slot.w > 0 { use(p.slot, p.x, p.y) } }
+        not all.is_empty()
+    }
+}
+
+join_signs(text: str, style: Style): Vec[Placed] {
+    var made = Vec[Placed].new()
+    let font = main_font(style)
+    let (cell, _, ascent) = grid_size(style)
+    trust "the font is open" {
+        if font >= Now.faces.len or Now.faces[font].fixed > 0 { return made }
+        var chars = Vec[u32].new()
+        for c in text.chars() {
+            if not has_char(font, u32(c)) { return made }
+            chars.push(u32(c))
+        }
+        // Long rows of one sign are lines, and look uneven when parts are joined.
+        for w in chars.windows(5) { if w.all(c => c == w[0]) { return made } }
+        let features = sign_features(font)
+        var pieces = Vec[Piece].new()
+        var run = Run(0, chars.len, font, Common, 0, 0, 0)
+        shape_run(chars, edit run, style.size, features, edit pieces)
+        // The same glyphs as for each sign on its own?
+        var same = pieces.len == chars.len
+        if same { for (i, p) in pieces.enumerate() { if p.id != char_index(Now.faces[font].face, u64(chars[i])) { same = false } } }
+        if same { return made }
+        var x: f32 = 0.0
+        for p in pieces {
+            // Each glyph starts at a cell.
+            let Some(slot) = slot_of(SlotKey(font, p.id, style.size, 0)) else { return Vec[Placed].new() }
+            made.push(Placed(slot, x + p.x.round() + f32(slot.left), ascent - f32(slot.top) - p.y.round()))
+            x += (p.advance / cell).round() * cell
+        }
+        made
+    }
+}
+
 // Whether drawing the frame again would show glyphs that are missing now.
 // It wouldn't if one frame alone has too many.
 export is_full(): bool { trust "used by one task" { Now.full and not Now.empty } }
@@ -681,6 +845,8 @@ export start_frame() {
         if Now.full {
             // Start again with an empty picture.
             Now.slots = Map[SlotKey, Slot].new()
+            Now.singles = Map[CharKey, Placed].new()
+            Now.signs = Map[SignsKey, Vec[Placed]].new()
             Now.full = false
             Now.atlas = Atlas(Vec[u8].filled(0, len: usize(AtlasWidth * 512 * 4)), 512, 0, 0, 0, 0, 0)
         }
@@ -737,12 +903,13 @@ slot_of(key: SlotKey): Slot? {
 }
 
 draw_glyph(key: SlotKey): Slot? {
-    let nothing = Slot(0, 0, 0, 0, 0, 0, false)
+    var nothing = Slot(0, 0, 0, 0, 0, 0, false, 0.0)
     use_size(key.face, key.size)
     trust "FreeType's picture is copied before the next glyph" {
         let (face, fixed) = (Now.faces[key.face].face, Now.faces[key.face].fixed)
         if load_glyph(face, key.id, Light | Colored) != 0 { return Some(nothing) }
         let slot = face.glyph
+        nothing.advance = f32(i64(slot.before[16])) / 64.0
         if slot.format == Outline {
             let outline = ptr.of(edit slot.outline).cast[u64]()
             if Now.faces[key.face].thicker {
@@ -764,6 +931,7 @@ draw_glyph(key: SlotKey): Slot? {
 
         // Pictures of a fixed size are made smaller.
         let by = if fixed > 0 { f32(key.size) / 64.0 / f32(fixed) } else { 1.0 }
+        nothing.advance *= by
         let w = i32((f32(width) * by).ceil()).max(1)
         let h = i32((f32(height) * by).ceil()).max(1)
         if w >= AtlasWidth or h >= AtlasMost { return Some(nothing) }
@@ -802,7 +970,7 @@ draw_glyph(key: SlotKey): Slot? {
             }
         }
         Some(Slot(
-            left, top, w, h, i32((f32(slot.left) * by).round()), i32((f32(slot.top) * by).round()), colored
+            left, top, w, h, i32((f32(slot.left) * by).round()), i32((f32(slot.top) * by).round()), colored, nothing.advance
         ))
     }
 }

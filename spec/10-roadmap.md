@@ -39,6 +39,8 @@ counter(edit count: i32) {
 
 This works today.
 
+6. Real apps, which show what is still missing. The first one is a terminal, [`apps/terminal`](../apps/terminal/README.md) (works); the next one is a code editor.
+
 ## 2. Go or no-go gates
 
 | After | Question | If the answer is no |

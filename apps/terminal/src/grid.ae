@@ -1,0 +1,275 @@
+// The rows and cells of a terminal, and the rows that have left it at the top.
+import core.mem
+import terminal.width.width_of
+
+// A cell by the number of its row since the start
+export type Spot { export row: u64, export x: usize } can Eq, Copy, Debug
+
+export before(a: Spot, b: Spot): bool = a.row < b.row or a.row == b.row and a.x < b.x
+
+// A color is 0 for the usual one, a number from the palette, or an exact one.
+export const Palette: u32 = 0x1000000
+export const Exact: u32 = 0x2000000
+
+// How a cell looks, as bits. The upper 16 bits are the number of a link and a
+// color for the line below.
+export const Bold: u32 = 1
+export const Dim: u32 = 2
+export const Italic: u32 = 4
+export const Blinking: u32 = 8
+export const Reverse: u32 = 16
+export const Hidden: u32 = 32
+export const Struck: u32 = 64
+export const UnderShift: u32 = 7    // 1 is a line, 2 two lines, 3 a wave, 4 dots, 5 dashes
+export const Under: u32 = 0x380
+export const Wide: u32 = 0x400      // takes the next cell as well
+export const Tail: u32 = 0x800      // that next cell
+export const Over: u32 = 0x1000
+export const ExtraShift: u32 = 16
+export const Alone: u32 = 0x2000    // a letter of a picture; it isn't joined with the next one
+export const Cut: u32 = 0x4000      // the picture goes on on the right if there is room again
+
+// A part of a picture. `ink` is the number of its placement, and `paper` has
+// the row in the upper 16 bits and the column in the lower ones.
+export const Picture: u32 = 0x110000
+
+// Letters with accents and other signs that are typed one after the other but
+// share a cell have numbers from here on.
+export const Cluster: u32 = 0x110001
+
+export type Cell {
+    export char: u32 = 0 // 0 if nothing was written here
+    export ink: u32 = 0, export paper: u32 = 0, export look: u32 = 0
+} can Copy, Eq, Debug
+
+// `wrapped` says that the line goes on in the next row.
+export type Row { export cells: Vec[Cell], export wrapped: bool } can Default
+
+Row has {
+    export blank(wide: usize): Row = Row(Vec[Cell].filled(Cell(), len: wide), false)
+
+    // How many cells there are before the empty ones at the end
+    export used(self): usize {
+        var n = self.cells.len
+        while n > 0 and self.cells[n - 1].char == 0 and self.cells[n - 1].paper == 0 and self.cells[n - 1].look & Reverse == 0 { n -= 1 }
+        n
+    }
+}
+
+// What can be seen. The first row is somewhere in the list, so that moving
+// everything up by one row takes no time.
+export type Grid {
+    export rows: Vec[Row], export top: usize
+    export x: usize, export y: usize
+    export late: bool // the last column is written, and the next letter starts a new row
+}
+
+Grid has {
+    export new(wide: usize, high: usize): Grid {
+        var rows = Vec[Row].new()
+        for _ in 0..<high { rows.push(Row.blank(wide)) }
+        Grid(move rows, 0, 0, 0, false)
+    }
+
+    export at(self, y: usize): usize {
+        let i = self.top + y
+        if i >= self.rows.len { i - self.rows.len } else { i }
+    }
+
+    export clear_row(edit self, y: usize, cell: Cell) {
+        let r = self.at(y)
+        self.rows[r].cells.fill(cell)
+        self.rows[r].wrapped = false
+    }
+
+    // Moves the rows from `from` up to `to` by one. The first one becomes the
+    // last one.
+    export turn_up(edit self, from: usize, to: usize) {
+        if from == 0 and to == self.rows.len {
+            self.top = self.at(1)
+            return
+        }
+        for y in from + 1..<to {
+            let (a, b) = (self.at(y - 1), self.at(y))
+            self.rows.swap(a, b)
+        }
+    }
+    export turn_down(edit self, from: usize, to: usize) {
+        for y in (from + 1..<to).rev() {
+            let (a, b) = (self.at(y - 1), self.at(y))
+            self.rows.swap(a, b)
+        }
+    }
+
+    // Another size, without moving any text to other rows
+    export cut(edit self, wide: usize, high: usize) {
+        let skip = if self.y >= high { self.y + 1 - high } else { 0 }
+        var rows = Vec[Row].new()
+        for y in skip..<(skip + high).min(self.rows.len) {
+            let r = self.at(y)
+            var row = mem.take(edit self.rows[r])
+            fit(edit row, wide)
+            rows.push(move row)
+        }
+        while rows.len < high { rows.push(Row.blank(wide)) }
+        self.rows = move rows
+        self.top = 0
+        self.y -= skip
+        self.x = self.x.min(wide - 1)
+        self.late = false
+    }
+}
+
+fit(edit row: Row, wide: usize) {
+    if row.cells.len > wide {
+        row.cells.truncate(wide)
+        if row.cells[wide - 1].char == Picture { row.cells[wide - 1].look |= Cut }
+        if row.cells[wide - 1].look & Wide != 0 { row.cells[wide - 1] = Cell() }
+    }
+    if row.cells.len < wide {
+        let more = Vec[Cell].filled(Cell(), len: wide - row.cells.len)
+        row.cells.extend_from(more)
+    }
+}
+
+// The rows that have left the screen, the oldest one first. When there are too
+// many, a new one takes the place of the oldest one.
+export type History { rows: Vec[Row], oldest: usize, most: usize }
+
+History has {
+    export new(most: usize): History = History(Vec[Row].new(), 0, most)
+    export count(self): usize = self.rows.len
+
+    export row(self, i: usize): Row from self {
+        let at = self.oldest + i
+        self.rows[if at >= self.rows.len { at - self.rows.len } else { at }]
+    }
+
+    export edit_row(edit self, i: usize, use: (edit Row) -> ()) {
+        let at = self.oldest + i
+        let at = if at >= self.rows.len { at - self.rows.len } else { at }
+        use(edit self.rows[at])
+    }
+
+    export add(edit self, row: Row) {
+        // Empty cells at the end take no memory.
+        let used = if row.wrapped { row.cells.len } else { row.used() }
+        self.take(Row(Vec[Cell].from(row.cells[0..<used]), row.wrapped))
+    }
+
+    take(edit self, move row: Row) {
+        if self.most == 0 { return }
+        if self.rows.len < self.most { self.rows.push(move row) } else {
+            self.rows[self.oldest] = move row
+            self.oldest = if self.oldest + 1 == self.most { 0 } else { self.oldest + 1 }
+        }
+    }
+
+    export clear(edit self) {
+        self.rows = Vec[Row].new()
+        self.oldest = 0
+    }
+}
+
+// Changes the size and wraps all lines again. The text at the cursor stays at
+// the cursor. Returns how many rows more are in the history than before.
+export refit(edit g: Grid, edit h: History, wide: usize, high: usize): i64 {
+    let (old_high, old_count) = (g.rows.len, h.rows.len)
+    // Everything there is: the history, and the screen down to the last text
+    var last = g.y
+    for y in g.y..<old_high { if g.rows[g.at(y)].used() > 0 { last = y } }
+    let full = last + 1 == old_high
+
+    var made = Vec[Row].with_capacity(old_count + last + 1)
+    var line = Vec[Cell].new()                      // when it has several rows
+    var (cursor, screen) = ((0usize, 0usize), 0usize) // where the cursor and the first row of the screen are now
+    var (cursor_at, screen_at): (usize?, usize?) = (None, None) // and in `line`
+    for i in 0..<old_count + last + 1 {
+        let on_screen = i >= old_count
+        var row = if on_screen {
+            let r = g.at(i - old_count)
+            mem.take(edit g.rows[r])
+        } else {
+            let at = h.oldest + i
+            let r = if at >= old_count { at - old_count } else { at }
+            mem.take(edit h.rows[r])
+        }
+        if on_screen and i - old_count == g.y {
+            // Behind the last letter if the next one starts a new row
+            cursor_at = Some(line.len + g.x + (if g.late { 1 } else { 0 }))
+        }
+        if i == old_count { screen_at = Some(line.len) }
+        if row.cells.len > wide and row.cells.any(c => c.char == Picture) {
+            // Pictures are cut off, not wrapped.
+            row.wrapped = false
+            fit(edit row, wide)
+        }
+        if row.wrapped {
+            // There is an empty cell if a wide character had no room.
+            let n = row.cells.len
+            if n > 0 and row.cells[n - 1].char == 0 and row.cells[n - 1].look & Tail == 0 { row.cells.truncate(n - 1) }
+        } else {
+            let n = row.used()
+            row.cells.truncate(n)
+        }
+        let more = row.wrapped and i < old_count + last
+        if line.len == 0 and not more and row.cells.len <= wide {
+            // Most rows stay as they are.
+            row.wrapped = false
+            if cursor_at.take() is Some(at) { cursor = (made.len, at) }
+            if screen_at.take() is Some(_) { screen = made.len }
+            made.push(move row)
+            continue
+        }
+        line.extend_from(row.cells)
+        if more { continue }
+        let first = made.len
+        var from = 0usize
+        repeat {
+            var to = (from + wide).min(line.len)
+            if to < line.len and to > from + 1 and line[to - 1].look & Wide != 0 { to -= 1 }
+            let done = to == line.len
+            if cursor_at is Some(at) and at >= from and (at < to or done) { cursor = (made.len, at - from) }
+            if screen_at is Some(at) and at >= from and (at < to or done) { screen = made.len }
+            made.push(Row(Vec[Cell].from(line[from..<to]), not done))
+            from = to
+            if done { break }
+        }
+        let _ = first
+        cursor_at = None
+        screen_at = None
+        line.clear()
+    }
+    // A cursor behind the end of a full row is at the start of the next one.
+    if cursor.1 > wide { cursor.1 = wide }
+
+    // Which rows can be seen now
+    let least = if made.len > high { made.len - high } else { 0 }
+    var start = if full { least } else { least.max(screen) }
+    start = start.min(cursor.0)
+    if cursor.0 - start >= high { start = cursor.0 + 1 - high }
+
+    var rows = Vec[Row].new()
+    for i in start..<made.len.min(start + high) {
+        var row = mem.take(edit made[i])
+        fit(edit row, wide)
+        rows.push(move row)
+    }
+    while rows.len < high { rows.push(Row.blank(wide)) }
+    made.truncate(start)
+    h.oldest = 0
+    if made.len > h.most {
+        // Forget the oldest ones.
+        let skip = made.len - h.most
+        var kept = Vec[Row].with_capacity(h.most)
+        for i in skip..<made.len { kept.push(mem.take(edit made[i])) }
+        made = move kept
+    }
+    h.rows = move made
+    g.rows = move rows
+    g.top = 0
+    g.y = cursor.0 - start
+    g.late = cursor.1 >= wide
+    g.x = cursor.1.min(wide - 1)
+    i64(start) - i64(old_count)
+}

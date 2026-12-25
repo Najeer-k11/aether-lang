@@ -96,3 +96,17 @@ main() {
 //> task has 1
 //> drop 1
 //> end
+//// waiting for files doesn't stop other tasks
+import std.os.posix
+import std.time
+main() {
+    scope {
+        spawn { print("waited {posix.wait_readable([], 60)}") }
+        spawn { time.sleep(5.ms)
+            print("meanwhile") }
+    }
+    print(posix.wait_readable([], 0))
+}
+//> meanwhile
+//> waited false
+//> false

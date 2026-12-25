@@ -1,0 +1,694 @@
+// One tab: a program, its screen, and what is selected on it.
+import std.ui
+import std.time.Instant
+import std.ui.{Rect, Point, rgb}
+import terminal.{config, keys, screen, shell, paint, grid}
+import terminal.config.Config
+import terminal.screen.Screen
+import terminal.shell.Shell
+import terminal.grid.{Spot, before}
+import terminal.search.{Search, Found}
+import terminal.gallery.{Gallery, Mode}
+
+// What one step of the mouse selects
+type Part = Letters | Words | Rows
+Part can Eq, Copy
+
+export type Tab {
+    config: Config, export screen: Screen, export shell: Shell
+    place: Rect                     // the part of the window that it has
+    scroll: ui.Scroll, up: f64      // how far it is scrolled back
+    area: Rect, cell: Point         // where the cells are, and how large
+    export size: f32                // of the text
+    // What is selected: the place where it began, and where the mouse is
+    begin: Spot, end: Spot, part: Part, selecting: bool, selected: bool
+    mouse_at: (usize, usize)        // the last cell that the program knows of
+    button: u32                     // that is held, or 3
+    steps: f32                      // of the wheel that weren't a whole row
+    changed: f64                    // when the cursor moved
+    cursor: (usize, usize)
+    in_front: bool
+    export news: bool               // the program wrote something that nobody has seen
+    export bell: bool
+    export gallery: Gallery         // the pictures
+    search: Search, searching: bool // the search, and whether its bar is open
+    from_row: u64, fresh: bool      // it looks above this row; the next letter replaces the text
+    current: Found?, all_found: bool // the place that is shown, and whether everything was searched
+    name: String, named: f64        // what it is called, and since when
+}
+
+// ---- Selecting
+
+// Letters that a double click takes together
+in_word(c: u32): bool {
+    if c < 128 { return char(c).is_alphanumeric() or "-_./~?&=%+#@:".contains(char(c)) }
+    c >= grid.Cluster or not (c >= 0x2500 and c < 0x2600) and not screen.char_of(c).is_whitespace()
+}
+
+Tab has {
+    export new(config: Config, move shell: Shell): Tab = Tab(
+        config: copy config, screen: Screen.new(80, 24, config.history, config.palette), shell: move shell, place: Rect(0, 0, 0, 0),
+        scroll: ui.Scroll.new(), up: 0.0, area: Rect(0, 0, 0, 0), cell: Point(8, 16), size: text_size(config),
+        begin: Spot(0, 0), end: Spot(0, 0), part: Letters, selecting: false, selected: false,
+        mouse_at: (0, 0), button: 3, steps: 0.0, changed: ui.seconds(), cursor: (0, 0), in_front: true,
+        news: false, bell: false, gallery: Gallery.new(config.pictures), search: Search.new(), searching: false, from_row: 0, fresh: false, current: None, all_found: true, name: String.new(), named: 0.0
+    )
+
+    char_at(self, s: Spot): u32 {
+        if s.row < self.screen.first_row() or s.row >= self.screen.end_row() { return 0 }
+        let row = self.screen.row(s.row)
+        if s.x >= row.cells.len { return 0 }
+        // The second half of a wide character counts as the first one.
+        let x = if row.cells[s.x].look & grid.Tail != 0 and s.x > 0 { s.x - 1 } else { s.x }
+        row.cells[x].char
+    }
+
+    // The next cell in one direction, also in the next row if the line goes on
+    step(self, s: Spot, forward: bool): Spot? {
+        if forward {
+            if s.x + 1 < self.screen.wide { return Some(Spot(s.row, s.x + 1)) }
+            if s.row + 1 < self.screen.end_row() and self.screen.row(s.row).wrapped { return Some(Spot(s.row + 1, 0)) }
+            return None
+        }
+        if s.x > 0 { return Some(Spot(s.row, s.x - 1)) }
+        if s.row > self.screen.first_row() and self.screen.row(s.row - 1).wrapped { return Some(Spot(s.row - 1, self.screen.wide - 1)) }
+        None
+    }
+
+    // The word around a cell, as its first and last one
+    word(self, s: Spot): (Spot, Spot) {
+        let kind = in_word(self.char_at(s))
+        var (from, to) = (s, s)
+        while self.step(from, false) is Some(n) and in_word(self.char_at(n)) == kind and self.char_at(n) != 0 { from = n }
+        while self.step(to, true) is Some(n) and in_word(self.char_at(n)) == kind and self.char_at(n) != 0 { to = n }
+        (from, to)
+    }
+
+    // From the first selected cell up to, but not including, the last one
+    range(self): (Spot, Spot) {
+        if not self.selected { return (Spot(0, 0), Spot(0, 0)) }
+        let (a, b) = if before(self.end, self.begin) { (self.end, self.begin) } else { (self.begin, self.end) }
+        when self.part {
+            Letters -> (a, b)
+            Words -> {
+                let to = self.word(b).1
+                (self.word(a).0, Spot(to.row, to.x + 1))
+            }
+            Rows -> {
+                var (from, to) = (a.row, b.row)
+                while from > self.screen.first_row() and self.screen.row(from - 1).wrapped { from -= 1 }
+                while to + 1 < self.screen.end_row() and self.screen.row(to).wrapped { to += 1 }
+                (Spot(from, 0), Spot(to, self.screen.wide))
+            }
+        }
+    }
+
+    text_of(self, from: Spot, to: Spot): String {
+        var text = String.new()
+        let s = self.screen
+        if not before(from, to) { return text }
+        for n in from.row.max(s.first_row())..=to.row.min(s.end_row() - 1) {
+            let start = if n == from.row { from.x } else { 0 }
+            let end = if n == to.row { to.x } else { s.wide }
+            // Pictures made of letters are text, too.
+            let part = if s.placements.len == 0 { s.row_text(n, start, end) } else { s.text_in(self.gallery.dress(s, s.row(n)), start, end) }
+            let goes_on = s.row(n).wrapped
+            text.push_str(if goes_on { part } else { part.trim_end() })
+            if n < to.row and not goes_on { text.push('\n') }
+        }
+        text
+    }
+
+    // The link at a cell: one that the program marked, or an address in the text
+    link_at(self, s: Spot): (String, Spot, Spot)? {
+        if s.row < self.screen.first_row() or s.row >= self.screen.end_row() { return None }
+        let row = self.screen.row(s.row)
+        if s.x >= row.cells.len { return None }
+        let extra = row.cells[s.x].look >> grid.ExtraShift
+        let link = self.screen.extras[usize(extra)].link
+        if link != 0 {
+            let same = (n: Spot) => {
+                let cells = self.screen.row(n.row).cells
+                n.x < cells.len and cells[n.x].look >> grid.ExtraShift == extra
+            }
+            var (from, to) = (s, s)
+            while self.step(from, false) is Some(n) and same(n) { from = n }
+            while self.step(to, true) is Some(n) and same(n) { to = n }
+            return Some((copy self.screen.links[link], from, Spot(to.row, to.x + 1)))
+        }
+        // Everything up to a space or quotes
+        let inside = (c: u32) => c > 32 and c != 34 and c != 39 and c != 60 and c != 62 and c != 96 and not (c >= 0x2500 and c < 0x2600)
+        if not inside(self.char_at(s)) { return None }
+        var (from, to) = (s, s)
+        while self.step(from, false) is Some(n) and inside(self.char_at(n)) { from = n }
+        while self.step(to, true) is Some(n) and inside(self.char_at(n)) { to = n }
+        var text = self.text_of(from, Spot(to.row, to.x + 1))
+        // It may stand in brackets.
+        while text.find("http").is_some() and not text.starts_with("http") {
+            let Some(n) = self.step(from, true) else { return None }
+            if n == s { return None }
+            from = n
+            text = self.text_of(from, Spot(to.row, to.x + 1))
+        }
+        if not text.starts_with("https://") and not text.starts_with("http://") { return None }
+        while text.ends_with(")") and not text.contains("(") or [".", ",", ";", ":", "]", "|"].any(end => text.ends_with(end)) {
+            text = String.from(text[0..<text.len - 1])
+            let Some(n) = self.step(to, false) else { return None }
+            to = n
+        }
+        Some((move text, from, Spot(to.row, to.x + 1)))
+    }
+
+    // ---- Input
+
+    // The cell below the mouse. For selecting letters, `half` counts from the
+    // middle of a cell on as the next one.
+    spot(self, half: bool): Spot {
+        let m = ui.mouse()
+        let row = ((m.y - self.area.y - f32(self.up)) / self.cell.y).floor()
+        let n = (i64(self.screen.gone) + i64(row)).max(i64(self.screen.first_row())).min(i64(self.screen.end_row()) - 1)
+        let x = ((m.x - self.area.x) / self.cell.x + (if half { 0.5 } else { 0.0 })).floor().max(0.0)
+        Spot(u64(n), usize(x).min(if half { self.screen.wide } else { self.screen.wide - 1 }))
+    }
+
+    // Puts what is selected on the clipboard.
+    copy_selected(self, clipboard: bool) {
+        let (from, to) = self.range()
+        let text = self.text_of(from, to)
+        if text.is_empty() { return }
+        if clipboard { ui.set_clipboard(text) } else { ui.set_selected(text) }
+    }
+
+    send(edit self, bytes: [u8]) {
+        self.shell.send(bytes)
+        self.up = 0.0
+        self.scroll = ui.Scroll.new()
+        self.selected = false
+    }
+
+    paste(edit self, text: str) {
+        if text.is_empty() { return }
+        if self.searching {
+            for line in text.lines() {
+                if self.fresh { self.look_for(line) } else { self.look_for("{self.search.text}{line}") }
+                self.fresh = false
+                break
+            }
+            return
+        }
+        var bytes = Vec[u8].new()
+        keys.paste_bytes(edit bytes, text, self.screen)
+        self.send(bytes)
+    }
+
+    // Keys that the terminal itself uses. Returns whether this is one.
+    shortcut(edit self, k: ui.KeyPress): bool {
+        if k.shift and k.key == Insert and not k.ctrl {
+            self.paste(ui.selected())
+            return true
+        }
+        if not (k.ctrl and k.shift) or k.alt { return false }
+        let page = self.cell.y * f32(self.screen.high - 1)
+        when k.key {
+            Letter('c') -> self.copy_selected(true)
+            Letter('f') -> self.open_search()
+            Letter('i') -> { if self.gallery.mode != Off { self.gallery.mode = if self.gallery.mode == Letters { Real } else { Letters } } }
+            Letter('v') -> self.paste(ui.clipboard())
+            Letter('=') | Letter('+') -> { self.size = (self.size + 1.0).min(100.0) }
+            Letter('-') | Letter('_') -> { self.size = (self.size - 1.0).max(5.0) }
+            Backspace -> { self.size = text_size(self.config) }
+            Up -> self.scroll.move_by(-self.cell.y * 3.0)
+            Down -> self.scroll.move_by(self.cell.y * 3.0)
+            PageUp -> self.scroll.move_by(-page)
+            PageDown -> self.scroll.move_by(page)
+            Home -> self.scroll.move_by(-f32(self.up_most() - self.up))
+            End -> self.scroll.move_by(f32(self.up))
+            else -> { return false }
+        }
+        true
+    }
+
+    // How far it can be scrolled back
+    up_most(self): f64 = f64(self.screen.gone - self.screen.first_row()) * f64(self.cell.y)
+
+    take_mouse(edit self) {
+        let i = ui.input()
+        let wanted = self.screen.mouse != Nothing and not i.shift
+        let over = ui.hovered(self.place)
+        if not wanted { self.select(i, over) } else if over or self.button != 3 { self.report_mouse(i) }
+
+        // The wheel moves the history, or goes to the program.
+        let keys_for_wheel = self.screen.alternate and self.screen.wheel_keys
+        if over and (wanted or self.screen.alternate) {
+            self.steps += i.wheel.y * 3.0 + i.swipe.y / self.cell.y
+            let rows = if self.steps > 0.0 { self.steps.floor() } else { self.steps.ceil() }
+            self.steps -= rows
+            var bytes = Vec[u8].new()
+            for _ in 0..<i32(rows.abs().min(100.0)) {
+                if wanted {
+                    let at = self.cell_below()
+                    keys.mouse_bytes(edit bytes, if rows > 0.0 { 64 } else { 65 }, at.0, at.1, true, false, held(i), self.screen)
+                } else if keys_for_wheel {
+                    keys.key_bytes(edit bytes, Some(ui.KeyPress(if rows > 0.0 { Up } else { Down })), "", self.screen)
+                }
+            }
+            self.shell.send(bytes)
+        }
+        if not self.screen.alternate {
+            let most = self.up_most()
+            let moved = if wanted and not self.scroll.moving() { 0.0 } else { self.scroll.advance(self.area, f32(most - self.up), f32(self.up)) }
+            self.up -= f64(moved)
+        } else {
+            self.up = 0.0
+            self.scroll = ui.Scroll.new()
+        }
+    }
+
+    cell_below(self): (usize, usize) {
+        let m = ui.mouse()
+        let x = ((m.x - self.area.x) / self.cell.x).floor().max(0.0)
+        let y = ((m.y - self.area.y) / self.cell.y).floor().max(0.0)
+        (usize(x).min(self.screen.wide - 1), usize(y).min(self.screen.high - 1))
+    }
+
+    // Tells the program what the mouse does.
+    report_mouse(edit self, i: ui.Input) {
+        if i.mouse == Point(-1.0, -1.0) { return }
+        let at = self.cell_below()
+        var bytes = Vec[u8].new()
+        let actions = [(i.pressed, 0u32, true), (i.middle_pressed, 1, true), (i.right_pressed, 2, true),
+            (i.released, 0, false), (i.middle_released, 1, false), (i.right_released, 2, false)]
+        if at != self.mouse_at {
+            let drags = self.button != 3 and (self.screen.mouse == Drags or self.screen.mouse == Moves)
+            if drags or self.screen.mouse == Moves { keys.mouse_bytes(edit bytes, self.button, at.0, at.1, true, true, held(i), self.screen) }
+            self.mouse_at = at
+        }
+        for (happened, button, down) in actions {
+            if not happened { continue }
+            if down or self.screen.mouse != Presses { keys.mouse_bytes(edit bytes, button, at.0, at.1, down, false, held(i), self.screen) }
+            self.button = if down { button } else { 3 }
+        }
+        self.selected = false
+        self.shell.send(bytes)
+    }
+
+    select(edit self, i: ui.Input, over: bool) {
+        if over { ui.text_mouse() }
+        self.button = 3
+        if over and i.pressed {
+            if i.ctrl {
+                if self.link_at(self.spot(false)) is Some((link, _, _)) {
+                    // Not everything that a program calls a link should be opened.
+                    if ["https://", "http://", "mailto:", "file://"].any(start => link.starts_with(start)) { ui.open_link(link) }
+                    return
+                }
+            }
+            let there = self.spot(i.clicks == 1)
+            if i.shift and self.selected { self.end = there } else {
+                self.part = if i.clicks == 1 { Letters } else if i.clicks == 2 { Words } else { Rows }
+                self.begin = there
+                self.end = there
+            }
+            self.selected = true
+            self.selecting = true
+        }
+        if self.selecting and i.held and i.mouse != Point(-1.0, -1.0) {
+            self.end = self.spot(self.part == Letters)
+            // Beyond the edges, the text moves.
+            let m = i.mouse
+            let away = if m.y < self.area.y { m.y - self.area.y } else { (m.y - self.area.y - self.area.h).max(0.0) }
+            if away != 0.0 and not self.screen.alternate {
+                self.up = (self.up - f64(away * 8.0 * ui.delta())).max(0.0).min(self.up_most())
+                ui.animate()
+            }
+        }
+        if self.selecting and (i.released or not i.held and not i.pressed) {
+            self.selecting = false
+            let (from, to) = self.range()
+            if before(from, to) { self.copy_selected(false) } else { self.selected = false }
+        }
+        if over and i.middle_pressed { self.paste(ui.selected()) }
+    }
+
+    // Keys and text. Returns whether the program got something.
+    take_keys(edit self): bool {
+        let i = ui.input()
+        if i.key is Some(k) and self.shortcut(k) { return false }
+        if self.searching {
+            self.take_search(i)
+            return false
+        }
+        if i.key.is_none() and i.typed.is_empty() { return false }
+        var bytes = Vec[u8].new()
+        keys.key_bytes(edit bytes, i.key, i.typed, self.screen)
+        if bytes.is_empty() { return false }
+        self.send(bytes)
+        self.changed = ui.seconds()
+        true
+    }
+
+    // ---- Searching
+
+    open_search(edit self) {
+        // What is selected is probably what somebody looks for.
+        let (from, to) = self.range()
+        let text = if before(from, to) and from.row == to.row { self.text_of(from, to) } else { copy self.search.text }
+        self.searching = true
+        self.fresh = true
+        // The nearest one above the end of what is shown
+        let end = self.screen.end_row()
+        self.from_row = end - u64((self.up / f64(self.cell.y)).max(0.0)).min(end)
+        self.look_for(text)
+    }
+
+    close_search(edit self) {
+        self.searching = false
+        self.search.start(copy self.search.text, self.screen)
+        self.current = None
+    }
+
+    look_for(edit self, text: str) {
+        self.search.start(text, self.screen)
+        self.current = None
+        self.all_found = false
+        ui.animate()
+    }
+
+    // Keys while the search is open
+    take_search(edit self, i: ui.Input) {
+        if i.key is Some(k) {
+            if k.key != Backspace and i.typed.is_empty() and not (k.ctrl or k.shift or k.alt) { self.fresh = false }
+            when k.key {
+                Escape -> { self.close_search(); return }
+                Enter -> { self.go_to_next(k.shift); return }
+                Up -> { self.go_to_next(false); return }
+                Down -> { self.go_to_next(true); return }
+                Backspace -> {
+                    var text = String.new()
+                    if not k.ctrl and not self.fresh {
+                        let count = self.search.text.chars().count()
+                        for (n, c) in self.search.text.chars().enumerate() { if n + 1 < count { text.push(c) } }
+                    }
+                    self.fresh = false
+                    self.look_for(text)
+                    return
+                }
+                Letter('u') -> { if k.ctrl { self.look_for(""); return } }
+                Letter('v') -> { if k.ctrl { self.paste(ui.clipboard()); return } }
+                else -> {}
+            }
+            if k.ctrl or k.alt { return }
+        }
+        if i.typed.is_empty() { return }
+        var text = if self.fresh { String.new() } else { copy self.search.text }
+        for c in i.typed.chars() { if u32(c) >= 32 { text.push(c) } }
+        self.fresh = false
+        self.look_for(text)
+    }
+
+    // The next place, or the one before. After the last one comes the first one.
+    go_to_next(edit self, down: bool) {
+        let count = self.search.count()
+        let Some(now) = self.current else { return }
+        if count == 0 { return }
+        let i = self.search.until(now.from)
+        let next = if down { if i + 1 < count { i + 1 } else { 0 } } else if i > 0 { i - 1 } else { count - 1 }
+        let f = self.search.get(next)
+        self.from_row = f.to.row + 1
+        self.go_to(f)
+    }
+
+    // Scrolls to a place, if it can't be seen.
+    go_to(edit self, f: Found) {
+        self.current = Some(f)
+        if self.screen.alternate { return }
+        let y = (f64(i64(f.from.row) - i64(self.screen.gone))) * f64(self.cell.y)
+        let room = f64(self.area.h) - f64(self.cell.y) * 3.0
+        if y + self.up >= 0.0 and y + self.up <= room { return }
+        let wanted = (room / 2.0 - y).max(0.0).min(self.up_most())
+        self.scroll = ui.Scroll.new()
+        // Short ways are smooth.
+        if (wanted - self.up).abs() < f64(self.area.h) * 2.0 { self.scroll.move_by(f32(self.up - wanted)) } else { self.up = wanted }
+        ui.animate()
+    }
+
+    go_on_searching(edit self) {
+        let start = Instant.now()
+        self.all_found = self.search.go_on(self.screen, () => start.elapsed().as_secs_f64() > 0.003)
+        if not self.all_found { ui.animate() }
+        let count = self.search.count()
+        if self.current is Some(f) {
+            // It may have been overwritten.
+            let i = self.search.until(f.from)
+            if i < count and self.search.get(i) == f { return }
+            self.current = None
+        }
+        if count == 0 { return }
+        let i = self.search.until(Spot(self.from_row, 0))
+        if i > 0 { self.go_to(self.search.get(i - 1)) } else if self.all_found { self.go_to(self.search.get(0)) }
+    }
+
+    draw_search(self) {
+        let font = ui.Font(size: self.size, family: Mono)
+        let s = self.screen
+        let (paper, ink) = (rgb(s.palette[screen.Background]), rgb(s.palette[screen.Text]))
+        let high = ui.whole_pixels(self.cell.y + 14.0)
+        let bar = Rect(self.place.x, self.place.y + self.place.h - high, self.place.w, high)
+        ui.fill(bar, paper.mix(ink, 0.1))
+        ui.fill(Rect(bar.x, bar.y, bar.w, ui.pixel()), paper.mix(ink, 0.25))
+        let y = ui.whole_pixels(bar.y + (high - self.cell.y) / 2.0)
+        let (c, r) = (Point(self.area.x + 6.0, bar.center().y - 1.5), 4.5)
+        ui.outline(Rect(c.x - r, c.y - r, r * 2.0, r * 2.0), ink, width: 1.4, radius: r)
+        ui.line(Point(c.x + r * 0.75, c.y + r * 0.75), Point(c.x + r * 1.7, c.y + r * 1.7), ink, width: 1.4)
+        let count = self.search.count()
+        var note = String.new()
+        if not self.search.text.is_empty() {
+            if self.current is Some(f) {
+                let n = self.search.until(f.from) + 1
+                note = "{count + 1 - n} of {count}{if self.all_found { "" } else { "+" }}"
+            } else if self.all_found { note = String.from("not found") } else { note = String.from("...") }
+        }
+        let size = ui.measure(note, font)
+        let right = bar.x + bar.w - (self.area.x - self.place.x) - size.x
+        ui.draw_text(note, Point(right, y), ink.mix(paper, 0.35), font)
+        let left = c.x + 18.0
+        let text: String = "{self.search.text}{ui.input().composing}"
+        let wide = ui.measure(text, font).x
+        let room = (right - left - 20.0).max(0.0)
+        ui.clip(Rect(left, bar.y, room, high)) {
+            let x = ui.whole_pixels(left - (wide + 4.0 - room).max(0.0))
+            if text.is_empty() { ui.draw_text("Search", Point(x, y), ink.mix(paper, 0.6), font) }
+            if self.fresh and not text.is_empty() { ui.fill(Rect(x - 2.0, y, wide + 4.0, self.cell.y), paper.mix(ink, 0.3)) }
+            ui.draw_text(text, Point(x, y), ink, font)
+            ui.fill(Rect(x + wide + 1.0, y, ui.whole_pixels(1.5).max(ui.pixel()), self.cell.y), rgb(s.palette[screen.Cursor]))
+        }
+        ui.type_at(Rect(left + wide.min(room), y, 2.0, self.cell.y))
+    }
+
+    // What was found in the rows that can be seen
+    seen(self): Vec[Found] {
+        var list = Vec[Found].new()
+        if not self.searching { return list }
+        let above = u64((self.up / f64(self.cell.y)).max(0.0)) + 2
+        let first = self.screen.gone - above.min(self.screen.gone)
+        var i = self.search.until(Spot(first, 0))
+        while i < self.search.count() {
+            let f = self.search.get(i)
+            if f.from.row > first + u64(self.screen.high) + 4 { break }
+            list.push(f)
+            i += 1
+        }
+        list
+    }
+
+    // ---- Output
+
+    // Reads what the program has written. If that is a lot, some of it has to
+    // wait for the next frame.
+    read(edit self, asked: bool, most: f64) {
+        let start = Instant.now()
+        let passed = () => start.elapsed().as_secs_f64() * 1000.0
+        if asked { self.shell.wait(3) }
+        let gone = self.screen.gone
+        var count = 0usize
+        repeat {
+            let got = self.shell.read(bytes => {
+                count += bytes.len
+                self.screen.feed(bytes)
+            })
+            if got {
+                if passed() > most and not (self.screen.holding and passed() < 20.0) {
+                    ui.animate()
+                    break
+                }
+                continue
+            }
+            if self.shell.ended { break }
+            // Half of a change isn't shown, and a program that writes a lot
+            // goes on in a moment.
+            let more = self.screen.holding and passed() < 20.0 or count > 30_000 and passed() < most
+            if not (more and self.shell.wait(2)) { break }
+        }
+        if self.screen.holding and passed() >= 20.0 { self.screen.holding = false }
+        if count == 0 { return }
+        self.news = true
+        if self.screen.bell {
+            self.screen.bell = false
+            self.bell = true
+        }
+        // What is shown of the history stays where it is.
+        if self.up > 0.0 { self.up = (self.up + f64(self.screen.gone - gone) * f64(self.cell.y)).min(self.up_most()) }
+        if self.selected and self.begin.row.min(self.end.row) < self.screen.first_row() { self.selected = false }
+        if self.screen.replies.len > 0 {
+            self.shell.send(self.screen.replies)
+            self.screen.replies.clear()
+        }
+        if self.screen.new_title {
+            self.screen.new_title = false
+            self.named = 0.0
+        }
+        if self.screen.copied.take() is Some(text) { ui.set_clipboard(text) }
+    }
+
+    fit(edit self) {
+        let (p, pad) = (self.place, self.config.pad * 4.0 / 3.0)
+        self.cell = ui.grid_size(ui.Font(size: self.size, family: Mono))
+        let (w, h) = ((p.w - pad * 2.0).max(1.0), (p.h - pad * 2.0).max(1.0))
+        let (wide, high) = (usize((w / self.cell.x).floor()).max(2), usize((h / self.cell.y).floor()).max(1))
+        self.area = Rect(ui.whole_pixels(p.x + pad), ui.whole_pixels(p.y + pad), w, h)
+        let (cell_wide, cell_high) = (self.cell.x / ui.pixel(), self.cell.y / ui.pixel())
+        let other_cell = cell_wide != self.screen.cell_wide or cell_high != self.screen.cell_high
+        self.screen.cell_wide = cell_wide
+        self.screen.cell_high = cell_high
+        self.screen.shows_pictures = self.config.pictures != Off
+        if wide != self.screen.wide or high != self.screen.high or other_cell {
+            self.screen.resize(wide, high)
+            self.shell.resize(wide, high, f32(wide) * cell_wide, f32(high) * cell_high)
+            self.selected = false
+            self.up = self.up.min(self.up_most())
+            if self.searching { self.look_for(copy self.search.text) }
+        }
+    }
+
+    // What has to be done in every frame, whether the tab is shown or not.
+    // `most` is how many milliseconds reading may take.
+    export listen(edit self, asked: bool, most: f64) {
+        self.shell.flush()
+        self.read(asked, most)
+        if self.shell.flush() { ui.redraw_after(0.005) }
+        if not self.shell.ended { ui.watch(self.shell.file) }
+    }
+
+    // What to call the tab: the title that the program has set, or else the
+    // program, or the folder in which the shell is
+    export title(edit self): String {
+        if ui.seconds() - self.named > 0.4 or self.named == 0.0 {
+            self.named = ui.seconds()
+            // Many shells set the title to `name@computer:folder`, and leave it
+            // like this while a program runs.
+            let (place, folder) = self.screen.title.split_once(':') else ("", "")
+            let of_shell = place.contains('@') and not place.contains(' ')
+            self.name = if self.screen.title.is_empty() or of_shell and self.shell.is_busy() { self.shell.name() } else if of_shell {
+                String.from(folder.trim())
+            } else { copy self.screen.title }
+        }
+        copy self.name
+    }
+
+    // The folder for a new tab
+    export folder(self): String = if self.screen.folder.is_empty() { self.shell.folder() } else { copy self.screen.folder }
+
+    // Shows the tab in a part of the window. `taken` says that the key of this
+    // frame was for something else.
+    export frame(edit self, place: Rect, taken: bool, most: f64) {
+        self.place = place
+        self.fit()
+        let asked = not taken and self.take_keys()
+        self.take_mouse()
+        if ui.in_front() != self.in_front { self.look_at(ui.in_front()) }
+        self.listen(asked, most)
+        self.news = false
+        self.bell = false
+
+        if self.searching { self.go_on_searching() }
+        let cursor = if self.searching { 0 } else { self.cursor_kind() }
+        self.look_after_pictures()
+        let s = self.screen
+        let (from, to) = self.range()
+        let i = ui.input()
+        var (link_from, link_to) = (Spot(0, 0), Spot(0, 0))
+        if i.ctrl and s.mouse == Nothing and self.link_at(self.spot(false)) is Some((_, a, b)) {
+            link_from = a
+            link_to = b
+            ui.link_mouse()
+        }
+        paint.draw(s, paint.Look(
+            self.area, self.cell, self.size, f32(self.up), self.config.ligatures, from, to, self.config.marked, self.config.marked_ink,
+            cursor, link_from, link_to, self.seen(), self.current
+        ), self.gallery)
+        self.draw_bar()
+        if self.searching {
+            self.draw_search()
+            return
+        }
+        let place = Rect(
+            self.area.x + f32(s.grid.x) * self.cell.x, self.area.y + f32(s.grid.y) * self.cell.y + f32(self.up), self.cell.x, self.cell.y
+        )
+        if not i.composing.is_empty() {
+            let size = ui.measure(i.composing, ui.Font(size: self.size, family: Mono))
+            ui.fill(Rect(place.x, place.y, size.x, self.cell.y), self.config.marked)
+            ui.draw_text(i.composing, Point(place.x, place.y), rgb(s.palette[screen.Text]), ui.Font(size: self.size, family: Mono))
+        }
+        ui.type_at(place)
+    }
+
+    // Another tab or window gets the keys, or this one again.
+    export look_at(edit self, on: bool) {
+        if self.in_front == on { return }
+        self.in_front = on
+        self.changed = ui.seconds()
+        if self.screen.focus { self.shell.send((if on { "\x1b[I" } else { "\x1b[O" }).bytes()) }
+    }
+
+    look_after_pictures(edit self) {
+        let above = u64((self.up / f64(self.cell.y)).max(0.0))
+        let first = self.screen.gone - (above + 1).min(self.screen.gone)
+        self.gallery.look_after(edit self.screen, first, first + u64(self.screen.high) + 2)
+    }
+
+    // How the cursor looks now; it blinks for a while after the last change.
+    cursor_kind(edit self): u32 {
+        let s = self.screen
+        if (s.grid.x, s.grid.y) != self.cursor {
+            self.cursor = (s.grid.x, s.grid.y)
+            self.changed = ui.seconds()
+        }
+        if not s.cursor_shown { return 0 }
+        if not self.in_front { return 4 }
+        let look = if s.cursor_look == 0 { self.config.cursor_look } else { s.cursor_look }
+        if look % 2 == 1 {
+            let blinks = ((ui.seconds() - self.changed).max(0.0) / Blink).floor()
+            if blinks < 24.0 {
+                ui.redraw_after((blinks + 1.0) * Blink - (ui.seconds() - self.changed) + 0.001)
+                if blinks % 2.0 == 1.0 { return 0 }
+            }
+        }
+        if look <= 2 { 1 } else if look <= 4 { 2 } else { 3 }
+    }
+
+    // Shows how far it is scrolled back.
+    draw_bar(self) {
+        if self.up < 1.0 { return }
+        let all = self.up_most() + f64(self.area.h)
+        let high = f32(f64(self.area.h) / all * f64(self.area.h)).max(28.0)
+        let y = (self.area.h - high) * (1.0 - f32(self.up / self.up_most().max(1.0)))
+        ui.fill(Rect(self.place.x + self.place.w - 7.0, self.area.y + y, 4.0, high), ui.Color(0.5, 0.55, 0.6, 0.55), radius: 2.0)
+    }
+}
+
+const Blink: f64 = 0.5
+
+held(i: ui.Input): u32 = (if i.shift { 4 } else { 0 }) + (if i.alt { 8 } else { 0 }) + (if i.ctrl { 16 } else { 0 })
+
+// Points have 72 to an inch, and the units of the display 96.
+export text_size(c: Config): f32 = c.font_size * 96.0 / 72.0

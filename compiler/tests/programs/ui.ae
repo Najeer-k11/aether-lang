@@ -100,6 +100,27 @@ clips(): () ! ui.WindowError {
     print("after {same(p.at(190, 150), Blue)} {same(p.at(170, 130), ui.White)}")
 }
 
+images(): () ! ui.WindowError {
+    // Red and blue above, green and clear below
+    let pixels = [255u8, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 0, 0, 0]
+    var kept: ui.Image? = None
+    var same_as_letters = false
+    let p = try ui.picture(200, 100, [Input(), Input()]) {
+        ui.background(ui.White)
+        if kept is None { kept = Some(ui.Image.new(2, 2, pixels)) }
+        if kept is Some(image) {
+            ui.fill(Rect(0, 0, 60, 60), ui.Black)
+            ui.draw_image(image, Rect(0, 0, 80, 80))
+            ui.fill(Rect(10, 10, 5, 5), ui.White)
+            ui.draw_image(image, Rect(100, 0, 80, 80), part: Rect(0.5, 0, 0.5, 0.5), alpha: 0.5)
+        }
+        // One letter is never a sign of several.
+        same_as_letters = ui.draw_signs("a", Rect(0, 90, 10, 10), ui.Black, Font(family: Mono))
+    }
+    print("image {same(p.at(5, 5), Red)} {same(p.at(75, 5), Blue)} {same(p.at(5, 75), Color(0, 1, 0))} {same(p.at(75, 75), ui.White)} {same(p.at(12, 12), ui.White)}")
+    print("part {same(p.at(140, 40), Color(0.5, 0.5, 1))} {same(p.at(90, 40), ui.White)} {same_as_letters}")
+}
+
 // Scrolls something for a while. Returns where it was after each frame.
 scrolled(inputs: [Input], from: f64, height: f32): Vec[f64] ! ui.WindowError {
     var s = ui.Scroll.new(from)
@@ -432,6 +453,7 @@ main() {
     print("{c:?} {ui.White.mix(ui.Black, 0.25).r} {Rect(0, 0, 10, 10).inset(2).contains(Point(1, 5))}")
     texts() catch { e -> print(e) }
     clips() catch { e -> print(e) }
+    images() catch { e -> print(e) }
     scrolls() catch { e -> print(e) }
     places() catch { e -> print(e) }
     clicks() catch { e -> print(e) }
@@ -439,4 +461,25 @@ main() {
     typing()
     forms()
     rests() catch { e -> print(e) }
+    grids() catch { e -> print(e) }
+}
+
+// Single characters, each in a cell of its own
+grids() ! ui.WindowError {
+    let font = ui.Font(size: 20, family: Mono)
+    var cell = Point(0, 0)
+    let p = try ui.picture(200, 60, [Input()]) {
+        ui.background(ui.White)
+        cell = ui.grid_size(font)
+        for i in 0u32..<5 { ui.draw_char(65 + i, Rect(f32(i) * cell.x, 10, cell.x, cell.y), ui.Black, font) }
+        ui.draw_char(0x4E2D, Rect(100, 10, cell.x * 2.0, cell.y), Red, font, wide: true)
+    }
+    // How many points with ink there are from one column to another
+    let ink = (from: u32, to: u32) => {
+        var n = 0
+        for y in 0u32..<60 { for x in from..<to { if p.at(x, y).g < 0.5 { n += 1 } } }
+        n
+    }
+    let w = u32(cell.x)
+    print("grid {cell.x == cell.x.round() and cell.y > cell.x} {(0u32..<5).all(i => ink(i * w, (i + 1) * w) > 20)} {ink(5 * w, 100)} {ink(100, 100 + 2 * w) > 40} {ink(100 + 2 * w, 200)}")
 }

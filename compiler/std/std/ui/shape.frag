@@ -8,6 +8,8 @@ layout(location = 5) flat in float scale;
 
 // All glyphs, in pixels of the display
 layout(set = 2, binding = 0) uniform sampler2D atlas;
+// The picture that is being drawn
+layout(set = 2, binding = 1) uniform sampler2D picture;
 
 layout(location = 0) out vec4 result;
 
@@ -40,6 +42,12 @@ void main() {
         return;
     }
     vec2 extent = place.zw / 2.0;
+    if (form.w == 3.0) {
+        // Its colors are multiplied by their alpha already.
+        result = texture(picture, edge.xy + (at - place.xy) / place.zw * edge.zw) * color.a;
+        if (form.x > 0.0) result *= cover(outside_box(at - place.xy - extent, extent, min(form.x, min(extent.x, extent.y))));
+        return;
+    }
     float radius = min(form.x, min(extent.x, extent.y));
     float d = outside_box(at - place.xy - extent, extent, radius);
     if (form.z > 0.0) {

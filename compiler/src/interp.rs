@@ -369,10 +369,14 @@ impl Interp {
         }
     }
 
-    /// Stops the program before it asks for absurd amounts of memory.
-    pub fn room(&self, count: usize) -> Run<()> {
+    /// Stops the program before it asks for absurd amounts of memory. With a
+    /// limit of steps, many large blocks count as well.
+    pub fn room(&mut self, count: usize) -> Run<()> {
         let most = if self.options.steps.is_some() { 1 << 16 } else { 1 << 32 };
-        if count > most { trap(format!("there is no memory for {count} elements")) } else { Ok(()) }
+        if count > most {
+            return trap(format!("there is no memory for {count} elements"));
+        }
+        self.count_steps(count as u64 / 16)
     }
 
     // ---- Types ------------------------------------------------------------

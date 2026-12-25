@@ -1,0 +1,70 @@
+// Open files, also those that only exist in memory.
+import core.ptr
+
+extern "c" {
+    open_file(name: str, how: i32): i32 = "open"
+    close_file(file: i32): i32 = "close"
+    delete_file(name: str): i32 = "unlink"
+    seek(file: i32, to: i64, from: i32): i64 = "lseek"
+    read_part(file: i32, edit to: [u8], size: usize, from: i64): i64 = "pread"
+    write_part(file: i32, from: [u8], size: usize): i64 = "write"
+    memory_file(name: str, how: u32): i32 = "memfd_create"
+}
+
+export type File { export number: i32 }
+File can Drop { drop(move self) { trust "nothing else uses the file" { close_file(self.number) } } }
+
+// Opens a file for reading. Only files that have a size count, so that a
+// program can't make the terminal wait for a device.
+export open(name: str): File? {
+    trust "the result is checked" {
+        let n = open_file(name, 0x80000 | 0x800 | 0x100)
+        if n < 0 { return None }
+        let file = File(n)
+        if file.size() == 0 { return None }
+        Some(move file)
+    }
+}
+
+export in_memory(bytes: [u8]): File? {
+    trust "the list is as long as it says" {
+        let n = memory_file("picture", 1)
+        if n < 0 { return None }
+        let file = File(n)
+        var done = 0usize
+        while done < bytes.len {
+            let wrote = write_part(n, bytes[done..<bytes.len], bytes.len - done)
+            if wrote <= 0 { return None }
+            done += usize(wrote)
+        }
+        Some(move file)
+    }
+}
+
+export remove(name: str) { trust "this only needs the name" { delete_file(name) } }
+
+File has {
+    export size(self): usize {
+        trust "the file is open" {
+            let n = seek(self.number, 0, 2)
+            seek(self.number, 0, 0)
+            if n < 0 or n > 4_000_000_000 { 0 } else { usize(n) }
+        }
+    }
+
+    // At most `size` bytes from a place on
+    export read(self, from: usize, size: usize): Vec[u8] {
+        let size = size.min(self.size() - from.min(self.size()))
+        var bytes = Vec[u8].filled(0, len: size)
+        var done = 0usize
+        trust "the list is as long as it says" {
+            while done < size {
+                let n = read_part(self.number, edit bytes[done..<size], size - done, i64(from + done))
+                if n <= 0 { break }
+                done += usize(n)
+            }
+        }
+        bytes.truncate(done)
+        bytes
+    }
+}

@@ -1,0 +1,150 @@
+// Draws the characters that boxes, bars and graphs consist of. Those of a font
+// don't quite reach the edges of a cell, so there would be gaps between them.
+import std.ui
+import std.ui.{Rect, Point, Color}
+
+// Which lines go from the middle to the left, up, to the right and down, with
+// two bits for each: 1 is thin, 2 is thick and 3 is double. From U+2500 on;
+// the ones with 0 are drawn in another way.
+const Arms: [u8; 128] = [
+    0x11, 0x22, 0x44, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x60, 0x90, 0xA0,
+    0x41, 0x42, 0x81, 0x82, 0x14, 0x24, 0x18, 0x28, 0x05, 0x06, 0x09, 0x0A, 0x54, 0x64, 0x58, 0x94,
+    0x98, 0x68, 0xA4, 0xA8, 0x45, 0x46, 0x49, 0x85, 0x89, 0x4A, 0x86, 0x8A, 0x51, 0x52, 0x61, 0x62,
+    0x91, 0x92, 0xA1, 0xA2, 0x15, 0x16, 0x25, 0x26, 0x19, 0x1A, 0x29, 0x2A, 0x55, 0x56, 0x65, 0x66,
+    0x59, 0x95, 0x99, 0x5A, 0x69, 0x96, 0xA5, 0x6A, 0xA6, 0x9A, 0xA9, 0xAA, 0x00, 0x00, 0x00, 0x00,
+    0x33, 0xCC, 0x70, 0xD0, 0xF0, 0x43, 0xC1, 0xC3, 0x34, 0x1C, 0x3C, 0x07, 0x0D, 0x0F, 0x74, 0xDC,
+    0xFC, 0x47, 0xCD, 0xCF, 0x73, 0xD1, 0xF3, 0x37, 0x1D, 0x3F, 0x77, 0xDD, 0xFF, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x10, 0x40, 0x02, 0x08, 0x20, 0x80, 0x21, 0x84, 0x12, 0x48
+]
+
+// The four quarters of a cell, from U+2596 on: 1 is the upper left one, 2 the
+// upper right one, 4 the lower left one and 8 the lower right one.
+const Quarters: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14]
+
+export draws(c: u32): bool = c >= 0x2500 and c < 0x25A0 or c >= 0x2800 and c < 0x2900
+
+export draw(c: u32, r: Rect, color: Color) {
+    let px = ui.pixel()
+    // Rectangles of whole pixels
+    let part = (x0: f32, y0: f32, x1: f32, y1: f32) => {
+        let (left, top) = (ui.whole_pixels(r.x + x0), ui.whole_pixels(r.y + y0))
+        ui.fill(Rect(left, top, ui.whole_pixels(r.x + x1) - left, ui.whole_pixels(r.y + y1) - top), color)
+    }
+    if c >= 0x2800 {
+        // Two columns with four points each
+        let bits = c - 0x2800
+        let size = ui.whole_pixels((r.w / 3.2).min(r.h / 5.0)).max(px)
+        for i in 0u32..<8 {
+            if (bits >> i) & 1 == 0 { continue }
+            let (column, line) = if i < 6 { (i / 3, i % 3) } else { (i - 6, 3) }
+            let x = ui.whole_pixels(r.x + r.w * (0.25 + 0.5 * f32(column)) - size / 2.0)
+            let y = ui.whole_pixels(r.y + r.h * (0.125 + 0.25 * f32(line)) - size / 2.0)
+            ui.fill(Rect(x, y, size, size), color)
+        }
+        return
+    }
+    if c >= 0x2580 {
+        let (w, h) = (r.w, r.h)
+        when c {
+            0x2580 -> part(0.0, 0.0, w, h / 2.0)
+            0x2581..=0x2588 -> part(0.0, h - h * f32(c - 0x2580) / 8.0, w, h)
+            0x2589..=0x258F -> part(0.0, 0.0, w * f32(0x2590 - c) / 8.0, h)
+            0x2590 -> part(w / 2.0, 0.0, w, h)
+            0x2591..=0x2593 -> ui.fill(r, color.alpha(color.a * f32(c - 0x2590) / 4.0))
+            0x2594 -> part(0.0, 0.0, w, h / 8.0)
+            0x2595 -> part(w * 7.0 / 8.0, 0.0, w, h)
+            else -> {
+                let bits = Quarters[usize(c - 0x2596)]
+                if bits & 1 != 0 { part(0.0, 0.0, w / 2.0, h / 2.0) }
+                if bits & 2 != 0 { part(w / 2.0, 0.0, w, h / 2.0) }
+                if bits & 4 != 0 { part(0.0, h / 2.0, w / 2.0, h) }
+                if bits & 8 != 0 { part(w / 2.0, h / 2.0, w, h) }
+            }
+        }
+        return
+    }
+
+    let thin = ui.whole_pixels(r.h / 18.0).max(px)
+    let thick = thin * 2.0 + (if thin < px * 1.5 { px } else { 0.0 })
+    // The upper left corner of the point in the middle
+    let (cx, cy) = (ui.whole_pixels((r.w - thin) / 2.0), ui.whole_pixels((r.h - thin) / 2.0))
+    let arms = Arms[usize(c - 0x2500)]
+    if arms != 0 {
+        let (left, up, right, down) = (arms & 3, (arms >> 2) & 3, (arms >> 4) & 3, arms >> 6)
+        // How far two lines are away from the middle
+        let d = (thin + px).max(ui.whole_pixels(r.w / 8.0))
+        let size = (kind: u8) => if kind == 2 { thick } else { thin }
+        let start = (middle: f32, kind: u8) => if kind == 2 { middle - ui.whole_pixels((thick - thin) / 2.0) } else { middle }
+
+        // Where a single line ends: at the far side of what it meets
+        let across = up.max(down)
+        let (near_x, far_x) = if across == 3 { (cx - d, cx + d + thin) } else { (start(cx, across), start(cx, across) + size(across)) }
+        if left == 1 or left == 2 {
+            let end = if up == 3 and down == 3 and right == 0 { cx - d + thin } else { far_x }
+            part(0.0, start(cy, left), if right == 0 { end } else { cx + thin }, start(cy, left) + size(left))
+        }
+        if right == 1 or right == 2 {
+            let from = if up == 3 and down == 3 and left == 0 { cx + d } else { near_x }
+            part(if left == 0 { from } else { cx }, start(cy, right), r.w, start(cy, right) + size(right))
+        }
+        let along = left.max(right)
+        let (near_y, far_y) = if along == 3 { (cy - d, cy + d + thin) } else { (start(cy, along), start(cy, along) + size(along)) }
+        if up == 1 or up == 2 {
+            let end = if left == 3 and right == 3 and down == 0 { cy - d + thin } else { far_y }
+            part(start(cx, up), 0.0, start(cx, up) + size(up), if down == 0 { end } else { cy + thin })
+        }
+        if down == 1 or down == 2 {
+            let from = if left == 3 and right == 3 and up == 0 { cy + d } else { near_y }
+            part(start(cx, down), if up == 0 { from } else { cy }, start(cx, down) + size(down), r.h)
+        }
+
+        // Double lines: each of the two ends at the line that it meets first.
+        let meets = (first: u8, second: u8, near: f32, middle: f32, far: f32) => if first == 3 { near } else if second == 3 { far } else { middle }
+        if left == 3 {
+            part(0.0, cy - d, meets(up, down, cx - d + thin, cx + thin, cx + d + thin), cy - d + thin)
+            part(0.0, cy + d, meets(down, up, cx - d + thin, cx + thin, cx + d + thin), cy + d + thin)
+        }
+        if right == 3 {
+            part(meets(up, down, cx + d, cx, cx - d), cy - d, r.w, cy - d + thin)
+            part(meets(down, up, cx + d, cx, cx - d), cy + d, r.w, cy + d + thin)
+        }
+        if up == 3 {
+            part(cx - d, 0.0, cx - d + thin, meets(left, right, cy - d + thin, cy + thin, cy + d + thin))
+            part(cx + d, 0.0, cx + d + thin, meets(right, left, cy - d + thin, cy + thin, cy + d + thin))
+        }
+        if down == 3 {
+            part(cx - d, meets(left, right, cy + d, cy, cy - d), cx - d + thin, r.h)
+            part(cx + d, meets(right, left, cy + d, cy, cy - d), cx + d + thin, r.h)
+        }
+        return
+    }
+
+    when c {
+        // Round corners: one corner of a large round box
+        0x256D..=0x2570 -> ui.clip(r) {
+            let far = r.h * 3.0
+            let (x, y) = (r.x + cx, r.y + cy)
+            let (across, down) = when c {
+                0x256D -> (x, y)
+                0x256E -> (x + thin - far, y)
+                0x256F -> (x + thin - far, y + thin - far)
+                else -> (x, y + thin - far)
+            }
+            ui.outline(Rect(across, down, far, far), color, width: thin, radius: (r.w - cx).min(r.h - cy))
+        }
+        0x2571..=0x2573 -> ui.clip(r) {
+            if c != 0x2572 { ui.line(Point(r.x + r.w, r.y), Point(r.x, r.y + r.h), color, width: thin) }
+            if c != 0x2571 { ui.line(Point(r.x, r.y), Point(r.x + r.w, r.y + r.h), color, width: thin) }
+        }
+        else -> {
+            // Lines with gaps
+            let count = when c { 0x2504..=0x2507 -> 3, 0x2508..=0x250B -> 4, else -> 2 }
+            let size = if c % 2 == 1 { thick } else { thin }
+            let upright = if c < 0x2540 { c & 2 != 0 } else { c >= 0x254E }
+            for i in 0..<count {
+                let (from, to) = ((f32(i) + 0.2) / f32(count), (f32(i) + 0.8) / f32(count))
+                if upright { part(cx, r.h * from, cx + size, r.h * to) } else { part(r.w * from, cy, r.w * to, cy + size) }
+            }
+        }
+    }
+}

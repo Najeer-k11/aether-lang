@@ -1,0 +1,132 @@
+// Pictures made of letters. For each cell, the letter is chosen whose shape is
+// closest to that part of the picture, so that edges stay visible.
+import terminal.grid
+import terminal.grid.Cell
+import terminal.letters.Letters
+
+// How many points of the picture each cell needs
+export const Across: usize = 3
+export const Down: usize = 6
+
+// The strongest part of a letter covers about this much of its place.
+const Full: f32 = 0.62
+
+// Letters for even places, from empty to full
+const Ramp: [u8; 13] = [b' ', b'.', b':', b'-', b'~', b'+', b'=', b'*', b'o', b'%', b'#', b'8', b'@']
+
+bright(r: f32, g: f32, b: f32): f32 = r * 0.299 + g * 0.587 + b * 0.114
+
+// `pixels` has red, green, blue and alpha of `cols * 3` times `rows * 6`
+// points. `paper` is the color of the background.
+export draw(pixels: [u8], cols: usize, rows: usize, paper: u32): Vec[Cell] {
+    let back = [f32((paper >> 16) & 255), f32((paper >> 8) & 255), f32(paper & 255)]
+    let dark = bright(back[0], back[1], back[2]) < 128.0
+
+    // The letters, each with the sum of its squares
+    var shapes = Vec[[f32; 18]].new()
+    var squares = Vec[f32].new()
+    for l in Letters {
+        var shape = [0.0f32; 18]
+        var sum: f32 = 0.0
+        for i in 0usize..<18 {
+            shape[i] = f32(l[i]) / 255.0
+            sum += shape[i] * shape[i]
+        }
+        shapes.push(shape)
+        squares.push(sum)
+    }
+
+    // The darkest and the brightest parts, without the few most extreme ones,
+    // so that pale pictures use all letters, too
+    var counts = [0u32; 256]
+    var total = 0u32
+    for i in 0..<pixels.len / 4 {
+        if pixels[i * 4 + 3] < 32 { continue }
+        let v = bright(f32(pixels[i * 4]), f32(pixels[i * 4 + 1]), f32(pixels[i * 4 + 2]))
+        counts[usize(v.min(255.0))] += 1
+        total += 1
+    }
+    var (low, high, seen) = (0usize, 255usize, 0u32)
+    while low < 255 and seen + counts[low] <= total / 50 { seen += counts[low]; low += 1 }
+    seen = 0
+    while high > low and seen + counts[high] <= total / 50 { seen += counts[high]; high -= 1 }
+    // Not more than that, or noise in an even picture would be all there is
+    let from = f32(low).min(110.0)
+    let to = f32(high).max(from + 60.0)
+
+    // In a dark picture the darker half gets brighter, or it would be empty.
+    var middle = 0usize
+    seen = 0
+    while middle < 255 and seen + counts[middle] <= total / 2 { seen += counts[middle]; middle += 1 }
+    let half = ((f32(middle) - from) / (to - from)).max(0.03).min(0.97)
+    let half = if dark { half } else { 1.0 - half }
+    let bend = (f32.ln(0.42) / half.ln()).max(0.45).min(1.3)
+
+    var made = Vec[Cell].with_capacity(cols * rows)
+    let wide = cols * Across
+    for y in 0..<rows {
+        for x in 0..<cols {
+            var light = [0.0f32; 18]
+            var (r, g, b, a): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+            var (sum, most, least): (f32, f32, f32) = (0.0, 0.0, 1.0)
+            for v in 0..<Down {
+                for u in 0..<Across {
+                    let i = ((y * Down + v) * wide + x * Across + u) * 4
+                    let clear = 1.0 - f32(pixels[i + 3]) / 255.0
+                    let (pr, pg, pb) = (f32(pixels[i]) + back[0] * clear, f32(pixels[i + 1]) + back[1] * clear, f32(pixels[i + 2]) + back[2] * clear)
+                    r += pr
+                    g += pg
+                    b += pb
+                    a += 1.0 - clear
+                    var l = ((bright(pr, pg, pb) - from) / (to - from)).max(0.0).min(1.0)
+                    if not dark { l = 1.0 - l }
+                    l = l.pow(bend)
+                    // Nothing where the picture is clear
+                    l *= 1.0 - clear
+                    light[v * Across + u] = l
+                    sum += l
+                    most = most.max(l)
+                    least = least.min(l)
+                }
+            }
+            if a < 0.5 { made.push(Cell()); continue }
+            // Edges get stronger: what is darker than the brightest part of
+            // the cell counts for less.
+            var wanted = [0.0f32; 18]
+            for i in 0usize..<18 { wanted[i] = if most > 0.02 { most * (light[i] / most).pow(1.35) * Full } else { 0.0 } }
+            var (best, found) = (f32.MAX, 0usize)
+            if most - least < 0.22 {
+                // Without an edge only the brightness counts.
+                found = usize(Ramp[usize(sum / 18.0 * f32(Ramp.len - 1) + 0.5)]) - 32
+            } else {
+                for (n, shape) in shapes.enumerate() {
+                    var both: f32 = 0.0
+                    for i in 0usize..<18 { both += shape[i] * wanted[i] }
+                    let away = squares[n] - 2.0 * both
+                    if away < best {
+                        best = away
+                        found = n
+                    }
+                }
+            }
+            // The letter has the color of the cell, but stronger, because it
+            // covers only a part of it. The rest is a dim shade of it.
+            let (mr, mg, mb) = (r / 18.0, g / 18.0, b / 18.0)
+            let average = sum / 18.0
+            let color = (v: f32, by: f32) => u32(v * by + 0.5).min(255)
+            var (ink, behind) = (0u32, 0u32)
+            if dark {
+                let top = mr.max(mg).max(mb).max(1.0)
+                let by = (255.0 * (0.4 + 0.6 * average.sqrt()) / top).max(1.0)
+                ink = color(mr, by) << 16 | color(mg, by) << 8 | color(mb, by)
+                behind = color(mr * 0.36 + back[0] * 0.3, 1.0) << 16 | color(mg * 0.36 + back[1] * 0.3, 1.0) << 8 | color(mb * 0.36 + back[2] * 0.3, 1.0)
+            } else {
+                ink = color(mr, 0.55) << 16 | color(mg, 0.55) << 8 | color(mb, 0.55)
+                let mix = (v: f32, p: f32) => u32((p + (v - p) * 0.4).max(0.0).min(255.0))
+                behind = mix(mr, back[0]) << 16 | mix(mg, back[1]) << 8 | mix(mb, back[2])
+            }
+            made.push(Cell(u32(found) + 32, grid.Exact | ink, if a > 12.0 { grid.Exact | behind } else { 0 }, grid.Alone))
+        }
+    }
+    made
+}

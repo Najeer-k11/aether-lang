@@ -8,3 +8,7 @@ type MapFlags = Shared | Private | Anonymous | Fixed can Eq, Debug, BitOr, Trivi
 
 mmap(address: *var u8, len: usize, protection: Protection, flags: MapFlags): *var u8 ! Errno uses io, trust
 munmap(address: *var u8, len: usize) ! Errno uses io, trust
+
+// Waits until one of these open files has something to read, or was closed at
+// its other end, but not longer than the limit. Other tasks go on meanwhile.
+wait_readable(files: [i32], milliseconds: i32): bool uses io, suspend

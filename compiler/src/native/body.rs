@@ -162,6 +162,7 @@ fn library_waits(owner: &str, name: &str) -> bool {
         "TcpListener" => name == "accept",
         "std.time" => name == "sleep" || name == "with_timeout",
         "std.task" => name == "join_all",
+        "std.os.posix" => name == "wait_readable",
         "core.arch" => name == "spin_hint",
         _ => false,
     }

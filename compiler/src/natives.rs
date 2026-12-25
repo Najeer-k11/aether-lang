@@ -1388,6 +1388,19 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
             _ => shape(),
         },
 
+        // Only native code can open files that this could wait for.
+        ("std.os.posix", "wait_readable") => |m, _, a| {
+            let wait = match &a[1] {
+                Value::Int(n) => Value::Int(*n * 1_000_000),
+                end => end.clone(),
+            };
+            match sleep_until(m, vec![wait]) {
+                Ok(_) => Ok(Value::Bool(false)),
+                Err(Stop::Block(w, mut end)) => Err(Stop::Block(w, vec![a[0].clone(), end.remove(0)])),
+                Err(e) => Err(e),
+            }
+        },
+
         // ---- Vectors
         ("simd", "zero") => |m, n, _| { let (_, k) = lanes(m, n.result)?; Ok(Value::List(vec![Value::Float(0.0); k])) },
         ("simd", "splat") => |m, n, a| { let (_, k) = lanes(m, n.result)?; Ok(Value::List(vec![a[0].clone(); k])) },

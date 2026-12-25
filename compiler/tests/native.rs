@@ -227,6 +227,7 @@ fn ui() {
         hovered true false\noutside false\ncovered false\nclip true true true true true\n\
         inner true true true true true true\nline true true true true\ncircle true true true\n\
         letters false true false\nafter true true\n\
+        image true true true true true\npart true true false\n\
         wheel 100 true true true 4400 0\nat the start 0 50\nelsewhere 0\nflick true true true true\n\
         bounce true 4400\npulled true 0\nshorter 400\nfingers true\nfingers true\nfingers true\n\
         fixed: 10 20 50 20\nfills: 70 10 280 40\nas high as the row: 360 10 30 40\nat the end: 330 55 60 10\n\
@@ -288,7 +289,7 @@ fn ui() {
         line break pasted: \"a b c|\" 0\n\
         composing: \"aక|b\" 0\n\
         fields 3 5 24\n\
-        rests true\n";
+        rests true\ngrid true true 0 true 0\n";
     assert_eq!(out, wanted, "{err}");
 }
 

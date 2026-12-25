@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AETHER Terminal
+Comment=A fast terminal
+Exec=HOME/.local/bin/aether-terminal
+Icon=aether-terminal
+Categories=System;TerminalEmulator;
+StartupWMClass=aether-terminal

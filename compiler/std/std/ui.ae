@@ -7,6 +7,7 @@
 // A frame is only drawn when something happened, unless `ui.animate()` asks
 // for the next one. Needs SDL3 and a graphics card with Vulkan.
 import core.{mem, ptr}
+import std.os.posix
 import std.time
 import std.ui.{gpu, glyphs, layout, editing}
 
@@ -52,7 +53,8 @@ export rgb(hex: u32): Color {
 
 export type Key =
     | Escape | Enter | Tab | Space | Backspace | Delete
-    | Left | Right | Up | Down | Home | End | PageUp | PageDown
+    | Left | Right | Up | Down | Home | End | PageUp | PageDown | Insert
+    | F(u32)       // F(1) to F(24)
     | Letter(char) // also digits and signs, always in lowercase
     | Unknown(u32)
 Key can Eq, Debug, Copy
@@ -70,13 +72,16 @@ export type Input {
     export pressed: bool = false  // it went down
     export released: bool = false // it came up
     export right_pressed: bool = false
+    export right_released: bool = false
     export middle_pressed: bool = false
+    export middle_released: bool = false
     export clicks: i32 = 1        // 2 if it is a double click
-    export shift: bool = false    // held while the button went down
+    // Keys that are held, for example during a click
+    export shift: bool = false, export ctrl: bool = false, export alt: bool = false
     export wheel: Point = Point(0.0, 0.0) // steps of a mouse wheel; up is positive
     export swipe: Point = Point(0.0, 0.0) // two fingers on a touchpad, in the units of the app
     export key: KeyPress? = None
-    // What was typed, if a `field` has the cursor. A key often makes another
+    // What was typed, if a `field` has the cursor, or after `type_at`. A key often makes another
     // text than its name, and some texts need several keys.
     export typed: String = String.new()
     export composing: String = String.new() // isn't finished yet
@@ -162,11 +167,17 @@ type Frame {
     in_front: bool // keys go to this window
     wake: f64      // when a frame is needed even if nothing happens
     looks: i32     // of the mouse
+    title: String?      // a new one
+    types: bool         // the app wants text without a `field`
+    files: Vec[i32]     // a frame is needed when one of them has something to read
+    held_key: bool      // it may repeat
+    bell: i32           // a file that ends the waiting for them
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
-    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0
+    false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0,
+    None, false, Vec[i32].new(), false, -1
 )
 
 const Quit: u32 = 0x100
@@ -175,6 +186,7 @@ const MouseLeft: u32 = 0x20D
 const InFront: u32 = 0x20E
 const Behind: u32 = 0x20F
 const KeyDown: u32 = 0x300
+const KeyUp: u32 = 0x301
 const Composing: u32 = 0x302
 const TextTyped: u32 = 0x303
 const MouseMoved: u32 = 0x400
@@ -191,6 +203,8 @@ key_of(code: u32): Key = when code {
     0x20 -> Space
     0x08 -> Backspace
     0x7F -> Delete
+    0x4000003A..=0x40000045 -> F(code - 0x40000039)
+    0x40000049 -> Insert
     0x4000004A -> Home
     0x4000004B -> PageUp
     0x4000004D -> End
@@ -199,6 +213,7 @@ key_of(code: u32): Key = when code {
     0x40000050 -> Left
     0x40000051 -> Down
     0x40000052 -> Up
+    0x40000068..=0x40000073 -> F(code - 0x4000005B)
     0x21..=0x7E | 0xA1..=0xFFFF -> Letter(char(code))
     else -> Unknown(code)
 }
@@ -216,7 +231,10 @@ take(event: gpu.Event): bool {
     trust "one window, used by one task" {
         when event.kind {
             Quit | CloseWindow -> { Now.closing = true; true }
-            MouseMoved -> { Now.input.mouse = Point(float_of(event.b), float_of(event.c)); false }
+            MouseMoved -> {
+                Now.input.mouse = Point(float_of(event.b), float_of(event.c))
+                false
+            }
             MouseLeft -> { Now.input.mouse = Point(-1.0, -1.0); false }
             ButtonDown | ButtonUp -> {
                 Now.input.mouse = Point(float_of(event.b), float_of(event.c))
@@ -226,12 +244,9 @@ take(event: gpu.Event): bool {
                     Now.input.held = down
                     if down { Now.input.pressed = true } else { Now.input.released = true }
                 }
-                if button == 2 and down { Now.input.middle_pressed = true }
-                if button == 3 and down { Now.input.right_pressed = true }
-                if down {
-                    Now.input.clicks = i32((event.a >> 16) % 256)
-                    Now.input.shift = gpu.held_keys() & 3 != 0
-                }
+                if button == 2 { if down { Now.input.middle_pressed = true } else { Now.input.middle_released = true } }
+                if button == 3 { if down { Now.input.right_pressed = true } else { Now.input.right_released = true } }
+                if down { Now.input.clicks = i32((event.a >> 16) % 256) }
                 true
             }
             Wheel -> {
@@ -248,19 +263,61 @@ take(event: gpu.Event): bool {
             }
             KeyDown -> {
                 let held = event.c % 65536
+                Now.held_key = true
                 Now.input.key = Some(KeyPress(key_of(event.b), held & 3 != 0, held & 0xC0 != 0, held & 0x300 != 0))
                 false // its text may follow
             }
+            KeyUp -> { Now.held_key = false; false }
             TextTyped -> {
                 Now.input.typed.push_str(gpu.text_of(event))
                 Now.input.composing.clear()
                 false
             }
             Composing -> { Now.input.composing = gpu.text_of(event); false }
-            InFront | Behind -> { Now.in_front = event.kind == InFront; false }
+            InFront | Behind -> {
+                Now.in_front = event.kind == InFront
+                Now.held_key = false
+                false
+            }
             else -> false
         }
     }
+}
+
+see_held() {
+    trust "one window, used by one task" {
+        let held = gpu.held_keys()
+        Now.input.shift = held & 3 != 0
+        Now.input.ctrl = held & 0xC0 != 0
+        Now.input.alt = held & 0x300 != 0
+    }
+}
+
+extern "c" {
+    new_bell(count: u32, flags: i32): i32 = "eventfd"
+    ring(bell: i32, count: u64): i32 = "eventfd_write"
+    silence(bell: i32, edit count: u64): i32 = "eventfd_read"
+}
+
+// Waits until something happens. Other tasks go on meanwhile.
+rest(events: i32?) {
+    trust "one window, used by one task" {
+        // Keys that are held repeat by themselves, and only Wayland has a
+        // file to wait for.
+        let often = events.is_none() or Now.held_key
+        let left = ((Now.wake - gpu.seconds()) * 1000.0).ceil().max(1.0).min(if often { 4.0 } else { 500.0 })
+        var files = copy Now.files
+        files.push(Now.bell)
+        if events is Some(file) { files.push(file) }
+        posix.wait_readable(files, i32(left))
+        var count: u64 = 0
+        silence(Now.bell, edit count)
+    }
+}
+
+// Whether one of the files that the app watches has something to read
+has_news(): bool {
+    trust "one window, used by one task" { Now.files.len > 0 and posix.wait_readable(Now.files, 0) }
 }
 
 // Forgets what only counts for one frame.
@@ -311,6 +368,8 @@ run_frame(body: () -> ()) {
         Page.window = Now.clip
         Now.wake = f64.MAX
         Now.looks = 0
+        Now.types = false
+        Now.files.clear()
         body()
         draw_page()
         if not Page.focus_seen { Page.focus = 0 }
@@ -329,7 +388,9 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         }
         Page.places = Map[u64, Rect].new()
         Page.lists = Map[u64, ListState].new()
-        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0)
+        Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
+            None, false, Vec[i32].new(), false, Now.bell)
+        if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
         Page.fields = Map[u64, editing.Editing].new()
         Page.focus = 0
         Page.tab = false
@@ -346,9 +407,13 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
         var paused = true
         var waiting = false // an event that has to wait for the next frame
         var (typing, looks) = (false, 0)
+        let events = screen.events_file()
         var cursor = Rect(0, 0, 0, 0)
         while not Now.closing {
-            if Now.again > 0 { screen.wait() }
+            // A display would make it wait very long for a window that can't be
+            // seen. So nothing is drawn then, but the app goes on.
+            let hidden = screen.is_hidden()
+            if Now.again > 0 and not hidden { screen.wait() }
             var changed = false
             while waiting or gpu.poll(edit event) {
                 waiting = false
@@ -365,10 +430,10 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             // its end changed.
             if changed { Now.again = Now.again.max(2) }
             if Now.closing { break }
-            if Now.again == 0 and gpu.seconds() >= Now.wake { Now.again = 1 }
+            if Now.again == 0 and (gpu.seconds() >= Now.wake or has_news()) { Now.again = 1 }
             if Now.again == 0 {
                 paused = true
-                time.sleep(4.ms) // other tasks go on meanwhile
+                rest(events)
                 continue
             }
             Now.again -= 1
@@ -377,8 +442,9 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             Now.scale = screen.scale()
             next_time(screen.rate(), paused)
             paused = false
+            see_held()
             run_frame(body)
-            if typing != (Page.focus != 0) {
+            if typing != (Page.focus != 0 or Now.types) {
                 typing = not typing
                 screen.typing(typing)
             }
@@ -389,6 +455,11 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             if looks != Now.looks {
                 looks = Now.looks
                 screen.mouse_looks(looks)
+            }
+            if Now.title.take() is Some(name) { screen.title(name) }
+            if hidden {
+                time.sleep(4.ms)
+                continue
             }
             let b = Now.background
             if not screen.show(Now.shapes, [b.r, b.g, b.b, 1.0]) {
@@ -407,10 +478,40 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
 export animate() { trust "one window, used by one task" { Now.again = Now.again.max(1) } }
 
 // Draws a new frame, for example because a task has finished.
-export redraw() { trust "one window, used by one task" { Now.again = Now.again.max(2) } }
+export redraw() {
+    trust "one window, used by one task" {
+        Now.again = Now.again.max(2)
+        if Now.bell >= 0 { ring(Now.bell, 1) }
+    }
+}
+
+// Draws a new frame after some time, if nothing else happens before.
+export redraw_after(seconds: f64) { trust "one window, used by one task" { Now.wake = Now.wake.min(Now.time + seconds) } }
+
+// Draws a new frame when an open file, such as a connection to another
+// program, has something to read. Call it in every frame.
+export watch(file: i32) { trust "one window, used by one task" { Now.files.push(file) } }
 
 // Closes the window after this frame.
 export close() { trust "one window, used by one task" { Now.closing = true } }
+
+export set_title(name: str) { trust "one window, used by one task" { Now.title = Some(String.from(name)) } }
+
+// Lets `input().typed` have what is typed, for apps that show it in their own
+// way, and says where the cursor is. Call it in every frame.
+export type_at(cursor: Rect) {
+    trust "one window, used by one task" {
+        Now.types = true
+        Page.cursor = cursor
+    }
+}
+
+// Makes the mouse look as it does over text, in this frame.
+export text_mouse() { trust "one window, used by one task" { Now.looks = 1 } }
+export link_mouse() { trust "one window, used by one task" { Now.looks = 11 } }
+
+// Whether the keys go to this window
+export in_front(): bool { trust "one window, used by one task" { Now.in_front } }
 
 export size(): Point { trust "one window, used by one task" { Now.size } }
 export input(): Input { trust "one window, used by one task" { copy Now.input } }
@@ -527,6 +628,13 @@ Scroll has {
     export new(at: f64 = 0.0): Scroll = Scroll(at: at)
     export moving(self): bool = self.motion != Still
 
+    // Moves it smoothly by a distance, as the wheel does; down is positive.
+    export move_by(edit self, distance: f32) {
+        if self.motion != Stepping { self.left = 0.0 }
+        self.motion = Stepping
+        self.left += distance
+    }
+
     // Says how far to move in this frame. `before` and `after` are how much
     // there is above and below what can be seen; a negative value is a gap.
     // For lists that place their rows themselves; others use `ui.scroll`.
@@ -629,6 +737,35 @@ Scroll has {
     }
 }
 
+// ---- Pictures
+
+// A picture that can be drawn. The graphics card keeps it until it is dropped.
+export type Image { number: u32, export width: u32, export height: u32 }
+Image can Drop { drop(move self) { gpu.drop_picture(self.number) } }
+Image has {
+    // `pixels` has red, green, blue and alpha of each point, row by row, and
+    // the colors are multiplied by alpha.
+    export new(width: u32, height: u32, pixels: [u8]): Image {
+        assert(width > 0 and height > 0 and pixels.len == usize(width) * usize(height) * 4)
+        Image(gpu.keep_picture(width, height, pixels), width, height)
+    }
+}
+
+// Draws a picture, or only a part of it: `part` counts from 0 to 1. It is made
+// as large as `place`.
+export draw_image(image: Image, place: Rect, part: Rect = Rect(0.0, 0.0, 1.0, 1.0), alpha: f32 = 1.0, radius: f32 = 0.0) {
+    trust "one window, used by one task" {
+        let shape = gpu.Shape(
+            place.x, place.y, place.w, place.h, [1.0, 1.0, 1.0, alpha], [part.x, part.y, part.w, part.h],
+            radius, f32(image.number), 0.0, 3.0, Now.clip
+        )
+        push(shape, Point(place.x, place.y), Point(place.x + place.w, place.y + place.h), 0.0)
+    }
+}
+
+// The size of a pixel, in the units of the app
+export pixel(): f32 { trust "one window, used by one task" { 1.0 / Now.scale } }
+
 // The nearest place where a pixel starts. Moving things stay sharp there.
 export whole_pixels(at: f32): f32 { trust "one window, used by one task" { (at * Now.scale).round() / Now.scale } }
 
@@ -685,6 +822,54 @@ export draw_text(content: str, at: Point, color: Color = Black, font: Font = Fon
         })
     }
 }
+
+// The size of one character on a grid, as in a terminal, with a font whose
+// letters all have the same width. It is a whole number of pixels.
+export grid_size(font: Font): Point {
+    trust "one window, used by one task" {
+        let (w, h, _) = glyphs.grid_size(style_of(font))
+        Point(w / Now.scale, h / Now.scale)
+    }
+}
+
+// Draws one character of a grid. `place` is its cell, or two cells for a wide
+// character. Much faster than `draw_text`, but only for characters that stand
+// on their own.
+export draw_char(char: u32, place: Rect, color: Color, font: Font, wide: bool = false) {
+    trust "one window, used by one task" {
+        let scale = Now.scale
+        if glyphs.single(char, style_of(font), i32((place.w * scale).round()), wide) is Some((s, x, y)) and s.w > 0 {
+            let at = Point(((place.x * scale).round() + x) / scale, ((place.y * scale).round() + y) / scale)
+            let shape = gpu.Shape(
+                at.x, at.y, f32(s.w) / scale, f32(s.h) / scale, [color.r, color.g, color.b, color.a],
+                [f32(s.x), f32(s.y), 0.0, 0.0], if s.colored { 1.0 } else { 0.0 }, 0.0, 0.0, 2.0, Now.clip
+            )
+            push(shape, at, Point(at.x + shape.w, at.y + shape.h), 0.0)
+        }
+    }
+}
+
+// Draws signs that stand next to each other on a grid, such as != or ->, as
+// one sign, if the font has that. Returns false, and draws nothing, if not.
+// `place` is the first cell.
+export draw_signs(signs: str, place: Rect, color: Color, font: Font): bool {
+    trust "one window, used by one task" {
+        let scale = Now.scale
+        let (left, top) = ((place.x * scale).round(), (place.y * scale).round())
+        glyphs.joined(signs, style_of(font), (s, x, y) => {
+            let at = Point((left + x) / scale, (top + y) / scale)
+            let shape = gpu.Shape(
+                at.x, at.y, f32(s.w) / scale, f32(s.h) / scale, [color.r, color.g, color.b, color.a],
+                [f32(s.x), f32(s.y), 0.0, 0.0], if s.colored { 1.0 } else { 0.0 }, 0.0, 0.0, 2.0, Now.clip
+            )
+            push(shape, at, Point(at.x + shape.w, at.y + shape.h), 0.0)
+        })
+    }
+}
+
+// Chooses the font for the family `Mono`, by its name. Without a name, it is
+// the one of the system.
+export use_mono(name: str) { glyphs.use_mono(name) }
 
 // The size that text will have: the widest line, and the height of all lines
 export measure(content: str, font: Font = Font(), width: f32 = 0.0): Point {
@@ -834,6 +1019,10 @@ export button(name: str, color: Color = rgb(0x3B82F6), ink: Color = White, width
 // Puts text on the clipboard, for other apps too.
 export set_clipboard(text: str) { gpu.set_clipboard(text) }
 export clipboard(): String = gpu.clipboard()
+// What was selected last, in any app; the middle button of the mouse inserts it.
+export set_selected(text: str) { gpu.set_selected(text) }
+export selected(): String = gpu.selected_text()
+export open_link(url: str) { gpu.open_link(url) }
 
 const Marked: Color = Color(0.23, 0.51, 0.96)
 const Blink: f64 = 0.53
@@ -1090,9 +1279,7 @@ export list(
             s.scroll.left = after
         }
         if here and (key_pressed(PageUp) or key_pressed(PageDown)) {
-            if s.scroll.motion != Stepping { s.scroll.left = 0.0 }
-            s.scroll.motion = Stepping
-            s.scroll.left += area.h * (if key_pressed(PageDown) { 0.9 } else { -0.9 })
+            s.scroll.move_by(area.h * (if key_pressed(PageDown) { 0.9 } else { -0.9 }))
         }
 
         let moved = s.scroll.advance(area, before, after)

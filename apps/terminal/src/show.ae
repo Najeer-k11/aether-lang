@@ -1,0 +1,45 @@
+// `terminal --show photo.jpg` shows a picture in the terminal in which it runs.
+import terminal.{files, pictures}
+
+@repr(C)
+type Area { rows: u16, columns: u16, across: u16, down: u16 }
+
+extern "c" {
+    ask_area(file: i32, what: u64, edit area: Area): i32 = "ioctl"
+    whole_path(name: str, edit to: [u8]): *u8 = "realpath"
+}
+
+to_base64(text: str): String {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".bytes()
+    var made = String.new()
+    for part in text.bytes().chunks(3) {
+        var sum = 0u32
+        for i in 0usize..<3 { sum = sum << 8 | (if i < part.len { u32(part[i]) } else { 0 }) }
+        for i in 0usize..<4 {
+            if i > part.len { made.push('=') } else { made.push(char(letters[usize(sum >> (18 - u32(i) * 6) & 63)])) }
+        }
+    }
+    made
+}
+
+export picture(name: str) {
+    var area = Area(24, 80, 0, 0)
+    var place = [0u8; 4097]
+    let found = trust "both have the size that C expects" {
+        ask_area(1, 0x5413, edit area)
+        not whole_path(name, edit place).is_null()
+    }
+    var end = 0usize
+    while place[end] != 0 { end += 1 }
+    let path = String.from_utf8_lossy(place[0..<end])
+    let file = if found { files.open(path) } else { None }
+    let Some(file) = move file else { print("{name}: can't be read"); return }
+    let Some((_, w, h, turned)) = pictures.look_at(file.read(0, 1_000_000)) else { print("{name}: isn't a picture"); return }
+    let (w, h) = if turned >= 5 { (h, w) } else { (w, h) }
+    // As large as it is, but not larger than the window
+    let (cell_wide, cell_high) = if area.across > 0 and area.columns > 0 { (f32(area.across) / f32(area.columns), f32(area.down) / f32(area.rows)) } else { (8.0f32, 16.0f32) }
+    let (across, down) = (f32(w) / cell_wide, f32(h) / cell_high)
+    let by = (f32(area.columns) / across).min(f32(area.rows.max(3) - 2) / down).min(1.0)
+    let cols = i32((across * by).round().max(1.0))
+    print("\x1b_Ga=T,f=100,t=f,c={cols},q=2;{to_base64(path)}\x1b\\")
+}

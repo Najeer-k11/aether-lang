@@ -1,0 +1,145 @@
+wraps: cursor 0 2
+  0123456789\
+  ab
+full row: cursor 9 0 late
+  0123456789
+nothing behind the last letter: cursor 1 1
+  0123456789\
+  x
+history: cursor 1 3
+  old 1
+  old 2
+  3
+  4
+  5
+  6
+moves: cursor 2 3
+  w   zy
+      x
+   v
+erases: cursor 0 3
+  aaaa
+  bb
+     c
+    dd
+cells: cursor 0 0
+  b  cdef
+rows: cursor 0 3
+  1
+  2
+region: cursor 0 0
+  1
+  3
+  x
+  4
+wide: cursor 2 1
+  漢字漢字漢\
+  字
+half of a wide one: cursor 2 0
+   x字
+joined: cursor 8 0
+  é 👍🏽 🇮🇳|
+boxes: cursor 7 0
+  ┌─┐ lqk
+tabs: cursor 9 0 late
+  a       bc
+split code: cursor 2 1
+  ab
+   c
+broken characters: cursor 6 0
+  漢�a�b
+whole screen: cursor 3 0
+  vim
+afterwards: cursor 2 1
+  shell
+  $ 
+cursor 0
+0: 16777225 33620483 1 0 
+1: 16777225 33620483 384 16777217 
+2: 0 0 0 0 
+3: 16777231 0 0 0 
+4: 16777231 0 0 0 http://x
+cursor: "\u{1b}[1;3R"
+device: "\u{1b}[?62;22;52c"
+mode: "\u{1b}[?25;1$y\u{1b}[?2026;2$y\u{1b}[?77;0$y"
+colors: "\u{1b}]11;rgb:8080/8080/8080\u{7}\u{1b}]4;1;rgb:ffff/0000/8080\u{1b}\\"
+keys: "\u{1b}[?0u\u{1b}[?1u\u{1b}[?0u"
+a title /home/me Some("hi there")
+resized true true
+find "two": 0:4-0:7 4:0-4:3
+find "Two": 0:4-0:7
+find "ds wrap": 1:8-2:5
+find "e\u{301}": 4:4-4:5
+find "o": 0:0-0:1 0:6-0:7 1:1-1:2 1:6-1:7 2:8-2:9 4:2-4:3
+find "none":
+find "":
+a picture: cursor 7 1, 1 pictures, 1 placements
+  aba00a01a02...
+  ..a10a11a12cd.
+  ........
+  ........
+"\u{1b}_Gi=7;OK\u{1b}\\"
+scrolled: cursor 1 3, 1 pictures, 1 placements
+  aba00a01a02
+  ..a10a11a12cd.
+  x.......
+  y.......
+  z.......
+narrow: cursor 1 3, 1 pictures, 1 placements
+  aba00a01
+  ..a10a11
+  x...
+  y...
+  z...
+wide again: cursor 1 3, 1 pictures, 1 placements
+  aba00a01
+  ..a10a11....
+  x.......
+  y.......
+  z.......
+deleted: cursor 1 3, 0 pictures, 0 placements
+  ab..
+  ........
+  x.......
+  y.......
+  z.......
+the cursor stays: cursor 7 2, 1 pictures, 1 placements
+  ........
+  ........
+  ......!a01
+  ......a10a11
+in parts, and shown twice: cursor 3 0, 1 pictures, 2 placements
+  a00a01b00.....
+  ........
+  ........
+  ........
+replaced: cursor 2 0, 1 pictures, 1 placements
+  c00c01......
+  ........
+  ........
+  ........
+erased: cursor 2 0, 1 pictures, 0 placements
+  ........
+  ........
+  ........
+  ........
+sixel: cursor 1 2, 1 pictures, 1 placements
+  a00a01......
+  a10a11......
+  x.......
+  ........
+mistakes: cursor 1 0, 0 pictures, 0 placements
+  ?.......
+  ........
+  ........
+  ........
+"\u{1b}_Gi=3;ENODATA:there is not enough data\u{1b}\\\u{1b}_Gi=4;ENOENT:no such picture\u{1b}\\\u{1b}_Gi=5;EINVAL:this isn't a picture\u{1b}\\"
+switched off: cursor 0 0, 0 pictures, 0 placements
+  ........
+  ........
+  ........
+  ........
+(5, 12) Some((Gif, 5, 3, 1))
+hello
+art " $@L"
+art "@L $"

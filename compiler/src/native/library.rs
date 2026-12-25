@@ -923,6 +923,7 @@ impl Gen<'_> {
                  if (p == MAP_FAILED) {{ $R r_ = {{.failed = true}}; int e = errno; memcpy(&r_.u.error, &e, sizeof e); return r_; }} {}",
                 good("p")
             ),
+            ("std.os.posix", "wait_readable") => "return ae_wait_files($0, $1, at);".into(),
             ("std.os.posix", "munmap") => {
                 "if (munmap($0, $1)) { $R r_ = {.failed = true}; int e = errno; memcpy(&r_.u.error, &e, sizeof e); return r_; } return ($R){};"
                     .into()

@@ -1,0 +1,217 @@
+// What the pictures of a screen look like: as letters, or as they are.
+//
+// They are decoded by other processes, one for each picture, and only when
+// they can be seen. Until then their place is empty, or shows the last thing
+// that is known about them.
+import std.ui
+import std.ui.{Rect, rgb}
+import terminal.{art, decode, files, grid, screen, shell}
+import terminal.files.File
+import terminal.grid.{Cell, Row}
+import terminal.pictures.{Picture, Placement, Source}
+import terminal.screen.Screen
+import terminal.shell.Helper
+
+export type Mode = Letters | Real | Off
+Mode can Eq, Copy, Debug
+
+type Job { helper: Helper, output: File, wide: usize, high: usize, mode: Mode, paper: u32 }
+
+type Shot {
+    letters: Vec[Cell], cols: usize, paper: u32   // the picture as letters, for that background
+    image: ui.Image?
+    asked: (usize, usize)   // the size of the last job for `image`
+    job: Job?
+    broken: bool
+    seen: f64               // when it was on the screen
+}
+
+export type Gallery { export mode: Mode, shots: Map[u32, Shot], tidied: usize }
+
+const MostJobs: i32 = 6
+const MostPixels: usize = 60_000_000
+
+Gallery has {
+    export new(mode: Mode): Gallery = Gallery(mode, Map[u32, Shot].new(), 64)
+
+    // Looks after the pictures: starts and finishes jobs. `first` and `end` are
+    // the rows that can be seen.
+    export look_after(edit self, edit s: Screen, first: u64, end: u64) {
+        if s.placements.len == 0 and self.shots.len == 0 { return }
+        if s.placements.len > self.tidied {
+            s.tidy()
+            self.tidied = (s.placements.len * 2).max(64)
+        }
+        let now = ui.seconds()
+        var shown = Vec[u32].new()
+        for n in first.max(s.first_row())..<end.min(s.end_row()) {
+            for c in s.row(n).cells { if c.char == grid.Picture and shown.last() != Some(c.ink) and not shown.contains(c.ink) { shown.push(c.ink) } }
+        }
+        for n in shown {
+            if self.shots.contains(n) { continue }
+            let Some(p) = s.placements.get(n) else { continue }
+            // It may take the place of an older one, which stays until then.
+            var shot = Shot(Vec[Cell].new(), 0, 0, None, (0, 0), None, false, now)
+            if self.shots.remove(p.older) is Some(old) {
+                var old = move old
+                if old.cols == p.cols and old.letters.len == p.cols * p.rows {
+                    shot.letters = move old.letters
+                    shot.cols = old.cols
+                    // Not the right one yet
+                    shot.paper = u32.MAX
+                }
+                shot.image = old.image.take()
+            }
+            self.shots.insert(n, move shot)
+        }
+
+        // Finished jobs, and pictures that are gone
+        var (running, pixels) = (0, 0usize)
+        var gone = Vec[u32].new()
+        var all = Vec[u32].new()
+        for (n, _) in self.shots { all.push(n) }
+        for n in all {
+            finish(edit self.shots[n], s.placements.get(n))
+            if shown.contains(n) { self.shots[n].seen = now }
+            let shot = self.shots[n]
+            if shot.job is Some(j) {
+                running += 1
+                ui.watch(j.helper.done)
+            }
+            if shot.image is Some(i) { pixels += usize(i.width) * usize(i.height) }
+            if not s.placements.contains(n) and shot.job is None { gone.push(n) }
+        }
+        for n in gone { self.shots.remove(n) }
+        if pixels > MostPixels {
+            // Real pictures need a lot of memory. They are decoded again when
+            // they are seen again.
+            for n in all {
+                if self.shots.contains(n) and now - self.shots[n].seen > 3.0 and self.shots[n].image.is_some() {
+                    self.shots[n].image = None
+                    self.shots[n].asked = (0, 0)
+                }
+            }
+        }
+
+        if self.mode == Off { return }
+        let paper = s.palette[screen.Background]
+        for n in shown {
+            if running >= MostJobs { break }
+            let Some(p) = s.placements.get(n) else { continue }
+            if self.shots.get(n) is Some(shot) and (shot.job.is_some() or shot.broken) { continue }
+            // The size that is needed now
+            var (wide, high) = (p.cols * art.Across, p.rows * art.Down)
+            let real = self.mode == Real
+            if real {
+                wide = usize((p.across * s.cell_wide).round().max(1.0)).min(p.w).min(8192)
+                high = usize((p.down * s.cell_high).round().max(1.0)).min(p.h).min(8192)
+            }
+            if self.shots.get(n) is Some(shot) {
+                if real and shot.asked == (wide, high) { continue }
+                if not real and shot.letters.len == p.cols * p.rows and shot.paper == paper { continue }
+            }
+            let job = start(edit s, p, wide, high, self.mode, paper)
+            if real { self.shots[n].asked = (wide, high) }
+            if job is Some(j) {
+                running += 1
+                ui.watch(j.helper.done)
+            } else { self.shots[n].broken = true }
+            self.shots[n].job = move job
+        }
+    }
+
+    // A row with the letters of its pictures instead of the pictures. Real
+    // pictures are drawn on their own, so their cells are empty here.
+    export dress(self, s: Screen, row: Row): Row {
+        var row = Row(Vec[Cell].from(row.cells), row.wrapped)
+        var x = 0usize
+        while x < row.cells.len {
+            let c = row.cells[x]
+            if c.char != grid.Picture { x += 1; continue }
+            // Where the window was too small, the picture goes on.
+            var end = x + 1
+            let known = s.placements.get(c.ink)
+            if c.look & grid.Cut != 0 and known is Some(p) { while end < row.cells.len and end - x + usize(c.paper & 0xFFFF) < p.cols and row.cells[end] == Cell() { end += 1 } }
+            let (line, first) = (usize(c.paper >> 16), usize(c.paper & 0xFFFF))
+            for k in x..<end {
+                var new = Cell()
+                if self.mode == Letters and self.shots.get(c.ink) is Some(shot) {
+                    let i = line * shot.cols + first + k - x
+                    if first + k - x < shot.cols and i < shot.letters.len { new = shot.letters[i] }
+                }
+                row.cells[k] = new
+            }
+            x = end
+        }
+        row
+    }
+
+    // Draws the parts of real pictures in a row.
+    export draw(self, s: Screen, row: Row, left: f32, y: f32, cell: ui.Point) {
+        if self.mode != Real { return }
+        var x = 0usize
+        while x < row.cells.len {
+            let c = row.cells[x]
+            if c.char != grid.Picture { x += 1; continue }
+            var end = x + 1
+            var last = c
+            while end < row.cells.len and row.cells[end].char == grid.Picture and row.cells[end].ink == c.ink and row.cells[end].paper == last.paper + 1 {
+                last = row.cells[end]
+                end += 1
+            }
+            let start = x
+            x = end
+            let Some(p) = s.placements.get(c.ink) else { continue }
+            if last.look & grid.Cut != 0 { while end < row.cells.len and end - start + usize(c.paper & 0xFFFF) < p.cols and row.cells[end] == Cell() { end += 1 } }
+            let (line, first) = (f32(c.paper >> 16), f32(c.paper & 0xFFFF))
+            // The last cells may be covered only in part.
+            let wide = f32(end - start).min(p.across - first)
+            let high = (p.down - line).min(1.0)
+            if wide <= 0.0 or high <= 0.0 { continue }
+            let place = Rect(left + f32(start) * cell.x, y, wide * cell.x, high * cell.y)
+            if self.shots.get(c.ink) is Some(shot) and shot.image is Some(i) {
+                ui.draw_image(i, place, part: Rect(first / p.across, line / p.down, wide / p.across, high / p.down))
+            }
+        }
+    }
+}
+
+// Starts to decode a picture.
+start(edit s: Screen, p: Placement, wide: usize, high: usize, mode: Mode, paper: u32): Job? {
+    if not s.pictures.contains(p.picture) { return None }
+    // The other process needs it as a file.
+    var stored: File? = None
+    if s.pictures[p.picture].source is Data(b) { stored = files.in_memory(b) }
+    if move stored is Some(f) { s.pictures[p.picture].source = Source.Stored(move f) }
+    let picture = s.pictures[p.picture]
+    let whole = (p.w, p.h) == picture.seen()
+    let order = decode.Order(
+        picture.kind, picture.width, picture.height, picture.turned, if whole { 0 } else { p.x }, if whole { 0 } else { p.y },
+        if whole { picture.width } else { p.w }, if whole { picture.height } else { p.h }, wide, high
+    )
+    let Stored(input) = picture.source else { return None }
+    let Some(output) = files.in_memory([]) else { return None }
+    let Some(helper) = shell.start_helper("--picture", order.words(), input.number, output.number) else { return None }
+    Some(Job(move helper, move output, wide, high, mode, paper))
+}
+
+// Takes the result of a job, if it is done.
+finish(edit shot: Shot, p: Placement?) {
+    let ended = if shot.job is Some(j) { j.helper.is_done() } else { false }
+    if not ended { return }
+    let Some(ready) = shot.job.take() else { return }
+    var j = move ready
+    let good = j.helper.end()
+    let Some(p) = p else { return }
+    let pixels = j.output.read(0, j.wide * j.high * 4)
+    if not good or pixels.len != j.wide * j.high * 4 {
+        shot.broken = true
+        return
+    }
+    if j.mode == Real { shot.image = Some(ui.Image.new(u32(j.wide), u32(j.high), pixels)) } else {
+        shot.letters = art.draw(pixels, p.cols, p.rows, j.paper)
+        shot.cols = p.cols
+        shot.paper = j.paper
+    }
+    ui.animate()
+}
