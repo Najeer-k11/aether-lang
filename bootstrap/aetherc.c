@@ -883,10 +883,27 @@ static void ae_put_base(ae_vec* b, u128 n, unsigned base, bool upper) {
     ae_put(b, end, (size_t)(text + 129 - end));
 }
 
+// These are exact as `double`, so dividing by one of them rounds only once.
+static const double ae_tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
 // The fewest digits that read back as the same number: `0.d1d2d3... * 10^e`
 static int ae_shortest(double x, bool narrow, char* digits, int* e) {
     char s[40];
+    // Most numbers in programs have few digits. If `m / 10^k` is the number,
+    // and `m` has 15 digits at most, no other number that short is.
+    for (int k = 0; !narrow && x >= 1e-5 && k <= 20 && x * ae_tens[k] < 1e15; k++) {
+        uint64_t m = (uint64_t)(x * ae_tens[k] + 0.5);
+        if ((double)m / ae_tens[k] != x) continue;
+        int n = 0;
+        for (uint64_t left = m; left; left /= 10) n++;
+        *e = n - k;
+        for (; m % 10 == 0; m /= 10) n--;
+        for (int i = n; i; m /= 10) digits[--i] = (char)('0' + m % 10);
+        return n;
+    }
     int least = narrow ? 6 : 15, most = narrow ? 9 : 17;
+    if (x < (narrow ? 0x1p-126 : 0x1p-1022)) least = 1; // the smallest numbers have fewer digits
     for (int p = least; p <= most; p++) {
         snprintf(s, sizeof s, "%.*e", p - 1, x);
         if (p == most || (narrow ? strtof(s, 0) == (float)x : strtod(s, 0) == x)) break;
@@ -929,6 +946,27 @@ static void ae_put_float(ae_vec* b, double x, bool narrow, int mode) {
 static void ae_put_fixed(ae_vec* b, double x, int precision) {
     if (isnan(x)) { ae_put(b, "NaN", 3); return; }
     if (isinf(x)) { ae_put(b, x < 0 ? "-inf" : "inf", x < 0 ? 4 : 3); return; }
+    uint64_t bits, by = 1;
+    memcpy(&bits, &x, 8);
+    // The number is `m * 2^-shift`. Usually `m * 10^precision` fits into 128
+    // bits, so it can be rounded without losing anything.
+    int shift = 1075 - (int)(bits >> 52 & 2047);
+    if (precision <= 18 && shift >= 1 && shift <= 127 && shift != 1075) {
+        for (int i = 0; i < precision; i++) by *= 10;
+        u128 all = (u128)((bits & (((uint64_t)1 << 52) - 1)) | (uint64_t)1 << 52) * by;
+        u128 whole = all >> shift, rest = all - (whole << shift), half = (u128)1 << (shift - 1);
+        whole += rest > half || (rest == half && (whole & 1));
+        if (whole <= UINT64_MAX) {
+            char text[32], *end = text + 32, *s = end;
+            uint64_t left = (uint64_t)whole;
+            for (int i = 0; i < precision; i++, left /= 10) *--s = (char)('0' + left % 10);
+            if (precision) *--s = '.';
+            do *--s = (char)('0' + left % 10); while (left /= 10);
+            if (bits >> 63) *--s = '-';
+            ae_put(b, s, (size_t)(end - s));
+            return;
+        }
+    }
     int n = snprintf(0, 0, "%.*f", precision, x);
     ae_reserve(b, (size_t)n + 1, 1);
     snprintf((char*)b->data + b->len, (size_t)n + 1, "%.*f", precision, x);
@@ -970,6 +1008,7 @@ static inline uint32_t ae_decode(const unsigned char* p, size_t* i) {
 
 static inline void ae_put_char(ae_vec* b, uint32_t c) {
     char s[4];
+    if (AE_LIKELY(c < 0x80)) { ae_put_byte(b, (char)c); return; }
     ae_put(b, s, (size_t)ae_encode(c, s));
 }
 
@@ -1052,7 +1091,17 @@ static bool ae_in_ranges(uint32_t c, const uint32_t (*ranges)[2], size_t n) {
 // each with up to three new ones.
 static ae_vec ae_change_case(ae_slice s, const uint32_t (*table)[4], size_t n) {
     ae_vec out = {0};
-    for (size_t i = 0; i < s.len;) {
+    // The table begins with `A` or `a`. Up to the first character that isn't
+    // ASCII, only one bit of the 26 letters changes.
+    const unsigned char* p = s.ptr;
+    size_t start = 0;
+    while (s.len - start >= 8 && !(ae_load_8((const char*)p + start) & 0x8080808080808080u)) start += 8;
+    while (start < s.len && p[start] < 0x80) start++;
+    ae_reserve(&out, s.len, 1);
+    unsigned char first = (unsigned char)table[0][0], *to = out.data;
+    for (size_t i = 0; i < start; i++) to[i] = (unsigned char)(p[i] ^ ((unsigned char)(p[i] - first) < 26 ? 32 : 0));
+    out.len = start;
+    for (size_t i = start; i < s.len;) {
         uint32_t c = ae_decode(s.ptr, &i);
         size_t lo = 0, hi = n;
         while (lo < hi) {
@@ -1184,6 +1233,17 @@ static bool ae_parse_int(ae_slice s, bool is_signed, u128 most, u128 least, i128
     i = negative;
     if (i >= s.len) return false;
     u128 n = 0, limit = negative ? least : most;
+    if (s.len - i <= 18) {
+        // Nothing overflows here, so one comparison at the end is enough.
+        uint64_t few = 0;
+        for (; i < s.len; i++) {
+            if (p[i] < '0' || p[i] > '9') return false;
+            few = few * 10 + (uint64_t)(p[i] - '0');
+        }
+        if (few > limit) return false;
+        *out = negative ? -(i128)few : (i128)few;
+        return true;
+    }
     for (; i < s.len; i++) {
         if (p[i] < '0' || p[i] > '9') return false;
         unsigned d = (unsigned)(p[i] - '0');
@@ -1196,6 +1256,24 @@ static bool ae_parse_int(ae_slice s, bool is_signed, u128 most, u128 least, i128
 
 static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
     if (s.len == 0) return false;
+    // Few digits, and maybe a point: the digits and the power of ten are
+    // exact, so one division gives the nearest number.
+    const char* p = s.ptr;
+    size_t i = p[0] == '-', count = 0, behind = 0;
+    uint64_t m = 0;
+    bool point = false;
+    for (; !narrow && i < s.len && m < (uint64_t)1 << 49; i++) {
+        if (p[i] == '.' && !point) { point = true; continue; }
+        if (p[i] < '0' || p[i] > '9') break;
+        m = m * 10 + (uint64_t)(p[i] - '0');
+        count++;
+        behind += point;
+    }
+    if (count && i == s.len && m <= (uint64_t)1 << 53 && behind <= 22) {
+        *out = (double)m / ae_tens[behind];
+        if (p[0] == '-') *out = -*out;
+        return true;
+    }
     char small[64], *text = s.len < 64 ? small : ae_alloc(s.len + 1), *end;
     memcpy(text, s.ptr, s.len);
     text[s.len] = 0;
