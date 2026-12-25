@@ -204,8 +204,9 @@ App has {
         if self.tabs.is_empty() { return }
 
         let size = self.tabs[self.shown].size
-        // Windows that can't be seen get few frames, but a lot of time in each.
-        let most = if ui.delta() > 0.03 { 25.0 } else { 4.0 }
+        // Most of the time of a frame, because drawing takes little. Windows
+        // that can't be seen get few frames, but a lot of time in each.
+        let most = (f64(ui.delta()) * 700.0).max(4.0).min(25.0)
         self.tabs[self.shown].frame(Rect(0.0, top, ui.size().x, ui.size().y - top), taken, most)
         // All others go on in the background, with the same size of the text.
         let others = most / 2.0 / f64((self.tabs.len - 1).max(1))
