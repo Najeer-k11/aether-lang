@@ -768,13 +768,20 @@ AE_COLD __attribute__((noreturn)) static void ae_bad_index(int64_t i, size_t len
     ae_trap(at, "index %lld is out of bounds: the length is %zu", (long long)i, len);
 }
 
-static inline size_t ae_at(uint64_t i, size_t len, const char* at) {
-    if (AE_UNLIKELY(i >= len)) {
-        if ((int64_t)i < 0) ae_trap(at, "index %llu is out of bounds: the length is %zu", (unsigned long long)i, len);
-        ae_bad_index((int64_t)i, len, at);
-    }
-    return i;
+AE_COLD __attribute__((noreturn)) static void ae_bad_position(uint64_t i, size_t len, const char* at) {
+    if ((int64_t)i < 0) ae_trap(at, "index %llu is out of bounds: the length is %zu", (unsigned long long)i, len);
+    ae_bad_index((int64_t)i, len, at);
 }
+
+// Not a function: the C compiler combines the address of an element with the
+// field that is read before it looks into functions, and then it doesn't see
+// that `xs[i].a` and `xs[i].b` are in the same element.
+#define ae_at(i, len, at) ({                                             \
+    uint64_t index_ = (i);                                               \
+    size_t len_ = (len);                                                 \
+    if (AE_UNLIKELY(index_ >= len_)) ae_bad_position(index_, len_, at);  \
+    (size_t)index_;                                                      \
+})
 
 static inline size_t ae_at_wide(i128 i, size_t len, const char* at) {
     if (AE_UNLIKELY(i < 0 || i >= (i128)len)) ae_bad_index((int64_t)i, len, at);

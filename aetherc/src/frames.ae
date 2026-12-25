@@ -49,6 +49,7 @@ export type Slot {
     export flag: bool            // it is cleaned up here if it has a value
     export is_out: bool          // the caller tells whether there is an old value
     export is_param: bool
+    export near: bool            // an `edit` slice of which the function uses a copy of its own
     export has: bool             // whether a generator had another item
     export special: Special
     export moved: Vec[List]      // Graphs.paths: parts that are moved out on their own
@@ -340,7 +341,7 @@ Gen has {
             if flag { for (m, path) in moved { if usize(m) == i { parts.push(path) } } }
             slots.push(Slot(
                 ty, move c, pointer, is_view and pointer and not is_param and in_view, is_view, of_views, flag,
-                (if passed is Some(p) { p.convention == Out } else { false }) and self.drops(ty), is_param, false,
+                (if passed is Some(p) { p.convention == Out } else { false }) and self.drops(ty), is_param, false, false,
                 if tasks { TaskList } else { Ordinary }, move parts
             ))
         }
@@ -349,10 +350,33 @@ Gen has {
             Str | Slice(_) | RegionPtr(_) -> true
             _ -> false
         })
+        var ends = String.new()
+        if held.is_empty() and not gives_views and not self.drops(sig.result) {
+            for i in self.near_slices(params) {
+                slots[i].near = true
+                ends.write_fmt("*from{i} = near{i}; ")
+            }
+        }
         Frame(
-            body, types, move map, move slots, String.new(), String.new(), String.new(), is_drop, gives_views, stops, String.new(),
+            body, types, move map, move slots, String.new(), String.new(), String.new(), is_drop, gives_views, stops, move ends,
             Set[Local].new()
         )
+    }
+
+    // The `edit` parameters that are slices, if nothing that the function can
+    // reach is able to keep a pointer to one of them. Such things, closures
+    // and generators, have to be cleaned up. With a copy, the C compiler knows
+    // that writing an element doesn't change the length.
+    near_slices(edit self, params: [Passed]): Vec[usize] {
+        var found = Vec[usize].new()
+        for (i, p) in params.enumerate() {
+            if p.convention != Edit and p.convention != Out { continue }
+            let is_slice = p.convention == Edit and self.kind(p.ty) is Slice(_)
+            let inside = if self.kind(p.ty) is Slice(e) and is_slice { e } else { p.ty }
+            if self.drops(inside) { return Vec[usize].new() }
+            if is_slice { found.push(i + 1) }
+        }
+        found
     }
 
     in_map(edit self, t: Ty, map: Subst): Ty = if map.pairs.is_empty() { t } else { self.subst(t, map) }
@@ -376,6 +400,7 @@ Gen has {
             if i == 0 {
                 to.write_fmt("    {c} l0 = {if has_parts(c) { "{{}}" } else { "0" }};\n")
             } else if not l.is_param { to.write_fmt("    {c}{if l.pointer { "*" } else { "" }} l{i};\n") }
+            if l.near { to.write_fmt("    {c} near{i} = *l{i}; {c}* from{i} = l{i}; l{i} = &near{i};\n") }
             if l.storage { to.write_fmt("    {c} s{i};\n") }
             if l.flag { to.write_fmt("    bool a{i} = {l.is_param};\n") }
             if l.is_out { to.write_fmt("    bool o{i} = !(ae_without >> {i} & 1);\n") }

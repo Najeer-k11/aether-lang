@@ -1129,3 +1129,19 @@ main() {
 //> 4 1016 3 1003 2
 //> 1000 5 2
 //> {false: 2, true: 3}
+//// slices that several functions change
+fill(edit v: [i32], edit w: [i32]) {
+    for edit x in v { x += 1 }
+    for i in 0..<w.len { w[i] = v[i] * 2 }
+}
+last(edit v: [i32], n: usize): i32 = v[n]
+main() {
+    var a = [1, 2, 3, 4]
+    var b = [0, 0]
+    fill(edit a, edit b)
+    print("{a:?} {b:?}")
+    print(last(edit a, 4))
+}
+//> [2, 3, 4, 5] [4, 6]
+//! index 4 is out of bounds: the length is 4
+//? 101
