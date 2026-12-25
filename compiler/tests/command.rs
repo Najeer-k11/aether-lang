@@ -25,7 +25,9 @@ fn package(name: &str) -> PathBuf {
 #[test]
 fn errors_as_lines() {
     let dir = package("lines");
-    let (root, main, price) = (dir.to_str().unwrap(), dir.join("src/main.ae"), dir.join("src/price.ae"));
+    // The compiler names the files as the system does, with `\` on Windows.
+    let (root, src) = (dir.to_str().unwrap(), dir.join("src"));
+    let (main, price) = (src.join("main.ae"), src.join("price.ae"));
     let (main, price) = (main.to_str().unwrap(), price.to_str().unwrap());
     assert_eq!(check(&[root], ""), (Some(0), String::new()));
 

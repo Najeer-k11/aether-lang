@@ -65,8 +65,12 @@ fn run_all(file: &str) {
     std::thread::scope(|s| {
         for case in text.split("//// ").skip(1) {
             let wrong = &wrong;
+            let (name, src) = case.split_once('\n').unwrap();
+            // Other systems give other numbers for the same mistake.
+            if name.ends_with("on Linux") && !cfg!(target_os = "linux") {
+                continue;
+            }
             s.spawn(move || {
-                let (name, src) = case.split_once('\n').unwrap();
                 if let Some(problem) = run("test", src) {
                     wrong.lock().unwrap().push(format!("==== {name}\n{problem}"));
                 }

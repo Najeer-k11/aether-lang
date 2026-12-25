@@ -1053,7 +1053,6 @@ import std.io.{BufReader, BufWriter, Reader, Writer}
 main() ! io.Error {
     let path = env.args().nth(1) else "bytes"
     print(fs.read_text("nothing here") catch { e -> "{e} {e:?}" })
-    print(fs.read_text("/") catch { e -> "{e} {e:?}" })
     print(fs.read_text("a\0b") catch { e -> "{e} {e:?}" })
     fs.remove("nothing here") catch { e -> print("{e == NotFound}") }
     try fs.write(path, [104, 105, 255, 10, 111])
@@ -1066,7 +1065,7 @@ main() ! io.Error {
     try a.write_all("!".bytes())
     try a.flush()
     var b = [0u8; 100]
-    print(a.read(edit b) catch { e -> { print("{e}"); 0 } })
+    print(a.read(edit b) catch { _ -> { print("not for reading"); 0 } })
     var rw = try fs.File.open(path, ReadWrite)
     print(try rw.read(edit b))
     print("{b[..<12]:?}")
@@ -1089,7 +1088,6 @@ main() ! io.Error {
     print(try fs.read_text("still nothing"))
 }
 //> not found NotFound
-//> system error 21 Other(21)
 //> system error 0 Other(0)
 //> true
 //> [104, 105, 255, 10, 111]
@@ -1097,7 +1095,7 @@ main() ! io.Error {
 //> hi�
 //> o
 //> 4
-//> system error 9
+//> not for reading
 //> 0
 //> 10
 //> [104, 105, 255, 10, 111, 109, 111, 114, 101, 33, 0, 0]
@@ -1107,6 +1105,21 @@ main() ! io.Error {
 //> 50000 488890
 //> [] 0
 //? 1
+//// the numbers of system errors, on Linux
+import std.{env, fs, io}
+import std.io.Reader
+main() ! io.Error {
+    let path = env.args().nth(1) else "bytes"
+    print(fs.read_text("/") catch { e -> "{e} {e:?}" })
+    try fs.write(path, [104, 105])
+    var a = try fs.File.open(path, Append)
+    var b = [0u8; 100]
+    print(a.read(edit b) catch { e -> { print("{e}"); 0 } })
+    try fs.remove(path)
+}
+//> system error 21 Other(21)
+//> system error 9
+//> 0
 //// cancelling reaches the tasks inside
 import std.{task, time}
 type Loud { n: i32 }

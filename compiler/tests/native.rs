@@ -155,7 +155,9 @@ fn compare_all(group: &str, programs: Vec<(String, String)>) {
 fn cases(file: &str) -> Vec<(String, String)> {
     let text = fs::read_to_string(format!("{HERE}/tests/run/{file}.ae")).unwrap();
     let cases = text.split("//// ").skip(1).map(|c| c.split_once('\n').unwrap());
-    cases.map(|(name, src)| (name.to_string(), src.to_string())).collect()
+    // Other systems give other numbers for the same mistake.
+    let here = |(name, _): &(&str, &str)| !name.ends_with("on Linux") || cfg!(target_os = "linux");
+    cases.filter(here).map(|(name, src)| (name.to_string(), src.to_string())).collect()
 }
 
 #[test]
