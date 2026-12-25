@@ -35,7 +35,6 @@ def string(name, begin, end, *inside):
 
 ESCAPE = r"\\(u\{[0-9A-Fa-f_]+\}|x[0-9A-Fa-f]{2}|.)"
 grammar = {
-    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
     "name": "AETHER",
     "scopeName": "source.aether",
     "patterns": use("code"),
