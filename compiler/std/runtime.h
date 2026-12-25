@@ -2467,20 +2467,23 @@ static int32_t ae_sys_started(const char* program, char** words, const uint8_t* 
     free(line);
     SECURITY_ATTRIBUTES passed_on = {sizeof passed_on, 0, true};
     HANDLE from = GetStdHandle(STD_INPUT_HANDLE), into = 0;
-    if (given) {
-        if (!CreatePipe(&from, &into, &passed_on, 0)) return -1;
-        SetHandleInformation(into, HANDLE_FLAG_INHERIT, 0); // or the input would never end
+    if (given && !CreatePipe(&from, &into, &passed_on, 0)) {
+        free(wide);
+        return -1;
     }
+    if (given) SetHandleInformation(into, HANDLE_FLAG_INHERIT, 0); // or the input would never end
     ae_flush();
     STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = from,
                           .hStdOutput = ae_w32_output(output, STD_OUTPUT_HANDLE), .hStdError = ae_w32_output(errors, STD_ERROR_HANDLE)};
     PROCESS_INFORMATION child;
-    bool started = CreateProcessW(0, wide, 0, 0, true, 0, 0, 0, &start, &child);
-    DWORD e = GetLastError();
+    // A file for its output that can't be made counts as a start that failed.
+    bool ready = (!output || start.hStdOutput != INVALID_HANDLE_VALUE) && (!errors || start.hStdError != INVALID_HANDLE_VALUE);
+    bool started = ready && CreateProcessW(0, wide, 0, 0, true, 0, 0, 0, &start, &child);
+    DWORD e = ready ? GetLastError() : ERROR_ACCESS_DENIED;
     free(wide);
     if (given) CloseHandle(from);
-    if (output) CloseHandle(start.hStdOutput);
-    if (errors) CloseHandle(start.hStdError);
+    if (output && start.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(start.hStdOutput);
+    if (errors && start.hStdError != INVALID_HANDLE_VALUE) CloseHandle(start.hStdError);
     if (!started) {
         if (given) CloseHandle(into);
         return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? -2 : -1;
@@ -2557,6 +2560,7 @@ AE_SYS const char* ae_sys_whole_path(const char* path, char* to) {
 }
 
 AE_SYS void ae_sys_more_stack(void) {} // the C compiler has a fixed stack there
+AE_SYS void ae_sys_usual_stack(void) {}
 
 AE_SYS int32_t ae_sys_make_folder(const char* path) {
     wchar_t* wide = ae_w32_wide(path);
@@ -2583,6 +2587,13 @@ extern char** environ;
 static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given, const char* output, const char* errors) {
     posix_spawn_file_actions_t first;
     int file = -1;
+    // A file for its output that can't be made counts as a start that failed,
+    // and must not look like a program that isn't there.
+    for (int i = 0; i < 2; i++) {
+        int made = (i ? errors : output) ? open(i ? errors : output, O_WRONLY | O_CREAT | O_TRUNC, 0666) : 0;
+        if (made < 0) return -1;
+        if (made) close(made);
+    }
     posix_spawn_file_actions_init(&first);
     if (output) posix_spawn_file_actions_addopen(&first, 1, output, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (errors) posix_spawn_file_actions_addopen(&first, 2, errors, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -2596,6 +2607,7 @@ static int32_t ae_sys_started(const char* program, char** words, const uint8_t* 
         }
         if (file < 0 || lseek(file, 0, SEEK_CUR) != (off_t)size || lseek(file, 0, SEEK_SET)) {
             if (file >= 0) close(file);
+            posix_spawn_file_actions_destroy(&first);
             return -1;
         }
         posix_spawn_file_actions_adddup2(&first, file, 0);
@@ -2620,15 +2632,27 @@ AE_SYS const char* ae_sys_next_entry(void* folder) {
 AE_SYS int32_t ae_sys_close_folder(void* folder) { return closedir(folder); }
 AE_SYS int64_t ae_sys_program(char* to, size_t room) { return readlink("/proc/self/exe", to, room); }
 AE_SYS const char* ae_sys_whole_path(const char* path, char* to) { return realpath(path, to); }
-AE_SYS int32_t ae_sys_make_folder(const char* path) { return mkdir(path, 0777); }
+// A directory that is new, and that only this user can look into
+AE_SYS int32_t ae_sys_make_folder(const char* path) { return mkdir(path, 0700); }
 AE_SYS int32_t ae_sys_remove_folder(const char* path) { return rmdir(path); }
 
 // Code can be nested deeply, and a C compiler follows it by calling itself.
+// The programs that are started later get this limit too, until it is put back.
+static struct rlimit ae_sys_stack;
+static bool ae_sys_stack_changed;
+
 AE_SYS void ae_sys_more_stack(void) {
     struct rlimit now;
     if (getrlimit(RLIMIT_STACK, &now)) return;
+    ae_sys_stack = now;
+    ae_sys_stack_changed = true;
     now.rlim_cur = now.rlim_max < ((rlim_t)1 << 30) ? now.rlim_max : (rlim_t)1 << 30;
     setrlimit(RLIMIT_STACK, &now);
+}
+
+AE_SYS void ae_sys_usual_stack(void) {
+    if (ae_sys_stack_changed) setrlimit(RLIMIT_STACK, &ae_sys_stack);
+    ae_sys_stack_changed = false;
 }
 
 AE_SYS const char* ae_sys_suffix(void) { return ""; }

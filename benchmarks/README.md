@@ -113,7 +113,7 @@ The same programs are in [`go`](go/). The numbers above don't have Go, so these 
 | trees | 173 | 57 | 242 | 241 | 168 |
 | **compared to C** | **1.00x** | **0.70x** | **0.89x** | **0.97x** | **1.27x** |
 
-AETHER is slower than Rust in `nbody`, `spectral` and `map`, and slower than Go in `spectral`. It is faster than both in the other programs, or as fast. Without `sort`, it takes 0.87 times as long as C, Rust 1.07 and Go 1.36. The widest 95% confidence interval was 11.9% of the median, which is more than on the machine above.
+AETHER is slower than Rust in `nbody`, `spectral` and `map`, and slower than Go in `spectral`. It is faster than both in the other programs, or as fast. Against C it loses the same three here; `map` takes 1.47 times as long, which is more than on the machine above. Without `sort`, it takes 0.87 times as long as C, Rust 1.07 and Go 1.36. The widest 95% confidence interval was 11.9% of the median, which is more than on the machine above.
 
 The hello program has 19 KB in AETHER, 329 KB in Rust and 1,551 KB in Go.
 

@@ -19,13 +19,16 @@ Store has {
     export add(edit self, note: str): usize ! io.Error {
         var one_line = String.new()
         for c in note.trim().chars() { one_line.push(if c == '\n' or c == '\r' { ' ' } else { c }) }
-        self.notes.push(move one_line)
         var text = String.new()
         for n in self.notes {
             text.push_str(n)
             text.push('\n')
         }
+        text.push_str(one_line)
+        text.push('\n')
         try fs.write_atomic(self.path, text.bytes())
+        // Only a note that is in the file is kept here too.
+        self.notes.push(move one_line)
         self.notes.len
     }
 

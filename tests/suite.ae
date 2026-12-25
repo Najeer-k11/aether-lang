@@ -7,8 +7,10 @@
 // It builds and runs the cases of `compiler/tests/run`, and compares what they
 // print with their `//>` lines; it checks that the programs of
 // `compiler/tests/programs/*rejected.ae` are refused with the messages that
-// stand below them; it checks and builds the examples; and it lets the
-// compiler build itself, to see that the result writes the same C code.
+// stand below them; it checks and builds the examples, and runs the project
+// in `examples/notes`; and it lets the compiler build itself, to see that the
+// result writes the same C code, and that this is what `bootstrap/aetherc.c`
+// has. For that, the compiler has to be one that was built from that file.
 import core.ptr
 import std.{env, fs, io}
 
@@ -164,25 +166,45 @@ Suite has {
         if built.status != 0 { return self.fail("itself", "it wasn't built: status {built.status}\n{built.errors}") }
         let one = self.start(self.compiler, ["build", "aetherc", "--emit-c", "-o", first.as_str()])
         let two = self.start(program, ["build", "aetherc", "--emit-c", "-o", second.as_str()])
-        let same = one.status == 0 and two.status == 0 and text_of(first) == text_of(second) and not text_of(first).is_empty()
+        let written = text_of(first)
+        let same = one.status == 0 and two.status == 0 and written == text_of(second) and not written.is_empty()
+        let kept = written == text_of("bootstrap/aetherc.c")
         for file in [program, first, second] { fs.remove(file) catch { _ -> {} } }
-        if same { self.pass() } else { self.fail("itself", "the C code isn't the same\n{one.errors}{two.errors}") }
+        if not same { return self.fail("itself", "the C code isn't the same\n{one.errors}{two.errors}") }
+        if kept { self.pass() } else {
+            self.fail("itself", "`bootstrap/aetherc.c` is old: write it again with `aetherc build aetherc --emit-c -o bootstrap/aetherc.c`")
+        }
+    }
+
+    // The project with several files: a server and its client in one program.
+    project(edit self) {
+        let program: String = "{self.place}/notes{self.suffix}"
+        let built = self.start(self.compiler, ["build", "examples/notes", "-o", program.as_str()])
+        if built.status != 0 { return self.fail("notes", "it wasn't built: status {built.status}\n{built.errors}") }
+        let ran = self.start(program, ["demo"])
+        fs.remove(program) catch { _ -> {} }
+        let wanted = "note 1 is kept\nnote 2 is kept\n400 Bad Request: a note needs some text\n1. write the report\n2. water the plants\n404 Not Found: there is only /notes here\n2 notes are in notes-demo.txt\n"
+        if ran.status == 0 and ran.output == wanted { self.pass() } else {
+            self.fail("notes", "status {ran.status}\n{ran.output}{ran.errors}")
+        }
     }
 }
 
 // A file that may not be there, or may have bytes that aren't text
 text_of(path: str): String = String.from_utf8_lossy(fs.read(path) catch { _ -> Vec[u8].new() })
 
-// The cases of a file: each starts with `//// ` and its name.
-cases(path: str): Vec[(String, String)] {
+// The cases of a file: each starts with `//// ` and its name. A file that
+// can't be read is a test that failed.
+cases(edit s: Suite, path: str): Vec[(String, String)] {
     var found = Vec[(String, String)].new()
     let text = fs.read_text(path) catch { e -> {
-        print("{path}: {e}")
+        s.fail(path, "{e}")
         return found
     } }
     for case in text.split("//// ").skip(1) {
         if case.split_once('\n') is Some((name, body)) { found.push((String.from(name.trim()), String.from(body))) }
     }
+    if found.is_empty() { s.fail(path, "there are no cases in it") }
     found
 }
 
@@ -203,24 +225,26 @@ main() {
         return fail_program()
     }
     for file in RunFiles {
-        for (name, src) in cases("compiler/tests/run/{file}.ae") {
+        for (name, src) in cases(edit s, "compiler/tests/run/{file}.ae") {
             // Other systems give other numbers for the same mistake.
             if name.ends_with("on Linux") and not s.suffix.is_empty() { continue }
             if s.wanted(name) { s.runs(name, src) }
         }
     }
     for file in RejectedFiles {
-        for (name, body) in cases("compiler/tests/programs/{file}.ae") { if s.wanted(name) { s.refused(name, body) } }
+        for (name, body) in cases(edit s, "compiler/tests/programs/{file}.ae") { if s.wanted(name) { s.refused(name, body) } }
     }
     for name in ["01_hello", "02_variables", "03_functions", "04_types", "05_generics", "06_errors", "07_patterns", "08_ownership",
         "09_files", "10_threads", "11_async_net", "12_simd", "13_systems", "14_http_server", "15_allocator", "16_window",
         "17_shapes", "18_counter", "19_chat"] { if s.wanted(name) { s.example(name) } }
+    if s.wanted("notes") { s.project() }
     if s.wanted("itself") { s.itself() }
     for file in ["output.txt", "errors.txt", "test.ae"] { fs.remove("{s.place}/{file}") catch { _ -> {} } }
     trust "it only removes an empty directory" { remove_folder(s.place) }
     for w in s.wrong { print("\n{w}") }
     print("{s.passed} passed, {s.wrong.len} failed")
-    if not s.wrong.is_empty() { fail_program() }
+    if s.passed == 0 and s.wrong.is_empty() { print("nothing was tested: no case has `{s.only}` in its name") }
+    if s.passed == 0 or not s.wrong.is_empty() { fail_program() }
 }
 
 extern "c" { end_program(status: i32) = "exit" }

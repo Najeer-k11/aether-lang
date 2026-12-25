@@ -104,14 +104,6 @@ export module_name(path: str): String {
     String.from(name[0..<end])
 }
 
-// What stands behind the last `/` of a path
-export last_part(path: str): str from path {
-    let windows = windows()
-    var start = 0usize
-    for (i, b) in path.bytes().enumerate() { if between(b, windows) { start = i + 1 } }
-    path[start..<path.len]
-}
-
 export type File { export module: String, export path: String } can Copy, Eq, Ord
 
 inside(folder: str, name: str): String = if folder.ends_with('/') { "{folder}{name}" } else { "{folder}/{name}" }

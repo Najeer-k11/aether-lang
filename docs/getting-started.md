@@ -73,7 +73,7 @@ Hello, world!
 1 to 10 is 55
 ```
 
-`run` is good for trying things: it starts at once, but is slow at heavy work. `build` makes a small, fast program that needs nothing else to run.
+`run` is good for trying things: it builds the program in a temporary place, starts it and removes it again. `build` makes a small, fast program that stays, and that needs nothing else to run.
 
 | Command | What it does |
 |---|---|

@@ -3,14 +3,17 @@ import std.net
 
 export type Request { export method: String, export path: String, export body: String }
 
+// The longest body that is read. A note needs far less.
+export const Most: usize = 64 * 1024
+
 // The place of the empty line that ends the head
 head_end(bytes: [u8]): usize? = bytes.find(b"\r\n\r\n")
 
-// How long the body is, as the head says
+// How long the body is, as the head says. Nobody is believed more than `Most`.
 body_size(head: str): usize {
     for line in head.split("\r\n") {
         if line.split_once(':') is Some((name, value)) and name.eq_ignore_case("content-length") {
-            return parse[usize](value.trim()) else 0
+            return (parse[usize](value.trim()) else 0).min(Most)
         }
     }
     0
@@ -29,7 +32,8 @@ read_message(edit stream: net.TcpStream): (String, String) ! net.Error {
             }
         }
         let n = try stream.read(edit chunk)
-        if n == 0 { break }
+        // A head without an end doesn't fill the memory.
+        if n == 0 or got.len > 2 * Most { break }
         got.extend_from(chunk[..<n])
     }
     // The other side stopped: what came is all there is.

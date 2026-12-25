@@ -36,7 +36,7 @@ curl http://127.0.0.1:8080/notes             # it speaks HTTP, so other programs
 | [`src/http.ae`](src/http.ae) | Reads a request and writes an answer, and the same for the client | Views into bytes that were read, without copies; `is Some(...)` and `else`; one system call for two parts |
 | [`src/main.ae`](src/main.ae) | The commands, the server and `demo` | `scope` and `spawn`: in `demo` the server is a task, and the client runs beside it; `catch` where a mistake shouldn't stop the program |
 
-The server answers one client after the other. While it waits for the network, other tasks go on, so `demo` needs no second program and no threads.
+The server answers one client after the other, and gives up a client that says nothing for five seconds. While it waits for the network, other tasks go on, so `demo` needs no second program and no threads. A note can have 64 KB at most.
 
 ## How it becomes a program
 

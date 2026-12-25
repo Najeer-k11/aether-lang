@@ -139,7 +139,7 @@ This is young software. Expect changes and missing parts.
 
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
 - **Not yet:** macOS, apps with a window on Windows, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
-- **Only with `run`:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one.
+- **Only with the interpreter:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one. The compiler in Rust has the interpreter, and its `run` uses it.
 - **On Windows:** `check`, `run` and `build` work for programs without a window, with the gcc or clang of MinGW-w64. Apps with a window still need Linux.
 - **Tested on:** Linux and Windows 11, with x86-64 only.
 

@@ -5,7 +5,7 @@
 //     notes add 127.0.0.1:8080 "water the plants"
 //     notes list 127.0.0.1:8080
 //     notes demo                      # a server and a client in one go
-import std.{env, fs, io, net}
+import std.{env, fs, io, net, time}
 import notes.http
 import notes.store.Store
 
@@ -23,8 +23,9 @@ serve(edit listener: net.TcpListener, edit kept: Store, most: usize?) ! net.Erro
     while most.is_none() or served < (most else 0) {
         var stream = try listener.accept()
         served += 1
-        // A client that sends nonsense or leaves doesn't stop the server.
-        answer(edit stream, edit kept) catch { e -> print("a client left early: {e}") }
+        // A client that sends nonsense, leaves, or says nothing for five seconds
+        // doesn't stop the server. The others wait that long at most.
+        time.with_timeout(5.s) { answer(edit stream, edit kept) } catch { e -> print("a client was given up: {e}") }
     }
 }
 
@@ -35,6 +36,7 @@ answer(edit stream: net.TcpStream, edit kept: Store) ! net.Error {
         try http.respond(edit stream, "200 OK", kept.list())
     } else if method == "POST" and path == "/notes" {
         if request.body.trim().is_empty() { return try http.respond(edit stream, "400 Bad Request", "a note needs some text\n") }
+        if request.body.len >= http.Most { return try http.respond(edit stream, "413 Content Too Large", "a note can't be this long\n") }
         let saved = kept.add(request.body) catch { e -> {
             return try http.respond(edit stream, "500 Internal Server Error", "the note can't be saved: {e}\n")
         } }
