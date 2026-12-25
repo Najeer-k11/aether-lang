@@ -1,0 +1,351 @@
+// Finds what the names and types in a declaration mean.
+import aetherc.ast
+import aetherc.ast.{BinaryOp, ExprId, List, Name, Span, TypeRef}
+import aetherc.names.Sym
+import aetherc.program.{Applied, Def, Env, Program, say}
+import aetherc.types.{AbilityId, BoolTy, Bound, CharTy, ConstId, ConstUnknownTy, F64Ty, ModId, NeverTy, NoTy, Passed, StrTy, Ty, TyKind}
+import aetherc.types.{IntTy, TypeId, U8Ty, UsizeTy, integer, pair_up}
+
+export arguments(n: usize): String = "{n} type argument{if n == 1 { "" } else { "s" }}"
+
+// `u8`, `i24`: whether it can be negative, and its bits
+number_type(name: str): (bool, u8)? {
+    let b = name.bytes()
+    if b.len < 2 or b.len > 4 or b[0] != b'i' and b[0] != b'u' or b[1] == b'0' { return None }
+    var bits = 0u32
+    for d in b[1..<b.len] {
+        if d < b'0' or d > b'9' { return None }
+        bits = bits * 10 + u32(d - b'0')
+    }
+    if bits > 128 { None } else { Some((b[0] == b'i', u8(bits))) }
+}
+
+Program has {
+    export builtin_type(edit self, name: Sym): Ty? = when self.names.text(name) {
+        "bool" -> Some(BoolTy)
+        "char" -> Some(CharTy)
+        "str" -> Some(StrTy)
+        "never" -> Some(NeverTy)
+        "byte" -> Some(U8Ty)
+        "usize" -> Some(UsizeTy)
+        "isize" -> Some(self.types.make(integer(true, 0)))
+        "f16" -> Some(self.types.make(Float(16)))
+        "f32" -> Some(self.types.make(Float(32)))
+        "f64" -> Some(F64Ty)
+        other -> if number_type(other) is Some((signed, bits)) { Some(self.types.make(integer(signed, bits))) } else { None }
+    }
+
+    resolve_path(edit self, env: Env, path: List): Def? {
+        let m = env.module
+        if path.count == 0 { return None }
+        let first = self.ast(m).names[usize(path.from)]
+        let Some(found) = self.lookup(m, first.text) else {
+            let name = String.from(self.text(first.text))
+            let is_short = name.len <= 2 and name.len > 0 and name.bytes()[0] >= b'A' and name.bytes()[0] <= b'Z'
+            let help: String = if is_short {
+                "if `{name}` is a type parameter, declare it first: `[{name}] Pair[{name}] has ...` or `f[{name}](...)`"
+            } else { self.suggest_name(m, first.text) }
+            self.error(m, first.span, "unknown name `{name}`", move help)
+            return None
+        }
+        var def = found
+        for i in path.indices().skip(1) {
+            let name = self.ast(m).names[i]
+            let Some(next) = self.member(m, def, name.text) else {
+                self.error(m, name.span, "there is no public item named `{self.text(name.text)}` here")
+                return None
+            }
+            def = next
+        }
+        Some(def)
+    }
+
+    // An ability, with its arguments
+    export resolve_bound(edit self, env: Env, t: TypeRef): Bound? {
+        let m = env.module
+        let t = self.ast(m).types[usize(t)]
+        let Path(path, args) = t.kind else {
+            self.error(m, t.span, say("expected an ability"))
+            return None
+        }
+        let last = self.ast(m).names[usize(path.from + path.count - 1)].text
+        let builtin = if path.count == 1 { self.builtin_type(last) } else { None }
+        let def: Def = if builtin is Some(t) { Builtin(t) } else if self.resolve_path(env, path) is Some(d) { d } else { return None }
+        let AbilityDef(id) = def else {
+            let help = if def is Builtin(_) { say("a parameter that stands for a value is written `[comptime N: usize]`") } else { String.new() }
+            self.error(m, t.span, "`{self.text(last)}` isn't an ability", move help)
+            return None
+        }
+        let expected = self.ability_decl(id).generics.count
+        let args = self.resolve_types(env, args)
+        if u32(args.len) != expected {
+            let name = self.text(self.abilities[id.at()].name)
+            self.error(m, t.span, "`{name}` takes {arguments(usize(expected))}, found {args.len}")
+            return None
+        }
+        Some(Bound(id, self.types.lists.add(args)))
+    }
+
+    // A list of the module's `ids`
+    resolve_types(edit self, env: Env, l: List): Vec[Ty] {
+        var made = Vec[Ty].new()
+        for i in l.indices() {
+            let t = self.ast(env.module).ids[i]
+            made.push(self.resolve_type(env, t))
+        }
+        made
+    }
+
+    export resolve_errors(edit self, env: Env, l: List): Ty {
+        let errors = self.resolve_types(env, l)
+        self.types.error_set(errors)
+    }
+
+    export resolve_type(edit self, env: Env, t: TypeRef): Ty {
+        let m = env.module
+        let t = self.ast(m).types[usize(t)]
+        let kind: TyKind = when t.kind {
+            BadType -> { return NoTy }
+            Path(path, args) -> { return self.path_type(env, path, args, t.span) }
+            Optional(of) -> {
+                let of = self.resolve_type(env, of)
+                return self.types.adt(self.lang_type("core.prelude", "Option"), [of])
+            }
+            Slice(of) -> Slice(self.resolve_type(env, of))
+            Array(of, len) -> {
+                let of = self.resolve_type(env, of)
+                Array(of, self.const_value(env, len))
+            }
+            Tuple(parts) -> {
+                let parts = self.resolve_types(env, parts)
+                if parts.len == 1 { return parts[0] }
+                Tuple(self.types.lists.add(parts))
+            }
+            Function(params, ret, errors, _) -> {
+                var made = Vec[Passed].new()
+                for i in params.indices() {
+                    let p = self.ast(m).fn_params[i]
+                    made.push(Passed(p.convention, self.resolve_type(env, p.ty)))
+                }
+                let ret = self.fallible(env, ret, errors)
+                Function(self.types.params.add(made), ret)
+            }
+            Fallible(of, errors) -> { return self.fallible(env, of, errors) }
+            RegionPtr(to) -> RegionPtr(self.resolve_type(env, to))
+            RawPtr(changes, to) -> RawPtr(changes, self.resolve_type(env, to))
+            Any(needed) -> {
+                let Some(b) = self.resolve_bound(env, needed) else { return NoTy }
+                Any(b.id, b.args)
+            }
+            SomeOf(_) -> {
+                self.error(m, t.span, say("`some` is only supported directly as a parameter type so far"))
+                return NoTy
+            }
+            Overflow(saturating, of) -> {
+                let of = self.resolve_type(env, of)
+                when self.types.kind(of) {
+                    Int(i) -> Int(IntTy(i.signed, i.bits, if saturating { Saturate } else { Wrap }))
+                    Unknown -> { return of }
+                    _ -> {
+                        self.error(m, t.span, say("`wrap` and `sat` only apply to integer types"))
+                        return NoTy
+                    }
+                }
+            }
+            Limited(of, range) -> {
+                let of = self.resolve_type(env, of)
+                return self.refined(env, of, range)
+            }
+            Value(e) -> { return self.const_value(env, e) }
+        }
+        self.types.make(kind)
+    }
+
+    fallible(edit self, env: Env, of: TypeRef, errors: List): Ty {
+        let of = self.resolve_type(env, of)
+        if errors.count == 0 { return of }
+        let errors = self.resolve_errors(env, errors)
+        self.types.make(Fallible(of, errors))
+    }
+
+    // `i32 in 0..=9`
+    refined(edit self, env: Env, of: Ty, range: ExprId): Ty {
+        let m = env.module
+        let range = self.ast(m).exprs[usize(range)]
+        let Int(i) = self.types.kind(of) else {
+            if of != NoTy { self.error(m, range.span, say("only integer types can be limited to a range")) }
+            return NoTy
+        }
+        let Range(start, end, inclusive) = range.kind else {
+            self.error(m, range.span, say("expected a range such as `0..=100`"))
+            return NoTy
+        }
+        let lo = if start is Some(e) { self.const_int(env, e, 0) } else { Some(i.min()) }
+        let hi = if end is Some(e) { self.const_int(env, e, 0) } else { Some(i.max()) }
+        // Limits that aren't constant (`0..<xs.len`) are left to the prover.
+        let Some(lo) = lo else { return of }
+        let Some(hi) = hi else { return of }
+        let hi = if inclusive or end.is_none() { hi } else { hi.wrapping_sub(1) }
+        if lo > hi or lo < i.min() or hi > i.max() {
+            self.error(m, range.span, say("this range is empty or doesn't fit the type"))
+            return NoTy
+        }
+        self.types.make(Refined(of, lo, hi))
+    }
+
+    path_type(edit self, env: Env, path: List, args: List, span: Span): Ty {
+        let m = env.module
+        let first = self.ast(m).names[usize(path.from)]
+        var base: Ty? = None
+        if self.text(first.text) == "Self" {
+            if env.self_ty.is_none() {
+                self.error(m, first.span, say("`Self` is only known inside `has`, `can` and `ability` blocks"))
+                return NoTy
+            }
+            base = env.self_ty
+        } else if self.param_named(env, first.text) is Some(p) { base = Some(self.types.make(Param(p))) }
+        if base is Some(base) {
+            if path.count == 1 { return base }
+            if path.count == 2 { return self.projection(env, base, self.ast(m).names[usize(path.from + 1)]) }
+            self.error(m, span, say("this path is too long"))
+            return NoTy
+        }
+        if path.count == 1 {
+            if self.builtin_type(first.text) is Some(t) { return t }
+            // `Item` is short for `Self.Item`.
+            if env.self_ty is Some(self_ty) and self.member_type(env, self_ty, first.text) is Some(t) { return t }
+        }
+        let Some(def) = self.resolve_path(env, path) else { return NoTy }
+        let args = self.resolve_types(env, args)
+        when def {
+            TypeDef(id) -> {
+                self.applied.push(Applied(env, id, self.types.lists.add(args), span))
+                self.apply(m, id, args, span)
+            }
+            Builtin(t) -> t
+            // `Ring[u8, SIZE]` with a constant
+            ConstDef(c) -> self.const_item_value(c, 0)
+            AbilityDef(a) -> {
+                let name = String.from(self.text(self.abilities[a.at()].name))
+                self.error(m, span, "`{name}` is an ability, not a type", "write `any {name}`, or a type parameter `[T: {name}]`")
+                NoTy
+            }
+            _ -> {
+                let last = self.ast(m).names[usize(path.from + path.count - 1)]
+                self.error(m, span, "`{self.text(last.text)}` isn't a type")
+                NoTy
+            }
+        }
+    }
+
+    // A named type with its arguments. For another name of a type, it is that type.
+    export apply(edit self, m: ModId, id: TypeId, args: [Ty], span: Span): Ty {
+        let info = self.adts[id.at()]
+        if usize(info.env.params.count) != args.len {
+            self.error(m, span, "`{self.text(info.name)}` takes {arguments(usize(info.env.params.count))}, found {args.len}")
+            return NoTy
+        }
+        if self.type_decl(id).def is Alias(_) {
+            let Alias(t) = self.shape(id) else { return NoTy }
+            let map = pair_up(self.params_in(info.env.params), args)
+            return self.types.subst(t, map)
+        }
+        self.types.adt(id, args)
+    }
+
+    has_member_type(self, a: AbilityId, name: Sym): bool {
+        let types = self.ability_decl(a).members.types
+        self.ast(self.abilities[a.at()].env.module).member_types[types.indices()].any(t => t.name.text == name)
+    }
+
+    // A type that belongs to the ability or block around this place
+    member_type(edit self, env: Env, self_ty: Ty, name: Sym): Ty? {
+        if env.block is Some(i) { return self.impls[i.at()].types.get(name) }
+        let Some(a) = env.in_ability else { return None }
+        if self.has_member_type(a, name) { Some(self.types.make(Proj(self_ty, a, name))) } else { None }
+    }
+
+    // `T.Item`
+    projection(edit self, env: Env, base: Ty, name: Name): Ty {
+        if env.self_ty is Some(self_ty) and self_ty == base and self.member_type(env, base, name.text) is Some(t) { return t }
+        let bounds = if self.types.kind(base) is Param(p) { self.params[p.at()].bounds } else { ast.Empty }
+        for b in self.with_supers(bounds) {
+            if self.has_member_type(b.id, name.text) { return self.types.make(Proj(base, b.id, name.text)) }
+        }
+        self.error(env.module, name.span, "no associated type `{self.text(name.text)}` is known here")
+        NoTy
+    }
+
+    // The bounds together with everything that they need
+    export with_supers(edit self, bounds: List): Vec[Bound] {
+        var found = Vec[Bound].new()
+        var waiting = Vec[Bound].from(self.bounds_in(bounds))
+        while waiting.pop() is Some(b) {
+            if found.contains(b) { continue }
+            let info = (self.abilities[b.id.at()].params, self.abilities[b.id.at()].supers)
+            let map = pair_up(self.params_in(info.0), self.types_in(b.args))
+            for i in info.1.indices() {
+                let above = self.bounds[i]
+                var args = Vec[Ty].new()
+                for k in above.args.indices() {
+                    let t = self.types_in(above.args)[k - usize(above.args.from)]
+                    args.push(self.types.subst(t, map))
+                }
+                waiting.push(Bound(above.id, self.types.lists.add(args)))
+            }
+            found.push(b)
+        }
+        found
+    }
+
+    // ---- Whole numbers that are known when compiling ----
+
+    // A constant that is used in a type. What is more than calculating with
+    // whole numbers is `ConstUnknown`, which fits every value.
+    export const_value(edit self, env: Env, e: ExprId): Ty = self.const_expr(env, e, 0)
+
+    const_item_value(edit self, c: ConstId, depth: u32): Ty {
+        let d = self.const_decl(c)
+        if d.value is Some(v) and depth < 50 and not d.is_static { self.const_expr(self.consts[c.at()].env, v, depth + 1) } else { ConstUnknownTy }
+    }
+
+    const_expr(edit self, env: Env, e: ExprId, depth: u32): Ty {
+        let value: i128? = when self.ast(env.module).exprs[usize(e)].kind {
+            Int(i, _) -> {
+                let n = self.ast(env.module).ints[usize(i)]
+                if n <= u128(i128.MAX) { Some(i128(n)) } else { None }
+            }
+            Named(name) -> {
+                if self.param_named(env, name) is Some(p) { return self.types.make(Param(p)) }
+                return if self.lookup(env.module, name) is Some(ConstDef(c)) { self.const_item_value(c, depth) } else { ConstUnknownTy }
+            }
+            Unary(Neg, a) -> if self.const_int(env, a, depth) is Some(a) and a != i128.MIN { Some(-a) } else { None }
+            Binary(op, a, b) -> {
+                let a = self.const_int(env, a, depth)
+                let b = self.const_int(env, b, depth)
+                if a is Some(a) and b is Some(b) { calculate(op, a, b) } else { None }
+            }
+            _ -> None
+        }
+        if value is Some(v) { self.types.make(ConstInt(v)) } else { ConstUnknownTy }
+    }
+
+    const_int(edit self, env: Env, e: ExprId, depth: u32): i128? {
+        let t = self.const_expr(env, e, depth)
+        if self.types.kind(t) is ConstInt(v) { Some(v) } else { None }
+    }
+}
+
+calculate(op: BinaryOp, a: i128, b: i128): i128? {
+    let bad_division = b == 0 or a == i128.MIN and b == -1
+    when op {
+        Add -> a.checked_add(b)
+        Sub -> a.checked_sub(b)
+        Mul -> a.checked_mul(b)
+        Div -> if bad_division { None } else { Some(a / b) }
+        Rem -> if bad_division { None } else { Some(a % b) }
+        Shl -> if b >= 0 and b < 127 { a.checked_mul(1i128 << u32(b)) } else { None }
+        Shr -> if b >= 0 and b < 128 { Some(a >> u32(b)) } else { None }
+        _ -> None
+    }
+}

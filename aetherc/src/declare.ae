@@ -1,0 +1,541 @@
+// Goes through all modules and writes down what they declare, in steps:
+// first the names, then what is imported, then what is inside.
+import aetherc.ast
+import aetherc.ast.{Convention, List, Name, Span}
+import aetherc.names.Sym
+import aetherc.program.{Env, FieldInfo, FnInfo, Module, Owner, ParamInfo, ParamKind, ParamSig, Program, Shape, Table}
+import aetherc.program.{AbilityInfo, ConstInfo, Def, ImplInfo, TypeInfo, VariantInfo, add_to, say}
+import aetherc.resolve.arguments
+import aetherc.types.{AbilityId, Bound, ConstId, FnId, ImplId, ModId, NeverTy, NoTy, ParamId, Ty, TyKind, TypeId, UnitTy}
+
+// Modules whose names need no import, and one more name
+const PreludeModules: [str; 4] = ["core.prelude", "alloc.collections", "alloc.string", "alloc.region"]
+
+Program has {
+    // Every module has to be added before.
+    export declare_all(edit self) {
+        let count = u32(self.modules.len)
+        for m in 0..<count { self.declare(ModId(m)) }
+        self.build_prelude()
+        for m in 0..<count { self.import_names(ModId(m)) }
+        self.type_headers()
+        for t in 0..<self.adts.len { self.shape(TypeId(u32(t))) }
+        for m in 0..<count { self.signatures(ModId(m)) }
+    }
+
+    // ---- Names ----
+
+    define(edit self, m: ModId, name: Name, def: Def, exported: bool) {
+        let exported = exported or self.is_interface(m)
+        self.modules[m.at()].order.push((name.text, def))
+        if self.modules[m.at()].names.insert(name.text, (def, exported)).is_some() {
+            self.error(m, name.span, "`{self.text(name.text)}` is defined twice in this module")
+        } else if self.builtin_type(name.text).is_some() {
+            self.error(m, name.span, "`{self.text(name.text)}` is the name of a built-in type")
+        }
+    }
+
+    define_builtin(edit self, m: ModId, name: str, kind: TyKind) {
+        let ty = self.types.make(kind)
+        let name = self.names.add(name)
+        self.modules[m.at()].names.insert(name, (Builtin(ty), true))
+    }
+
+    declare(edit self, m: ModId) {
+        if self.text(self.modules[m.at()].path) == "core.simd" {
+            for (name, bits, lanes) in [("f32x4", 32u8, 4u8), ("f32x8", 32, 8), ("f64x4", 64, 4)] {
+                let of = self.types.make(Float(bits))
+                self.define_builtin(m, name, Simd(of, lanes))
+            }
+            self.define_builtin(m, "mask4", Mask(4))
+            self.define_builtin(m, "mask8", Mask(8))
+        }
+        let env = Env(m, ast.Empty, None, None, None)
+        for i in self.ast(m).items.indices() {
+            when self.ast(m).items[i] {
+                TypeItem(decl) -> {
+                    let d = self.ast(m).type_decls[usize(decl)]
+                    let id = TypeId(u32(self.adts.len))
+                    self.adts.push(TypeInfo(d.name.text, decl, env, Pending))
+                    self.define(m, d.name, TypeDef(id), d.exported)
+                    if d.def is Variants(l) { self.declare_variants(m, id, l) }
+                }
+                AbilityItem(decl) -> {
+                    let d = self.ast(m).abilities[usize(decl)]
+                    let id = AbilityId(u32(self.abilities.len))
+                    let self_param = self.new_param(self.names.add("Self"), TypeParam)
+                    self.abilities.push(AbilityInfo(
+                        d.name.text, decl, env, self_param, ast.Empty, ast.Empty, Table[FnId].new(), Table[Ty].new()
+                    ))
+                    self.define(m, d.name, AbilityDef(id), d.exported)
+                }
+                FnItem(decl) -> {
+                    // The signature follows when all types are known.
+                    let d = self.ast(m).fns[usize(decl)]
+                    let id = self.add_fn(decl, env, NoOwner)
+                    self.define(m, d.name, FnDef(id), d.exported)
+                }
+                ConstItem(decl) -> {
+                    let d = self.ast(m).consts[usize(decl)]
+                    let id = self.add_const(decl, env)
+                    self.define(m, d.name, ConstDef(id), d.exported)
+                }
+                HasItem(_) | CanItem(_) -> {}
+            }
+        }
+    }
+
+    declare_variants(edit self, m: ModId, id: TypeId, l: List) {
+        for (i, v) in l.indices().enumerate() {
+            let name = self.ast(m).variants[v].name
+            let known = self.modules[m.at()].variants.get(name.text)
+            if known is Some(all) and all.any(x => x.0 == id) {
+                self.error(m, name.span, "the variant `{self.text(name.text)}` is listed twice")
+            } else {
+                add_to(edit self.modules[m.at()].variants, name.text, (id, u32(i)))
+            }
+        }
+    }
+
+    add_fn(edit self, decl: u32, env: Env, owner: Owner): FnId {
+        let name = self.ast(env.module).fns[usize(decl)].name.text
+        self.fns.push(FnInfo(name, decl, env, owner, ast.Empty, 0, None, ast.Empty, None, None, false, false, false))
+        FnId(u32(self.fns.len - 1))
+    }
+
+    add_const(edit self, decl: u32, env: Env): ConstId {
+        self.consts.push(ConstInfo(decl, env, None))
+        ConstId(u32(self.consts.len - 1))
+    }
+
+    new_param(edit self, name: Sym, kind: ParamKind): ParamId {
+        self.params.push(ParamInfo(name, kind, ast.Empty))
+        ParamId(u32(self.params.len - 1))
+    }
+
+    build_prelude(edit self) {
+        for path in PreludeModules {
+            let m = self.library(path)
+            for (name, value) in self.modules[m.at()].names.each() { self.prelude.insert(name, value.0) }
+        }
+        let atomic = self.lang_type("core.sync", "Atomic")
+        self.prelude.insert(self.names.add("Atomic"), TypeDef(atomic))
+    }
+
+    // ---- Imports ----
+
+    import_names(edit self, m: ModId) {
+        for i in self.ast(m).imports.indices() {
+            let import_decl = self.ast(m).imports[i]
+            if import_decl.c_header {
+                self.error(m, import_decl.span, say("importing C headers isn't supported yet"))
+                continue
+            }
+            let Some(base) = self.import_path(m, None, import_decl.path) else { continue }
+            var found: Vec[(Name?, Def)] = Vec.new()
+            when import_decl.chosen {
+                None -> {
+                    let last = self.last_name(m, import_decl.path)
+                    found.push((if import_decl.alias.is_some() { import_decl.alias } else { last }, base))
+                }
+                Some(l) -> for p in l.indices() {
+                    let path = self.ast(m).paths[p]
+                    if self.import_path(m, Some(base), path) is Some(def) { found.push((self.last_name(m, path), def)) }
+                }
+            }
+            for (name, def) in found {
+                if name is Some(name) { self.import_one(m, name, def) }
+            }
+        }
+    }
+
+    last_name(self, m: ModId, path: List): Name? =
+        if path.count == 0 { None } else { Some(self.ast(m).names[usize(path.from + path.count - 1)]) }
+
+    import_one(edit self, m: ModId, name: Name, def: Def) {
+        if self.modules[m.at()].names.contains(name.text) {
+            let help = say("import it under another name: `import other = path`")
+            self.error(m, name.span, "`{self.text(name.text)}` is imported and also defined in this module", move help)
+        } else if self.modules[m.at()].imports.insert(name.text, def) is Some(old) and old != def {
+            self.error(m, name.span, "`{self.text(name.text)}` is imported twice with different meanings")
+        }
+    }
+
+    import_path(edit self, m: ModId, base: Def?, path: List): Def? {
+        var current = base
+        for i in path.indices() {
+            let name = self.ast(m).names[i]
+            current = if current is Some(def) { self.member(m, def, name.text) } else { self.root(self.text(name.text)) }
+            if current.is_some() { continue }
+            var outer = String.new()
+            for j in usize(path.from)..<i {
+                if j > usize(path.from) { outer.push('.') }
+                outer.push_str(self.text(self.ast(m).names[j].text))
+            }
+            if outer.is_empty() {
+                self.error(m, name.span, "there is no module or package named `{self.text(name.text)}`")
+            } else {
+                self.error(m, name.span, "`{outer}` has no public item named `{self.text(name.text)}`")
+            }
+            return None
+        }
+        current
+    }
+
+    // ---- Types and abilities ----
+
+    // Makes the type parameters. What they must be able to do comes after
+    // that, because it may mention other parameters.
+    generics(edit self, env: Env, l: List): Env {
+        let m = env.module
+        var params = Vec[ParamId].from(self.params_in(env.params))
+        let first = params.len
+        for i in l.indices() {
+            let name = self.ast(m).generics[i].name
+            if params[first..<params.len].any(p => self.params[p.at()].name == name.text) {
+                self.error(m, name.span, "the parameter `{self.text(name.text)}` is listed twice")
+            }
+            let is_effect = if self.text(name.text).chars().next() is Some(c) { c.is_lowercase() } else { false }
+            params.push(self.new_param(name.text, if is_effect { EffectParam } else { TypeParam }))
+        }
+        var env = env
+        env.params = ast.append(edit self.param_ids, params)
+        for (k, i) in l.indices().enumerate() {
+            let g = self.ast(m).generics[i]
+            let id = params[first + k]
+            if g.value is Some(t) {
+                let ty = self.resolve_type(env, t)
+                self.params[id.at()].kind = ValueParam(ty)
+            }
+            let bounds = self.resolve_bounds(env, g.bounds)
+            self.params[id.at()].bounds = bounds
+        }
+        env
+    }
+
+    resolve_bounds(edit self, env: Env, l: List): List {
+        var found = Vec[Bound].new()
+        for i in l.indices() {
+            let t = self.ast(env.module).ids[i]
+            if self.resolve_bound(env, t) is Some(b) { found.push(b) }
+        }
+        ast.append(edit self.bounds, found)
+    }
+
+    // The parameters themselves, as types
+    as_types(edit self, params: List): Vec[Ty] {
+        var made = Vec[Ty].new()
+        for i in params.indices() {
+            let p = self.param_ids[i]
+            made.push(self.types.make(Param(p)))
+        }
+        made
+    }
+
+    type_headers(edit self) {
+        // How many parameters an ability has is in its declaration, so the
+        // order doesn't matter.
+        for i in 0..<self.abilities.len {
+            let id = AbilityId(u32(i))
+            let d = self.ability_decl(id)
+            let self_param = self.abilities[i].self_param
+            var env = self.abilities[i].env
+            env.self_ty = Some(self.types.make(Param(self_param)))
+            env.in_ability = Some(id)
+            env = self.generics(env, d.generics)
+            let args = self.as_types(env.params)
+            let bound = Bound(id, self.types.lists.add(args))
+            self.params[self_param.at()].bounds = ast.append(edit self.bounds, [bound])
+            let supers = self.resolve_bounds(env, d.supers)
+            self.abilities[i].params = env.params
+            self.abilities[i].supers = supers
+            self.abilities[i].env = env
+        }
+        for i in 0..<self.adts.len {
+            let d = self.type_decl(TypeId(u32(i)))
+            let env = self.generics(self.adts[i].env, d.generics)
+            self.adts[i].env = env
+        }
+    }
+
+    export shape(edit self, id: TypeId): Shape {
+        let info = self.adts[id.at()]
+        let d = self.type_decl(id)
+        var env = info.env
+        when info.shape {
+            Pending -> {}
+            Busy -> {
+                self.error(env.module, d.name.span, "`{self.text(d.name.text)}` is defined in terms of itself")
+                self.adts[id.at()].shape = Alias(NoTy)
+                return Alias(NoTy)
+            }
+            known -> { return known }
+        }
+        self.adts[id.at()].shape = Busy
+        if d.def is Alias(_) {} else {
+            // Only an alias has to know what is inside right away.
+            self.adts[id.at()].shape = Opaque
+            let args = self.as_types(env.params)
+            env.self_ty = Some(self.types.adt(id, args))
+        }
+        let shape: Shape = when d.def {
+            Record(l) -> Record(self.record_fields(env, l))
+            TupleDef(l) -> {
+                let exported = not self.is_interface(env.module)
+                var fields = Vec[FieldInfo].new()
+                for (k, i) in l.indices().enumerate() {
+                    let t = self.ast(env.module).ids[i]
+                    fields.push(self.positional(env, k, t, exported))
+                }
+                Record(ast.append(edit self.fields, fields))
+            }
+            Variants(l) -> {
+                var made = Vec[VariantInfo].new()
+                for i in l.indices() {
+                    let v = self.ast(env.module).variants[i]
+                    made.push(VariantInfo(v.name.text, self.variant_fields(env, v.fields)))
+                }
+                Variants(ast.append(edit self.variants, made))
+            }
+            Alias(t) -> Alias(self.resolve_type(env, t))
+            Distinct(t) -> Distinct(self.resolve_type(env, t))
+            Opaque -> Opaque
+        }
+        if d.tag is Some(tag) { self.resolve_type(env, tag) }
+        self.adts[id.at()].shape = shape
+        shape
+    }
+
+    record_fields(edit self, env: Env, l: List): List {
+        var made = Vec[FieldInfo].new()
+        for i in l.indices() {
+            let f = self.ast(env.module).fields[i]
+            if made.any(o => o.name == f.name.text) {
+                self.error(env.module, f.name.span, "the field `{self.text(f.name.text)}` is listed twice")
+            }
+            made.push(FieldInfo(f.name.text, self.resolve_type(env, f.ty), f.exported, f.default.is_some()))
+        }
+        ast.append(edit self.fields, made)
+    }
+
+    variant_fields(edit self, env: Env, l: List): List {
+        var made = Vec[FieldInfo].new()
+        for (k, i) in l.indices().enumerate() {
+            let f = self.ast(env.module).variant_fields[i]
+            var field = self.positional(env, k, f.ty, true)
+            if f.name is Some(name) {
+                field.name = name.text
+                if made.any(o => o.name == name.text) {
+                    self.error(env.module, name.span, "the field `{self.text(name.text)}` is listed twice")
+                }
+            }
+            made.push(field)
+        }
+        ast.append(edit self.fields, made)
+    }
+
+    // A field that has a number as its name
+    positional(edit self, env: Env, i: usize, t: ast.TypeRef, exported: bool): FieldInfo {
+        let number: String = "{i}"
+        let name = self.names.add(number)
+        FieldInfo(name, self.resolve_type(env, t), exported, false)
+    }
+
+    // ---- Functions, constants and blocks ----
+
+    signatures(edit self, m: ModId) {
+        for i in self.modules[m.at()].order.indices() {
+            let (name, def) = self.modules[m.at()].order[i]
+            // Of two with the same name, only the last one counts.
+            if self.modules[m.at()].names[name].0 != def { continue }
+            when def {
+                FnDef(f) -> self.signature(f)
+                ConstDef(c) -> self.const_header(c)
+                AbilityDef(a) -> self.ability_members(a)
+                TypeDef(t) -> self.derives(t)
+                _ -> {}
+            }
+        }
+        let empty = Env(m, ast.Empty, None, None, None)
+        for i in self.ast(m).items.indices() {
+            let (n, is_has) = when self.ast(m).items[i] {
+                HasItem(n) -> (n, true)
+                CanItem(n) -> (n, false)
+                _ -> { continue }
+            }
+            let block = self.ast(m).impls[usize(n)]
+            var env = self.generics(empty, block.generics)
+            let ty = self.resolve_type(env, block.ty)
+            env.self_ty = Some(ty)
+            if is_has {
+                self.add_impl(env, ty, None, block.members, block.span)
+                continue
+            }
+            for k in block.abilities.indices() {
+                let t = self.ast(m).ids[k]
+                let span = self.ast(m).types[usize(t)].span
+                if self.resolve_bound(env, t) is Some(b) { self.add_impl(env, ty, Some(b), block.members, span) }
+            }
+        }
+    }
+
+    const_header(edit self, c: ConstId) {
+        if self.const_decl(c).ty is Some(t) {
+            let ty = self.resolve_type(self.consts[c.at()].env, t)
+            self.consts[c.at()].ty = Some(ty)
+        }
+    }
+
+    // `type T { } can A, B`: a block for each. Type parameters must have the
+    // ability too.
+    derives(edit self, t: TypeId) {
+        let d = self.type_decl(t)
+        for i in d.abilities.indices() {
+            var env = self.adts[t.at()].env
+            let written = self.ast(env.module).ids[i]
+            let Some(bound) = self.resolve_bound(env, written) else { continue }
+            var params = Vec[ParamId].new()
+            for k in env.params.indices() {
+                let old = self.params[self.param_ids[k].at()]
+                let id = self.new_param(old.name, old.kind)
+                if old.kind == TypeParam { self.params[id.at()].bounds = ast.append(edit self.bounds, [bound]) }
+                params.push(id)
+            }
+            env.params = ast.append(edit self.param_ids, params)
+            let args = self.as_types(env.params)
+            let ty = self.types.adt(t, args)
+            env.self_ty = Some(ty)
+            self.add_impl(env, ty, Some(bound), None, self.ast(env.module).types[usize(written)].span)
+        }
+    }
+
+    add_impl(edit self, env: Env, ty: Ty, bound: Bound?, members: ast.Members?, span: Span) {
+        let id = ImplId(u32(self.impls.len))
+        let m = env.module
+        var env = env
+        env.block = Some(id)
+        self.impls.push(ImplInfo(
+            env, ty, bound, Table[FnId].new(), Table[Ty].new(), Table[ConstId].new(), span, members.is_none()
+        ))
+        if bound is Some(b) { add_to(edit self.impls_of, b.id, id) }
+        let Some(members) = members else { return }
+        for i in members.types.indices() {
+            let t = self.ast(m).member_types[i]
+            if t.ty is Some(written) {
+                let ty = self.resolve_type(env, written)
+                self.impls[id.at()].types.set(t.name.text, ty)
+            } else {
+                let name = String.from(self.text(t.name.text))
+                self.error(m, t.name.span, "`{name}` needs a type: `type {name} = ...`")
+            }
+        }
+        for i in members.consts.indices() {
+            let decl = self.ast(m).ids[i]
+            let name = self.ast(m).consts[usize(decl)].name.text
+            let c = self.add_const(decl, env)
+            self.const_header(c)
+            self.impls[id.at()].consts.set(name, c)
+            if bound.is_none() { add_to(edit self.method_consts, name, (id, c)) }
+        }
+        for i in members.fns.indices() {
+            let decl = self.ast(m).ids[i]
+            let name = self.ast(m).fns[usize(decl)].name
+            let f = self.add_fn(decl, env, OfImpl(id))
+            self.signature(f)
+            if not self.impls[id.at()].fns.set(name.text, f) {
+                self.error(m, name.span, "`{self.text(name.text)}` is defined twice in this block")
+            }
+            if bound.is_none() { add_to(edit self.methods, name.text, (id, f)) }
+        }
+    }
+
+    ability_members(edit self, a: AbilityId) {
+        let env = self.abilities[a.at()].env
+        let members = self.ability_decl(a).members
+        for i in members.consts.indices() {
+            let c = self.ast(env.module).consts[usize(self.ast(env.module).ids[i])]
+            let ty = if c.ty is Some(t) { self.resolve_type(env, t) } else { NoTy }
+            self.abilities[a.at()].consts.set(c.name.text, ty)
+        }
+        for i in members.fns.indices() {
+            let decl = self.ast(env.module).ids[i]
+            let name = self.ast(env.module).fns[usize(decl)].name
+            let f = self.add_fn(decl, env, OfAbility(a))
+            self.signature(f)
+            if not self.abilities[a.at()].fns.set(name.text, f) {
+                self.error(env.module, name.span, "`{self.text(name.text)}` is defined twice in this ability")
+            }
+            add_to(edit self.ability_methods, name.text, (a, f))
+        }
+    }
+
+    signature(edit self, f: FnId) {
+        var info = self.fns[f.at()]
+        let d = self.fn_decl(f)
+        let m = info.env.module
+        let outer = info.env.params
+        var env = self.generics(info.env, d.generics)
+
+        var params = Vec[ParamSig].new()
+        var opaque = Vec[ParamId].new()
+        for (k, i) in d.params.indices().enumerate() {
+            let p = self.ast(m).params[i]
+            let Some(written) = p.ty else {
+                if k > 0 {
+                    self.error(m, p.name.span, say("`self` must be the first parameter"))
+                } else if env.self_ty.is_none() {
+                    self.error(
+                        m, p.name.span, say("`self` is only allowed in methods"), say("write the function inside `Type has \u{7B} ... \u{7D}`")
+                    )
+                }
+                info.self_convention = Some(p.convention)
+                continue
+            }
+            if params.any(q => q.name == p.name.text) {
+                self.error(m, p.name.span, "the parameter `{self.text(p.name.text)}` is listed twice")
+            }
+            // `s: some Shape` is short for a type parameter that can do this.
+            let ty = if self.ast(m).types[usize(written)].kind is SomeOf(needed) {
+                var bounds = ast.Empty
+                if self.resolve_bound(env, needed) is Some(b) { bounds = ast.append(edit self.bounds, [b]) }
+                let id = self.new_param(p.name.text, TypeParam)
+                self.params[id.at()].bounds = bounds
+                opaque.push(id)
+                self.types.make(Param(id))
+            } else { self.resolve_type(env, written) }
+            let label: Sym? = if p.label is Some(l) { Some(l.text) } else { None }
+            params.push(ParamSig(p.convention, label, p.name.text, ty, p.default.is_some()))
+        }
+        if d.is_subscript { info.self_convention = Some(Read) }
+
+        let from_library = self.is_interface(m)
+        info.ret = if d.ret is Some(t) { Some(self.resolve_type(env, t)) } else {
+            // `f() = value` has the type of the value.
+            if d.body is Short(_) and not from_library { None } else { Some(UnitTy) }
+        }
+        info.errors = when d.errors {
+            NoErrors -> Some(NeverTy)
+            Inferred -> None
+            Types(l) -> Some(self.resolve_errors(env, l))
+        }
+
+        // Those of the block come first, and `Self` before them.
+        var generics = Vec[ParamId].new()
+        if info.owner is OfAbility(a) { generics.push(self.abilities[a.at()].self_param) }
+        generics.extend_from(self.params_in(outer))
+        info.outer = u32(generics.len)
+        let all = self.params_in(env.params)
+        generics.extend_from(all[usize(outer.count)..<all.len])
+        generics.extend_from(opaque)
+        info.generics = ast.append(edit self.param_ids, generics)
+        env.params = info.generics
+        info.env = env
+
+        info.params = ast.append(edit self.param_sigs, params)
+        info.uses_trust = d.uses_trust or d.foreign.is_some() and d.body is NoBody
+        info.projects = self.ast(m).names[d.attributes.indices()].any(a => self.text(a.text) == "projects")
+        let of_ability = if info.owner is OfAbility(_) { true } else { false }
+        info.exported = d.exported or from_library or of_ability
+        self.fns[f.at()] = info
+    }
+}

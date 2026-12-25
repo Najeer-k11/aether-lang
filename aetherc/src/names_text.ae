@@ -1,0 +1,285 @@
+// Prints everything that `declare.ae` finds out, in the same way as the
+// compiler in Rust prints it, so that the two can be compared.
+import aetherc.ast.List
+import aetherc.names.Sym
+import aetherc.program.{Def, Env, FnInfo, ImplInfo, Program, TypeInfo}
+import aetherc.types.{AbilityId, Bound, ModId, ParamId, Ty}
+
+// Only what is in some modules, or everything
+export show(p: Program, only: [ModId], all: bool): String {
+    var text = String.new()
+    let shown = (m: ModId) => all or only.contains(m)
+    for (i, m) in p.modules.enumerate() { if shown(ModId(u32(i))) { p.put_module(i, edit text) } }
+    for (i, t) in p.adts.enumerate() { if shown(t.env.module) { p.put_type_info(i, t, edit text) } }
+    for (i, a) in p.abilities.enumerate() { if shown(a.env.module) { p.put_ability(i, edit text) } }
+    for (i, f) in p.fns.enumerate() { if shown(f.env.module) { p.put_function(i, f, edit text) } }
+    for (i, c) in p.consts.enumerate() {
+        if not shown(c.env.module) { continue }
+        text.write_fmt("const {i} {p.text(p.ast(c.env.module).consts[usize(c.decl)].name.text)}: ")
+        p.put_maybe(c.ty, edit text)
+        text.push(' ')
+        p.put_env(c.env, edit text)
+        text.push('\n')
+    }
+    for (i, b) in p.impls.enumerate() { if shown(b.env.module) { p.put_block(i, b, edit text) } }
+    for a in p.applied {
+        if not shown(a.env.module) { continue }
+        text.write_fmt("applied type {a.id.n}[")
+        p.put_types(a.args, edit text)
+        text.write_fmt("] at {a.span.start}..{a.span.end} ")
+        p.put_env(a.env, edit text)
+        text.push('\n')
+    }
+    if all { p.put_tables(edit text) }
+    text.write_fmt("{p.types.count()} types, {p.params.len} parameters, {p.fns.len} functions, {p.impls.len} blocks\n")
+    text
+}
+
+Program has {
+    // Names in the order of their text
+    sort(self, edit names: Vec[Sym]) { names.sort_by((a, b) => self.text(a).cmp(self.text(b))) }
+
+    put_tables(self, edit to: String) {
+        var names = Vec[Sym].new()
+        for n in self.prelude.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names { to.write_fmt("prelude {self.text(n)} = {self.def_text(self.prelude[n])}\n") }
+        names.clear()
+        for n in self.methods.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("methods {self.text(n)}:")
+            for (i, f) in self.methods[n] { to.write_fmt(" {i.n}.{f.n}") }
+            to.push('\n')
+        }
+        names.clear()
+        for n in self.method_consts.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("constants {self.text(n)}:")
+            for (i, c) in self.method_consts[n] { to.write_fmt(" {i.n}.{c.n}") }
+            to.push('\n')
+        }
+        names.clear()
+        for n in self.ability_methods.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("required {self.text(n)}:")
+            for (a, f) in self.ability_methods[n] { to.write_fmt(" {a.n}.{f.n}") }
+            to.push('\n')
+        }
+        for (i, a) in self.abilities.enumerate() {
+            to.write_fmt("blocks of {self.text(a.name)}:")
+            if self.impls_of.get(AbilityId(u32(i))) is Some(all) { for b in all { to.write_fmt(" {b.n}") } }
+            to.push('\n')
+        }
+    }
+
+    // The number shows whether two types with the same name are the same.
+    put_ty(self, t: Ty, edit to: String) { to.write_fmt("{self.show(t)}#{t.n}") }
+    put_maybe(self, t: Ty?, edit to: String) { if t is Some(t) { self.put_ty(t, edit to) } else { to.push('?') } }
+
+    put_types(self, l: List, edit to: String) {
+        for (i, t) in self.types_in(l).enumerate() {
+            if i > 0 { to.push_str(", ") }
+            self.put_ty(t, edit to)
+        }
+    }
+
+    def_text(self, d: Def): String = when d {
+        Namespace(path) -> "namespace {self.text(path)}"
+        ModuleDef(m) -> "module {self.text(self.modules[m.at()].path)}"
+        TypeDef(t) -> "type {t.n}"
+        AbilityDef(a) -> "ability {a.n}"
+        FnDef(f) -> "function {f.n}"
+        ConstDef(c) -> "const {c.n}"
+        Builtin(t) -> "built-in {self.show(t)}#{t.n}"
+    }
+
+    put_bounds(self, bounds: [Bound], edit to: String) {
+        for (i, b) in bounds.enumerate() {
+            if i > 0 { to.push_str(" + ") }
+            to.write_fmt("{self.text(self.abilities[b.id.at()].name)}.{b.id.n}[")
+            self.put_types(b.args, edit to)
+            to.push(']')
+        }
+    }
+
+    put_params(self, params: [ParamId], edit to: String) {
+        to.push('[')
+        for (i, p) in params.enumerate() {
+            if i > 0 { to.push_str(", ") }
+            let info = self.params[p.at()]
+            to.write_fmt("{self.text(info.name)}.{p.n} ")
+            when info.kind {
+                TypeParam -> to.push_str("type")
+                ValueParam(t) -> {
+                    to.push_str("value ")
+                    self.put_ty(t, edit to)
+                }
+                EffectParam -> to.push_str("effect")
+            }
+            to.push_str(": ")
+            self.put_bounds(self.bounds_in(info.bounds), edit to)
+        }
+        to.push(']')
+    }
+
+    put_env(self, e: Env, edit to: String) {
+        to.write_fmt("in {self.text(self.modules[e.module.at()].path)} ")
+        self.put_params(self.params_in(e.params), edit to)
+        if e.self_ty is Some(t) {
+            to.push_str(" self ")
+            self.put_ty(t, edit to)
+        }
+        if e.in_ability is Some(a) { to.write_fmt(" ability {a.n}") }
+        if e.block is Some(b) { to.write_fmt(" block {b.n}") }
+    }
+
+    put_module(self, i: usize, edit to: String) {
+        let m = self.modules[i]
+        to.write_fmt("module {i} {self.text(m.path)} interface: {m.interface}\n")
+        var names = Vec[Sym].new()
+        for n in m.names.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            let (def, exported) = m.names[n]
+            to.write_fmt("  {if exported { "export " } else { "" }}{self.text(n)} = {self.def_text(def)}\n")
+        }
+        names.clear()
+        for n in m.imports.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names { to.write_fmt("  import {self.text(n)} = {self.def_text(m.imports[n])}\n") }
+        names.clear()
+        for n in m.variants.keys() { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("  variant {self.text(n)}:")
+            for (t, i) in m.variants[n] { to.write_fmt(" {t.n}.{i}") }
+            to.push('\n')
+        }
+    }
+
+    put_fields(self, l: List, edit to: String) {
+        for (i, f) in self.fields[l.indices()].enumerate() {
+            if i > 0 { to.push_str(", ") }
+            to.write_fmt("{if f.exported { "export " } else { "" }}{self.text(f.name)}: ")
+            self.put_ty(f.ty, edit to)
+            if f.has_default { to.push_str(" = ...") }
+        }
+    }
+
+    put_type_info(self, i: usize, t: TypeInfo, edit to: String) {
+        to.write_fmt("type {i} {self.text(t.name)} ")
+        self.put_env(t.env, edit to)
+        to.push_str(" = ")
+        when t.shape {
+            Pending -> to.push_str("pending")
+            Busy -> to.push_str("busy")
+            Record(l) -> {
+                to.push_str("record(")
+                self.put_fields(l, edit to)
+                to.push(')')
+            }
+            Variants(l) -> for (k, v) in self.variants[l.indices()].enumerate() {
+                to.write_fmt("{if k > 0 { " " } else { "" }}| {self.text(v.name)}(")
+                self.put_fields(v.fields, edit to)
+                to.push(')')
+            }
+            Alias(t) -> {
+                to.push_str("alias ")
+                self.put_ty(t, edit to)
+            }
+            Distinct(t) -> {
+                to.push_str("distinct ")
+                self.put_ty(t, edit to)
+            }
+            Opaque -> to.push_str("opaque")
+        }
+        to.push('\n')
+    }
+
+    put_ability(self, i: usize, edit to: String) {
+        let a = self.abilities[i]
+        to.write_fmt("ability {i} {self.text(a.name)} ")
+        self.put_env(a.env, edit to)
+        to.push(' ')
+        self.put_params([a.self_param], edit to)
+        to.push_str(" of ")
+        self.put_params(self.params_in(a.params), edit to)
+        to.push_str(" needs ")
+        self.put_bounds(self.bounds_in(a.supers), edit to)
+        to.push('\n')
+        var names = Vec[Sym].new()
+        for (n, _) in a.fns.items { names.push(n) }
+        self.sort(edit names)
+        for n in names { if a.fns.get(n) is Some(f) { to.write_fmt("  {self.text(n)} = function {f.n}\n") } }
+        names.clear()
+        for (n, _) in a.consts.items { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("  const {self.text(n)}: ")
+            self.put_maybe(a.consts.get(n), edit to)
+            to.push('\n')
+        }
+    }
+
+    put_function(self, i: usize, f: FnInfo, edit to: String) {
+        to.write_fmt("function {i} {self.text(f.name)}")
+        when f.owner {
+            NoOwner -> {}
+            OfImpl(b) -> to.write_fmt(" of block {b.n}")
+            OfAbility(a) -> to.write_fmt(" of ability {a.n}")
+        }
+        to.push(' ')
+        self.put_env(f.env, edit to)
+        to.push(' ')
+        self.put_params(self.params_in(f.generics), edit to)
+        to.push('(')
+        if f.self_convention is Some(c) { to.write_fmt("{c:?} self; ") }
+        for p in self.param_sigs[f.params.indices()] {
+            to.write_fmt("{p.convention:?} ")
+            if p.label is Some(l) { to.write_fmt("{self.text(l)} ") }
+            to.write_fmt("{self.text(p.name)}: ")
+            self.put_ty(p.ty, edit to)
+            to.push_str(if p.has_default { " = ...; " } else { "; " })
+        }
+        to.push_str("): ")
+        self.put_maybe(f.ret, edit to)
+        to.push_str(" ! ")
+        self.put_maybe(f.errors, edit to)
+        to.write_fmt(" outer: {f.outer}")
+        if f.uses_trust { to.push_str(" trust") }
+        if f.projects { to.push_str(" projects") }
+        if f.exported { to.push_str(" export") }
+        to.push('\n')
+    }
+
+    put_block(self, i: usize, b: ImplInfo, edit to: String) {
+        to.write_fmt("block {i} ")
+        self.put_ty(b.ty, edit to)
+        if b.bound is Some(a) {
+            to.push_str(" can ")
+            self.put_bounds([a], edit to)
+        } else { to.push_str(" has") }
+        to.write_fmt("{if b.derived { " derived" } else { "" }} at {b.span.start}..{b.span.end} ")
+        self.put_env(b.env, edit to)
+        to.push('\n')
+        var names = Vec[Sym].new()
+        for (n, _) in b.fns.items { names.push(n) }
+        self.sort(edit names)
+        for n in names { if b.fns.get(n) is Some(f) { to.write_fmt("  {self.text(n)} = function {f.n}\n") } }
+        names.clear()
+        for (n, _) in b.types.items { names.push(n) }
+        self.sort(edit names)
+        for n in names {
+            to.write_fmt("  type {self.text(n)} = ")
+            self.put_maybe(b.types.get(n), edit to)
+            to.push('\n')
+        }
+        names.clear()
+        for (n, _) in b.consts.items { names.push(n) }
+        self.sort(edit names)
+        for n in names { if b.consts.get(n) is Some(c) { to.write_fmt("  const {self.text(n)} = const {c.n}\n") } }
+    }
+}

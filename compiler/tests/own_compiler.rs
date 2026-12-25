@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 #[allow(dead_code)]
 mod shared;
+use aetherc::syntax::Kind;
 use shared::{Rng, change, number, tokens};
 
 const HERE: &str = env!("CARGO_MANIFEST_DIR");
@@ -59,7 +60,9 @@ fn built(place: &Path) -> Option<PathBuf> {
 
 /// What a compiler writes, as output and as errors, and its status
 fn say(program: &Path, command: &str, files: &[PathBuf]) -> (String, String, Option<i32>) {
-    let done = Command::new(program).arg(command).args(files).output().unwrap();
+    // The one in AETHER reads the library, the other one contains it.
+    let library = Path::new(HERE).join("std");
+    let done = Command::new(program).arg(command).args(files).env("AETHER_LIBRARY", library).output().unwrap();
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     // What `AETHER_SANITIZE` says each time
     let general = |l: &&str| !l.contains("ASan doesn't fully support makecontext");
@@ -134,6 +137,58 @@ fn changed(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
+/// Each program of the tests for error messages, in a file of its own
+fn rejected(place: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for from in ["rejected", "ownership_rejected"] {
+        let all = fs::read_to_string(Path::new(HERE).join(format!("tests/programs/{from}.ae"))).unwrap();
+        for (i, part) in format!("\n{all}").split("\n//// ").skip(1).enumerate() {
+            let (_, program) = part.split_once('\n').unwrap();
+            let file = place.join(format!("{from}-{i}.ae"));
+            fs::write(&file, program).unwrap();
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// Declarations from everywhere, in which some names are exchanged. Most of
+/// them can be read, but mean something else or nothing.
+fn renamed(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut rng = Rng(0xA076_1D64_78BD_642F ^ number("FUZZ_SEED", 0));
+    let is_name = |k: Kind| matches!(k, Kind::LIdent | Kind::UIdent);
+    let mut items = Vec::new();
+    for file in sources {
+        let src = fs::read_to_string(file).unwrap();
+        for item in src.replace("\r\n", "\n").split("\n\n") {
+            if item.len() < 3_000 && item.contains(['{', '=']) && !item.starts_with([' ', '\t']) {
+                items.push(tokens(item));
+            }
+        }
+    }
+    // Some are only comments.
+    items.retain(|i| !i.is_empty());
+    let mut files = Vec::new();
+    for i in 0..number("FUZZ_ROUNDS", 3_000) / 3 {
+        let mut text = String::new();
+        for _ in 0..2 + rng.below(6) {
+            let mut words = items[rng.below(items.len())].clone();
+            for _ in 0..rng.below(3) {
+                let (a, b) = (rng.below(words.len()), rng.below(words.len()));
+                if is_name(words[a].0) && words[a].0 == words[b].0 {
+                    words[a] = words[b].clone();
+                }
+            }
+            text.extend(words.into_iter().map(|(_, word)| word));
+            text.push('\n');
+        }
+        let file = place.join(format!("renamed-{i}.ae"));
+        fs::write(&file, text).unwrap();
+        files.push(file);
+    }
+    files
+}
+
 /// Very deep, very long and very short files
 fn hard(place: &Path) -> Vec<PathBuf> {
     let mut texts: Vec<String> = Vec::new();
@@ -179,6 +234,17 @@ fn reads_like_the_other_one() {
     assert!(whole * 4 > changed.len(), "only {whole} of {} programs can be read", changed.len());
     compare(&own, "ast", &files);
     compare(&own, "ast", &changed);
+
+    let (rejected, renamed) = (rejected(&place), renamed(&place, &files));
+    let whole = say(rust, "names", &renamed).0.lines().filter(|l| l.ends_with(" blocks")).count();
+    assert!(whole * 3 > renamed.len(), "only {whole} of {} programs can be read", renamed.len());
+    compare(&own, "names", &files);
+    compare(&own, "names", &hard(&place));
+    compare(&own, "names", &rejected);
+    compare(&own, "names", &renamed);
+    // Whole packages, with all of the library
+    let package = |dir: &str| Path::new(HERE).join(dir);
+    compare(&own, "names", &["--all".into(), package("../aetherc"), package("../apps/editor"), package("../apps/terminal")]);
 
     // The library, where functions may have no bodies
     for file in below("std") {

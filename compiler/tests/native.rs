@@ -178,6 +178,16 @@ fn examples() {
     compare_all("examples", names.iter().chain(&more).map(|n| read(n)).collect());
 }
 
+/// The same program gives the same code each time.
+#[test]
+fn repeatable() {
+    let src = fs::read_to_string(format!("{HERE}/tests/programs/accepted.ae")).unwrap();
+    let code = native_code(&src).unwrap().code;
+    for _ in 0..3 {
+        assert!(native_code(&src).unwrap().code == code);
+    }
+}
+
 /// The interpreter can't call C, so the output is written here.
 #[test]
 fn c_functions() {

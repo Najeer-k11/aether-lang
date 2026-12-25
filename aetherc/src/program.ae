@@ -1,0 +1,460 @@
+// Everything that is known about a program: its modules and what they declare.
+// `declare.ae` and `resolve.ae` find it out.
+import aetherc.{ast, lower}
+import aetherc.ast.{Ast, Convention, List, Span}
+import aetherc.names.{Names, Sym}
+import aetherc.syntax.{Diagnostic, Note, Tree}
+import aetherc.types.{AbilityId, Bound, ConstId, FnId, ImplId, ModId, ParamId, Ty, TypeId, Types}
+
+export type Def =
+    | Namespace(Sym)             // a part of a path that is no module itself, such as `std.os`
+    | ModuleDef(ModId)
+    | TypeDef(TypeId)
+    | AbilityDef(AbilityId)
+    | FnDef(FnId)
+    | ConstDef(ConstId)
+    | Builtin(Ty)
+Def can Eq, Debug, Trivial
+
+export type Module {
+    export path: Sym
+    export interface: bool               // it has no bodies
+    export ast: Ast
+    export names: Map[Sym, (Def, bool)]  // and whether it is exported
+    export order: Vec[(Sym, Def)]        // the same in the order of the source
+    export imports: Map[Sym, Def]
+    export variants: Map[Sym, Vec[(TypeId, u32)]]
+}
+
+// Where a type or expression is written: what its names can mean
+export type Env {
+    export module: ModId
+    export params: List          // Program.param_ids
+    export self_ty: Ty?
+    export in_ability: AbilityId?// in it, `Self.Item` is one of its types
+    export block: ImplId?        // `has` or `can`; its types can be named directly
+} can Trivial
+
+export type ParamKind = TypeParam | ValueParam(Ty) | EffectParam can Eq, Debug, Trivial // `e` in `uses e`
+export type ParamInfo { export name: Sym, export kind: ParamKind, export bounds: List } can Trivial    // Program.bounds
+export type FieldInfo { export name: Sym, export ty: Ty, export exported: bool, export has_default: bool } can Trivial
+export type VariantInfo { export name: Sym, export fields: List } can Trivial          // Program.fields
+
+export type Shape =
+    | Pending
+    | Busy
+    | Record(List)               // Program.fields
+    | Variants(List)             // Program.variants
+    | Alias(Ty)
+    | Distinct(Ty)
+    | Opaque
+Shape can Debug, Trivial
+
+// `decl` is a place in a list of the module's `Ast`, here and below.
+export type TypeInfo { export name: Sym, export decl: u32, export env: Env, export shape: Shape } can Trivial
+
+export type ParamSig {
+    export convention: Convention
+    export label: Sym?
+    export name: Sym
+    export ty: Ty
+    export has_default: bool
+} can Trivial
+
+export type Owner = NoOwner | OfImpl(ImplId) | OfAbility(AbilityId) can Eq, Debug, Trivial
+
+export type FnInfo {
+    export name: Sym
+    export decl: u32
+    export env: Env
+    export owner: Owner
+    export generics: List        // Program.param_ids: those of the block around it, then its own
+    export outer: u32            // how many belong to the block
+    export self_convention: Convention?
+    export params: List          // Program.param_sigs, without `self`
+    export ret: Ty?              // not if it follows from the body
+    export errors: Ty?           // also; `never` if it can't fail
+    export uses_trust: bool
+    export projects: bool        // its arguments may be passed with `edit`, to change what it gives
+    export exported: bool
+} can Trivial
+
+// Names with what they stand for; only few, so they are looked up one by one
+export type Table[T] { export items: Vec[(Sym, T)] }
+
+[T: Trivial] Table[T] has {
+    export new(): Table[T] = Table(Vec[(Sym, T)].new())
+
+    export get(self, name: Sym): T? {
+        for (n, value) in self.items { if n == name { return Some(value) } }
+        None
+    }
+
+    // Says whether the name was new.
+    export set(edit self, name: Sym, value: T): bool {
+        for i in 0..<self.items.len {
+            if self.items[i].0 == name {
+                self.items[i] = (name, value)
+                return false
+            }
+        }
+        self.items.push((name, value))
+        true
+    }
+}
+
+export type ImplInfo {
+    export env: Env
+    export ty: Ty
+    export bound: Bound?        // the ability that it gives, if it is `can`
+    export fns: Table[FnId]
+    export types: Table[Ty]
+    export consts: Table[ConstId]
+    export span: Span
+    export derived: bool
+}
+
+export type AbilityInfo {
+    export name: Sym
+    export decl: u32
+    export env: Env
+    export self_param: ParamId
+    export params: List          // Program.param_ids
+    export supers: List          // Program.bounds
+    export fns: Table[FnId]
+    export consts: Table[Ty]
+}
+
+export type ConstInfo { export decl: u32, export env: Env, export ty: Ty? } can Trivial // not until it is known
+
+// A written type whose arguments must have the abilities that the type asks
+// for. This can only be checked when everything is known.
+export type Applied { export env: Env, export id: TypeId, export args: List, export span: Span } can Trivial // types
+
+export type Program {
+    export names: Names
+    export types: Types
+    export modules: Vec[Module]
+    export module_ids: Map[Sym, ModId]
+    export prelude: Map[Sym, Def]
+    export adts: Vec[TypeInfo]
+    export abilities: Vec[AbilityInfo]
+    export fns: Vec[FnInfo]
+    export impls: Vec[ImplInfo]
+    export consts: Vec[ConstInfo]
+    export params: Vec[ParamInfo]
+
+    // Methods in `has` blocks, by name, and those that abilities have
+    export methods: Map[Sym, Vec[(ImplId, FnId)]]
+    export method_consts: Map[Sym, Vec[(ImplId, ConstId)]]
+    export ability_methods: Map[Sym, Vec[(AbilityId, FnId)]]
+    export impls_of: Map[AbilityId, Vec[ImplId]]
+
+    export applied: Vec[Applied]
+    export errors: Vec[(ModId, Diagnostic)]
+
+    // What the lists above mention
+    export param_ids: Vec[ParamId]
+    export bounds: Vec[Bound]
+    export fields: Vec[FieldInfo]
+    export variants: Vec[VariantInfo]
+    export param_sigs: Vec[ParamSig]
+}
+
+// The library's path and name of something the compiler has to know
+export const Prelude: str = "core.prelude"
+
+// Adds to a list that a map has for a key.
+export add_to[K: Hash + Eq + Trivial, V](edit map: Map[K, Vec[V]], key: K, move value: V) {
+    if not map.contains(key) { map.insert(key, Vec[V].new()) }
+    map[key].push(move value)
+}
+
+// A message without values in it
+export say(text: str): String = String.from(text)
+
+Program has {
+    export new(): Program = Program(
+        Names.new(), Types.new(), Vec[Module].new(), Map[Sym, ModId].new(), Map[Sym, Def].new(), Vec[TypeInfo].new(),
+        Vec[AbilityInfo].new(), Vec[FnInfo].new(), Vec[ImplInfo].new(), Vec[ConstInfo].new(), Vec[ParamInfo].new(),
+        Map[Sym, Vec[(ImplId, FnId)]].new(), Map[Sym, Vec[(ImplId, ConstId)]].new(), Map[Sym, Vec[(AbilityId, FnId)]].new(),
+        Map[AbilityId, Vec[ImplId]].new(), Vec[Applied].new(), Vec[(ModId, Diagnostic)].new(), Vec[ParamId].new(),
+        Vec[Bound].new(), Vec[FieldInfo].new(), Vec[VariantInfo].new(), Vec[ParamSig].new()
+    )
+
+    export add_module(edit self, path: str, src: str, move tree: Tree, interface: bool): ModId {
+        let a = lower.lower(src, move tree, edit self.names)
+        let id = ModId(u32(self.modules.len))
+        // `std.os` has to be known as well, even if only `std.os.posix` is a module.
+        for (i, b) in path.bytes().enumerate() { if b == b'.' { self.names.add(path[0..<i]) } }
+        let path = self.names.add(path)
+        self.modules.push(Module(
+            path, interface, move a, Map[Sym, (Def, bool)].new(), Vec[(Sym, Def)].new(), Map[Sym, Def].new(),
+            Map[Sym, Vec[(TypeId, u32)]].new()
+        ))
+        self.module_ids.insert(path, id)
+        id
+    }
+
+    export error(edit self, m: ModId, span: Span, move message: String, move help: String = String.new()) {
+        self.report(m, Diagnostic(span.start, span.end, move message, move help, Vec[Note].new()))
+    }
+
+    // Nothing is said twice.
+    export report(edit self, m: ModId, move d: Diagnostic) {
+        if not self.errors.any(e => e.0 == m and e.1 == d) { self.errors.push((m, move d)) }
+    }
+
+    // ---- Looking things up ----
+
+    export text(self, s: Sym): str from self = self.names.text(s)
+    export ast(self, m: ModId): Ast from self = self.modules[m.at()].ast
+    export is_interface(self, m: ModId): bool = self.modules[m.at()].interface
+    export params_in(self, l: List): [ParamId] from self = self.param_ids[l.indices()]
+    export bounds_in(self, l: List): [Bound] from self = self.bounds[l.indices()]
+    export types_in(self, l: List): [Ty] from self = self.types.lists.items(l)
+
+    export type_decl(self, id: TypeId): ast.TypeDecl {
+        let t = self.adts[id.at()]
+        self.ast(t.env.module).type_decls[usize(t.decl)]
+    }
+
+    export ability_decl(self, id: AbilityId): ast.AbilityDecl {
+        let a = self.abilities[id.at()]
+        self.ast(a.env.module).abilities[usize(a.decl)]
+    }
+
+    export fn_decl(self, id: FnId): ast.FnDecl {
+        let f = self.fns[id.at()]
+        self.ast(f.env.module).fns[usize(f.decl)]
+    }
+
+    export const_decl(self, id: ConstId): ast.ConstDecl {
+        let c = self.consts[id.at()]
+        self.ast(c.env.module).consts[usize(c.decl)]
+    }
+
+    // A module that is always there
+    export library(self, path: str): ModId {
+        if self.names.find(path) is Some(s) and self.module_ids.get(s) is Some(m) { return m }
+        panic("the library has no module `{path}`")
+    }
+
+    // A type that the compiler has to know
+    export lang_type(self, module: str, name: str): TypeId {
+        let m = self.library(module)
+        if self.names.find(name) is Some(s) and self.modules[m.at()].names.get(s) is Some((TypeDef(t), _)) { return t }
+        panic("`{module}` has no type `{name}`")
+    }
+
+    submodule(self, prefix: str, name: str): Def? {
+        let path: String = if prefix.is_empty() { "{name}" } else { "{prefix}.{name}" }
+        let known = self.names.find(path)
+        if known is Some(s) and self.module_ids.get(s) is Some(m) { return Some(ModuleDef(m)) }
+        let start: String = "{path}."
+        if self.modules.any(m => self.text(m.path).starts_with(start)) and known is Some(s) { return Some(Namespace(s)) }
+        None
+    }
+
+    // The first name of a path
+    export root(self, name: str): Def? = self.submodule("", name)
+
+    // `def.name`, as seen from a module
+    export member(self, from: ModId, def: Def, name: Sym): Def? = when def {
+        Namespace(path) -> self.submodule(self.text(path), self.text(name))
+        ModuleDef(m) -> {
+            if self.modules[m.at()].names.get(name) is Some((found, exported)) and (exported or m == from) { return Some(found) }
+            self.submodule(self.text(self.modules[m.at()].path), self.text(name))
+        }
+        _ -> None
+    }
+
+    // A single name in a module
+    export lookup(self, m: ModId, name: Sym): Def? {
+        if self.modules[m.at()].names.get(name) is Some((def, _)) { return Some(def) }
+        if self.modules[m.at()].imports.get(name) is Some(def) { return Some(def) }
+        if self.prelude.get(name) is Some(def) { return Some(def) }
+        let text = self.text(name)
+        if text == "core" or text == "alloc" or text == "std" { self.root(text) } else { None }
+    }
+
+    // A help text with a name that is almost the same, or nothing
+    export suggest_name(self, m: ModId, name: Sym): String {
+        var best = Best(self.text(name), 0, "")
+        for n in self.modules[m.at()].names.keys() { best.try_with(self.text(n)) }
+        for n in self.modules[m.at()].imports.keys() { best.try_with(self.text(n)) }
+        for n in self.prelude.keys() { best.try_with(self.text(n)) }
+        best.help()
+    }
+
+    export param_named(self, env: Env, name: Sym): ParamId? {
+        let params = self.params_in(env.params)
+        var i = params.len
+        while i > 0 {
+            i -= 1
+            if self.params[params[i].at()].name == name { return Some(params[i]) }
+        }
+        None
+    }
+
+    // ---- Printing ----
+
+    export show(self, t: Ty): String {
+        var text = String.new()
+        self.show_in(t, edit text)
+        text
+    }
+
+    show_list(self, l: List, between: str, edit to: String) {
+        for (i, t) in self.types_in(l).enumerate() {
+            if i > 0 { to.push_str(between) }
+            self.show_in(t, edit to)
+        }
+    }
+
+    show_args(self, l: List, edit to: String) {
+        if l.count == 0 { return }
+        to.push('[')
+        self.show_list(l, ", ", edit to)
+        to.push(']')
+    }
+
+    show_in(self, t: Ty, edit to: String) {
+        when self.types.kind(t) {
+            Unknown -> to.push('?')
+            Never -> to.push_str("never")
+            Bool -> to.push_str("bool")
+            Char -> to.push_str("char")
+            Str -> to.push_str("str")
+            Int(i) -> {
+                to.push_str(when i.overflow { Trap -> "", Wrap -> "wrap ", Saturate -> "sat " })
+                to.push(if i.signed { 'i' } else { 'u' })
+                if i.bits == 0 { to.push_str("size") } else { to.write_fmt("{i.bits}") }
+            }
+            Float(bits) -> to.write_fmt("f{bits}")
+            Refined(of, lo, hi) -> {
+                self.show_in(of, edit to)
+                to.write_fmt(" in {lo}..={hi}")
+            }
+            Simd(of, n) -> {
+                self.show_in(of, edit to)
+                to.write_fmt("x{n}")
+            }
+            Mask(n) -> to.write_fmt("mask{n}")
+            Tuple(l) -> {
+                to.push('(')
+                self.show_list(l, ", ", edit to)
+                to.push(')')
+            }
+            Adt(id, args) -> self.show_adt(id, args, edit to)
+            Slice(of) -> {
+                to.push('[')
+                self.show_in(of, edit to)
+                to.push(']')
+            }
+            Array(of, n) -> {
+                to.push('[')
+                self.show_in(of, edit to)
+                to.push_str("; ")
+                self.show_in(n, edit to)
+                to.push(']')
+            }
+            Function(l, ret) -> {
+                to.push('(')
+                for (i, p) in self.types.params.items(l).enumerate() {
+                    if i > 0 { to.push_str(", ") }
+                    to.push_str(when p.convention { Edit -> "edit ", Move -> "move ", _ -> "" })
+                    self.show_in(p.ty, edit to)
+                }
+                to.push_str(") -> ")
+                self.show_in(ret, edit to)
+            }
+            RegionPtr(of) -> {
+                to.push('^')
+                self.show_in(of, edit to)
+            }
+            RawPtr(changes, of) -> {
+                to.push_str(if changes { "*var " } else { "*" })
+                self.show_in(of, edit to)
+            }
+            Any(a, args) -> {
+                to.write_fmt("any {self.text(self.abilities[a.at()].name)}")
+                self.show_args(args, edit to)
+            }
+            Param(p) -> to.push_str(self.text(self.params[p.at()].name))
+            Proj(of, _, name) -> {
+                self.show_in(of, edit to)
+                to.write_fmt(".{self.text(name)}")
+            }
+            Infer(_) | ConstUnknown -> to.push('_')
+            ConstInt(n) -> to.write_fmt("{n}")
+            Fallible(of, errors) -> {
+                self.show_in(of, edit to)
+                to.push_str(" ! ")
+                self.show_in(errors, edit to)
+            }
+            ErrorSet(l) -> {
+                to.push('(')
+                self.show_list(l, " | ", edit to)
+                to.push(')')
+            }
+        }
+    }
+
+    show_adt(self, id: TypeId, args: List, edit to: String) {
+        let info = self.adts[id.at()]
+        let name = self.text(info.name)
+        let from_library = self.is_interface(info.env.module)
+        if from_library and name == "Option" {
+            let inner = self.show(self.types_in(args)[0])
+            if inner.contains("->") { to.write_fmt("({inner})?") } else { to.write_fmt("{inner}?") }
+        } else if from_library and name == "Error" {
+            // `Error` alone doesn't say which one it is.
+            to.write_fmt("{last_part(self.text(self.modules[info.env.module.at()].path))}.Error")
+        } else {
+            to.push_str(name)
+            self.show_args(args, edit to)
+        }
+    }
+}
+
+last_part(path: str): str from path {
+    var from = 0usize
+    for (i, b) in path.bytes().enumerate() { if b == b'.' { from = i + 1 } }
+    path[from..<path.len]
+}
+
+// Finds the name that is most like another one.
+export view type Best { name: str, distance: usize, found: str }
+
+Best has {
+    export try_with(edit self, known: str) {
+        let limit: usize = if self.name.len <= 4 { 1 } else { 2 }
+        let d = distance(self.name, known)
+        if d > limit or d >= known.len { return }
+        if self.found.is_empty() or d < self.distance or d == self.distance and known < self.found {
+            self.distance = d
+            self.found = known
+        }
+    }
+
+    export help(self): String = if self.found.is_empty() { String.new() } else { "did you mean `{self.found}`?" }
+}
+
+// How many letters have to change to get from one name to the other
+distance(a: str, b: str): usize {
+    var letters = Vec[char].new()
+    for c in b.chars() { letters.push(c) }
+    var row = Vec[usize].new()
+    for i in 0..=letters.len { row.push(i) }
+    for (i, c) in a.chars().enumerate() {
+        var previous = row[0]
+        row[0] = i + 1
+        for (j, d) in letters.enumerate() {
+            let cost = previous + (if c == d { 0 } else { 1 })
+            previous = row[j + 1]
+            row[j + 1] = cost.min(previous + 1).min(row[j] + 1)
+        }
+    }
+    row[letters.len]
+}

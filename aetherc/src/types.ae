@@ -1,0 +1,247 @@
+// Types. Each one is kept once and then known by its number, which is cheap
+// to copy and to compare.
+import aetherc.ast.{Convention, List}
+import aetherc.names.Sym
+
+export type Ty { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type ModId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type TypeId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type AbilityId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type FnId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type ImplId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type ConstId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+export type ParamId { export n: u32 } can Eq, Ord, Hash, Debug, Trivial
+
+// Their places in the lists of a `Program`
+Ty has { export at(self): usize = usize(self.n) }
+ModId has { export at(self): usize = usize(self.n) }
+TypeId has { export at(self): usize = usize(self.n) }
+AbilityId has { export at(self): usize = usize(self.n) }
+FnId has { export at(self): usize = usize(self.n) }
+ImplId has { export at(self): usize = usize(self.n) }
+ConstId has { export at(self): usize = usize(self.n) }
+ParamId has { export at(self): usize = usize(self.n) }
+
+export type OnOverflow = Trap | Wrap | Saturate can Eq, Hash, Debug, Trivial
+
+// With 0 bits, it is as large as a pointer.
+export type IntTy { export signed: bool, export bits: u8, export overflow: OnOverflow } can Eq, Hash, Debug, Trivial
+
+IntTy has {
+    width(self): u32 = if self.bits == 0 { 64 } else { u32(self.bits) }
+
+    export min(self): i128 = when self.width() {
+        _ if not self.signed -> 0
+        128 -> i128.MIN
+        n -> -(1i128 << (n - 1))
+    }
+
+    // `u128` has values above what this can say.
+    export max(self): i128 {
+        let n = self.width() - (if self.signed { 1 } else { 0 })
+        if n >= 127 { i128.MAX } else { (1i128 << n) - 1 }
+    }
+}
+
+export type Bound { export id: AbilityId, export args: List } can Eq, Hash, Debug, Trivial   // types
+export type Passed { export convention: Convention, export ty: Ty } can Eq, Hash, Debug, Trivial
+
+// The lists are in `Types.lists`, if nothing else is said.
+export type TyKind =
+    | Unknown                    // it has been reported, and fits everything
+    | Never
+    | Bool
+    | Char
+    | Str
+    | Int(IntTy)
+    | Float(u8)
+    | Refined(Ty, i128, i128)    // a number from the first up to the second
+    | Simd(Ty, u8)
+    | Mask(u8)
+    | Tuple(List)
+    | Adt(TypeId, List)
+    | Slice(Ty)
+    | Array(Ty, Ty)
+    | Function(List, Ty)         // Types.params
+    | RegionPtr(Ty)
+    | RawPtr(bool, Ty)           // whether it can change what is there
+    | Any(AbilityId, List)
+    | Param(ParamId)
+    | Proj(Ty, AbilityId, Sym)   // `T.Item`, where `T` isn't known yet
+    | Infer(u32)
+    | ConstInt(i128)             // values as type arguments
+    | ConstUnknown
+    | Fallible(Ty, Ty)           // `T ! E`
+    | ErrorSet(List)
+TyKind can Eq, Hash, Debug, Trivial
+
+// Lists that are often the same, each of them kept once
+export type Lists[T] { all: Vec[T], known: Map[Vec[T], List] }
+
+[T: Eq + Hash + Trivial] Lists[T] has {
+    export new(): Lists[T] = Lists(Vec[T].new(), Map[Vec[T], List].new())
+
+    export add(edit self, items: [T]): List {
+        let key = Vec[T].from(items)
+        if self.known.get(key) is Some(l) { return l }
+        let l = List(u32(self.all.len), u32(items.len))
+        self.all.extend_from(items)
+        self.known.insert(move key, l)
+        l
+    }
+
+    export items(self, l: List): [T] from self = self.all[usize(l.from)..<usize(l.from + l.count)]
+}
+
+// Types that are always there, at fixed places
+export const NoTy: Ty = Ty(0)    // reported already
+export const NeverTy: Ty = Ty(1)
+export const UnitTy: Ty = Ty(2)
+export const BoolTy: Ty = Ty(3)
+export const CharTy: Ty = Ty(4)
+export const StrTy: Ty = Ty(5)
+export const I64Ty: Ty = Ty(6)
+export const F64Ty: Ty = Ty(7)
+export const UsizeTy: Ty = Ty(8)
+export const U8Ty: Ty = Ty(9)
+export const ConstUnknownTy: Ty = Ty(10)
+
+export integer(signed: bool, bits: u8): TyKind = Int(IntTy(signed, bits, Trap))
+
+export type Types { kinds: Vec[TyKind], known: Map[TyKind, Ty], export lists: Lists[Ty], export params: Lists[Passed] }
+
+// What to put in the place of type parameters
+export type Subst { export pairs: Vec[(ParamId, Ty)] } can Copy
+
+Subst has {
+    export new(): Subst = Subst(Vec[(ParamId, Ty)].new())
+    export set(edit self, p: ParamId, t: Ty) { self.pairs.push((p, t)) }
+
+    export get(self, p: ParamId): Ty? {
+        var i = self.pairs.len
+        while i > 0 {
+            i -= 1
+            let (q, t) = self.pairs[i]
+            if q == p { return Some(t) }
+        }
+        None
+    }
+}
+
+export pair_up(params: [ParamId], args: [Ty]): Subst {
+    var map = Subst.new()
+    for i in 0..<params.len.min(args.len) { map.set(params[i], args[i]) }
+    map
+}
+
+Types has {
+    export new(): Types {
+        var t = Types(Vec[TyKind].new(), Map[TyKind, Ty].new(), Lists[Ty].new(), Lists[Passed].new())
+        let none = t.lists.add([])
+        let first: [TyKind; 11] = [
+            Unknown, Never, Tuple(none), Bool, Char, Str, integer(true, 64), Float(64), integer(false, 0), integer(false, 8), ConstUnknown
+        ]
+        for k in first { t.make(k) }
+        t
+    }
+
+    export count(self): usize = self.kinds.len
+    export kind(self, t: Ty): TyKind = self.kinds[t.at()]
+
+    export make(edit self, kind: TyKind): Ty {
+        if self.known.get(kind) is Some(t) { return t }
+        let t = Ty(u32(self.kinds.len))
+        self.kinds.push(kind)
+        self.known.insert(kind, t)
+        t
+    }
+
+    // `Vec[T]` and the like
+    export adt(edit self, id: TypeId, args: [Ty]): Ty {
+        let args = self.lists.add(args)
+        self.make(Adt(id, args))
+    }
+
+    map_list(edit self, l: List, f: (edit Types, Ty) -> Ty): Vec[Ty] {
+        var made = Vec[Ty].new()
+        for i in 0..<usize(l.count) {
+            let t = self.lists.items(l)[i]
+            made.push(f(edit self, t))
+        }
+        made
+    }
+
+    // The same type, with another one for each direct part
+    export map_parts(edit self, t: Ty, f: (edit Types, Ty) -> Ty): Ty {
+        let new: TyKind = when self.kind(t) {
+            Unknown | Never | Bool | Char | Str | Int(_) | Float(_) | Mask(_) | Param(_) | Infer(_) | ConstInt(_) | ConstUnknown -> {
+                return t
+            }
+            Refined(of, lo, hi) -> Refined(f(edit self, of), lo, hi)
+            Simd(of, n) -> Simd(f(edit self, of), n)
+            Tuple(l) -> {
+                let l = self.map_list(l, f)
+                Tuple(self.lists.add(l))
+            }
+            Adt(id, l) -> {
+                let l = self.map_list(l, f)
+                Adt(id, self.lists.add(l))
+            }
+            Any(id, l) -> {
+                let l = self.map_list(l, f)
+                Any(id, self.lists.add(l))
+            }
+            Slice(of) -> Slice(f(edit self, of))
+            Array(of, n) -> {
+                let of = f(edit self, of)
+                Array(of, f(edit self, n))
+            }
+            Function(l, ret) -> {
+                var params = Vec[Passed].new()
+                for i in 0..<usize(l.count) {
+                    let p = self.params.items(l)[i]
+                    params.push(Passed(p.convention, f(edit self, p.ty)))
+                }
+                let ret = f(edit self, ret)
+                Function(self.params.add(params), ret)
+            }
+            RegionPtr(to) -> RegionPtr(f(edit self, to))
+            RawPtr(changes, to) -> RawPtr(changes, f(edit self, to))
+            Proj(of, a, name) -> Proj(f(edit self, of), a, name)
+            Fallible(of, errors) -> {
+                let of = f(edit self, of)
+                Fallible(of, f(edit self, errors))
+            }
+            ErrorSet(l) -> {
+                let l = self.map_list(l, f)
+                return self.error_set(l)
+            }
+        }
+        self.make(new)
+    }
+
+    export subst(edit self, t: Ty, map: Subst): Ty {
+        if map.pairs.is_empty() { return t }
+        if self.kind(t) is Param(p) { return map.get(p) else t }
+        self.map_parts(t, (edit types, part) => types.subst(part, map))
+    }
+
+    // Flat and sorted, so that equal sets are the same type
+    export error_set(edit self, members: [Ty]): Ty {
+        var flat = Vec[Ty].new()
+        for m in members {
+            when self.kind(m) {
+                ErrorSet(l) -> flat.extend_from(self.lists.items(l))
+                Never -> {}
+                _ -> flat.push(m)
+            }
+        }
+        flat.sort()
+        var once = Vec[Ty].new()
+        for t in flat { if once.is_empty() or once[once.len - 1] != t { once.push(t) } }
+        if once.is_empty() { return NeverTy }
+        if once.len == 1 { return once[0] }
+        let l = self.lists.add(once)
+        self.make(ErrorSet(l))
+    }
+}

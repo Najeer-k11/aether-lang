@@ -1,15 +1,22 @@
 // The AETHER compiler, written in AETHER. It is on its way: so far it reads
-// source text. `compiler/` has the complete one, which is written in Rust.
+// source text and finds what the names in declarations mean. `compiler/` has
+// the complete one, which is written in Rust.
 import std.{env, fs}
-import aetherc.{ast_text, lower, parser, report}
+import aetherc.{analysis, ast_text, lower, names_text, parser, report}
 import aetherc.names.Names
 import aetherc.parser.Parsed
 
-extern "c" { end_program(status: i32) = "exit" }
+extern "c" {
+    end_program(status: i32) = "exit"
+    limit(what: i32, most: [u64]): i32 = "setrlimit"
+    limits(what: i32, edit most: [u64]): i32 = "getrlimit"
+}
 
 const Usage: str = """
-    usage: aetherc <command> <file.ae>...
+    usage: aetherc <command> <file.ae | package directory>...
 
+      names    print all declarations and what their names mean; with `--all`,
+               those of the library too
       tree     print the syntax tree of a file; with `--interface`, the bodies of
                functions may be missing
       tokens   print the tokens of a file
@@ -17,15 +24,19 @@ const Usage: str = """
     """
 
 main() {
+    more_stack()
     var words = Vec[String].new()
     for a in env.args().skip(1) { words.push(String.from(a)) }
-    if words.len < 2 or not ["tree", "tokens", "ast"].any(c => words[0] == c) {
+    if words.len < 2 or not ["names", "tree", "tokens", "ast"].any(c => words[0] == c) {
         eprint(Usage)
         return stop(2)
     }
-    var (errors, interface) = (0usize, false)
+    let command = copy words[0]
+    var (errors, option) = (0usize, false)
     for path in words[1..<words.len] {
-        if path == "--interface" { interface = true } else { errors += show(path, words[0], interface) }
+        if path == "--interface" or path == "--all" { option = true } else if command == "names" {
+            errors += show_names(path, option)
+        } else { errors += show_syntax(path, command, option) }
     }
     if errors > 0 {
         eprint("{errors} error{if errors == 1 { "" } else { "s" }}")
@@ -35,8 +46,33 @@ main() {
 
 stop(status: i32) { trust "it only ends the program" { end_program(status) } }
 
-// Returns the number of errors.
-show(path: str, command: str, interface: bool): usize {
+// Code can be nested deeply, and the compiler follows it by calling itself.
+more_stack() {
+    const Stack: i32 = 3
+    var now = [0u64, 0]
+    trust "both lists have the two numbers that C expects" {
+        if limits(Stack, edit now) == 0 { limit(Stack, [now[1].min(1 << 30), now[1]]) }
+    }
+}
+
+// These return the number of errors.
+show_names(path: str, all: bool): usize {
+    let a = analysis.load(path) catch { e -> {
+        eprint("error: {path}: {e}")
+        return 1
+    } }
+    if a.mistakes.is_empty() or not a.modules.is_empty() {
+        let text = names_text.show(a.program, a.modules, all)
+        print(text[0..<text.len - 1])
+    }
+    for m in a.mistakes {
+        let s = a.sources[m.file]
+        eprint(report.show(s.file.path, s.parsed.src, m.what))
+    }
+    a.mistakes.len
+}
+
+show_syntax(path: str, command: str, interface: bool): usize {
     let src = fs.read_text(path) catch { e -> {
         eprint("error: {path}: {e}")
         return 1

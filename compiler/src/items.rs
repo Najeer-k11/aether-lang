@@ -327,7 +327,8 @@ fn check_impl(p: &mut Program, id: ImplId) {
             missing.push(format!("`type {}`", t.text));
         }
     }
-    let consts = p.ability(ability).consts.clone();
+    let mut consts: Vec<(Rc<str>, Ty)> = p.ability(ability).consts.iter().map(|(n, t)| (n.clone(), *t)).collect();
+    consts.sort();
     for (c, expected) in consts {
         let Some(own) = p.impl_(id).consts.get(&c).copied() else {
             missing.push(format!("`const {c}`"));

@@ -157,6 +157,11 @@ impl Types {
         t
     }
 
+    /// How many types there are so far
+    pub fn count(&self) -> usize {
+        self.kinds.len()
+    }
+
     pub fn kind(&self, t: Ty) -> &TyKind {
         &self.kinds[t.0 as usize]
     }

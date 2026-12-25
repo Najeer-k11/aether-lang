@@ -47,6 +47,10 @@ fn errors_as_lines() {
     let (_, lines) = check(&[main, "--unsaved", main], text);
     assert!(lines.lines().any(|l| l.starts_with("note\t")), "{lines}");
 
+    // Half of an `if`, in a program that needs a part of the library
+    let (status, lines) = check(&[main, "--unsaved", main], "import std.ui\nmain() { if ui }\n");
+    assert_eq!((status, lines.lines().count()), (Some(1), 1), "{lines}");
+
     assert_eq!(check(&["/no/such/file.ae"], ""), (Some(2), String::new()));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -17,6 +17,8 @@ usage: aetherc <command> <file.ae | package directory>...
   build    compile a program, with the C compiler in $CC, clang or gcc;
            `--emit-c` writes the C code instead
   types    show the inferred type of every variable
+  names    print all declarations and what their names mean; with `--all`,
+           those of the library too
   mir      print the control-flow graph of every function
   tree     print the syntax tree of a file
   tokens   print the tokens of a file
@@ -39,9 +41,15 @@ fn main() -> ExitCode {
     }
     let mut errors = 0;
     let mut files = 0;
+    let mut all = false;
     for path in paths {
+        if command == "names" && path == "--all" {
+            all = true;
+            continue;
+        }
         let result = match command.as_str() {
             "check" | "types" | "mir" => check(Path::new(path), command),
+            "names" => names(Path::new(path), all),
             "tree" | "tokens" | "ast" => show_syntax(Path::new(path), command),
             _ => {
                 eprintln!("{USAGE}");
@@ -257,6 +265,17 @@ fn check(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
         report(&files[*i].1, &sources[*i].1, d);
     }
     Ok((files.len(), analysis.errors.len()))
+}
+
+fn names(path: &Path, all: bool) -> std::io::Result<(usize, usize)> {
+    let (files, sources) = load(path)?;
+    let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
+    let (errors, text) = aetherc::names(&borrowed, all);
+    print!("{text}");
+    for (i, d) in &errors {
+        report(&files[*i].1, &sources[*i].1, d);
+    }
+    Ok((files.len(), errors.len()))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

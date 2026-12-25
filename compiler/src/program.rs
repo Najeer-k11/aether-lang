@@ -55,6 +55,9 @@ pub struct ModuleInfo {
     pub ast: Rc<Module>,
     /// Definitions, with whether they are exported
     pub names: Names<(Def, bool)>,
+    /// The same in the order of the source, so that all numbers given out
+    /// later are the same each time
+    pub order: Vec<(Rc<str>, Def)>,
     pub imports: Names<Def>,
     pub variants: Names<Vec<(TypeId, usize)>>,
 }
@@ -258,6 +261,7 @@ impl Program {
             interface,
             ast: Rc::new(ast),
             names: Names::new(),
+            order: Vec::new(),
             imports: Names::new(),
             variants: Names::new(),
         });
@@ -320,6 +324,7 @@ impl Program {
     fn define(&mut self, m: ModId, name: &Name, def: Def, exported: bool) {
         let module = &mut self.modules[m.0 as usize];
         let exported = exported || module.interface;
+        module.order.push((name.text.clone(), def.clone()));
         if module.names.insert(name.text.clone(), (def, exported)).is_some() {
             self.error(m, name.span, format!("`{}` is defined twice in this module", name.text), None);
         } else if self.builtin_type(&name.text).is_some() {
@@ -721,13 +726,17 @@ impl Program {
     fn signatures(&mut self, m: ModId) {
         let ast = self.module(m).ast.clone();
         let module_env = self.empty_env(m);
-        for (name, (def, _)) in self.module(m).names.clone() {
+        for (name, def) in self.module(m).order.clone() {
+            // Of two with the same name, only the last one counts.
+            if self.module(m).names[&name].0 != def {
+                continue;
+            }
             match def {
                 Def::Fn(f) => self.signature(f),
                 Def::Const(c) => self.const_header(c),
                 Def::Ability(a) => self.ability_members(a),
                 Def::Type(t) => self.derives(t),
-                _ => debug_assert!(!name.is_empty()),
+                _ => {}
             }
         }
         for item in &ast.items {

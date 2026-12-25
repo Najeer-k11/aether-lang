@@ -12,6 +12,7 @@ pub mod items;
 pub mod lexer;
 pub mod lower;
 pub mod mir;
+pub mod names;
 pub mod native;
 pub mod natives;
 pub mod ownership;
@@ -60,6 +61,19 @@ pub fn mir(sources: &[(String, &str)]) -> (Analysis, String) {
             }
         }
         (analysis, out)
+    })
+}
+
+/// Finds what all names in declarations mean, and returns it as text. With
+/// `all`, the library is in it as well.
+pub fn names(sources: &[(String, &str)], all: bool) -> (Vec<(usize, Diagnostic)>, String) {
+    with_stack(|| {
+        let (parsed, errors) = parse_all(sources);
+        if !errors.is_empty() {
+            return (errors, String::new());
+        }
+        let (program, ids) = load(sources, &parsed);
+        (errors_by_file(&program, &ids), names::dump(&program, if all { None } else { Some(&ids) }))
     })
 }
 
@@ -120,6 +134,11 @@ const WRITTEN: [(&str, &str, &str); 7] = [
 pub fn library_for(sources: &[(String, &str)]) -> Vec<(&'static str, &'static str, &'static str)> {
     let used = |src: &str| {
         let parsed = parse(src);
+        // Only a tree without errors has all its parts. With errors, nothing
+        // else is looked at anyway.
+        if !parsed.errors.is_empty() {
+            return false;
+        }
         let imports = lower::lower(src, &parsed.tree).imports;
         imports.iter().any(|i| i.path.len() >= 2 && &*i.path[0].text == "std" && &*i.path[1].text == "ui")
             || imports.iter().any(|i| {
@@ -165,7 +184,8 @@ fn too_deep(tree: &syntax::Tree) -> Option<u32> {
     found
 }
 
-fn analyze_here(sources: &[(String, &str)], code: Option<&mut ownership::Code>) -> (Analysis, Option<program::Program>) {
+/// Also finds what is too deep for the next steps.
+fn parse_all(sources: &[(String, &str)]) -> (Vec<Parse>, Vec<(usize, Diagnostic)>) {
     let parsed: Vec<Parse> = sources.iter().map(|(_, src)| parse(src)).collect();
     let mut errors: Vec<(usize, Diagnostic)> = Vec::new();
     for (i, p) in parsed.iter().enumerate() {
@@ -176,21 +196,37 @@ fn analyze_here(sources: &[(String, &str)], code: Option<&mut ownership::Code>) 
             errors.push((i, Diagnostic { start, end: start, message, help, notes: Vec::new() }));
         }
     }
+    (parsed, errors)
+}
+
+fn load(sources: &[(String, &str)], parsed: &[Parse]) -> (program::Program, Vec<types::ModId>) {
+    let modules = sources.iter().zip(parsed).map(|((path, src), p)| (path.clone(), lower::lower(src, &p.tree)));
+    program::Program::load(modules.collect())
+}
+
+/// Sorted, with the index of the file each error is in
+fn errors_by_file(p: &program::Program, ids: &[types::ModId]) -> Vec<(usize, Diagnostic)> {
+    // A library module can only be at fault through a bug in its interface.
+    let file = |m: types::ModId| ids.iter().position(|i| *i == m).unwrap_or(0);
+    let mut errors: Vec<(usize, Diagnostic)> = p.errors.iter().map(|(m, e)| (file(*m), e.clone())).collect();
+    errors.sort_by_key(|(i, e)| (*i, e.start));
+    errors
+}
+
+fn analyze_here(sources: &[(String, &str)], code: Option<&mut ownership::Code>) -> (Analysis, Option<program::Program>) {
+    let (parsed, errors) = parse_all(sources);
     if !errors.is_empty() {
         return (Analysis { errors, well_typed: false, locals: Vec::new() }, None);
     }
-    let modules = sources.iter().zip(&parsed).map(|((path, src), p)| (path.clone(), lower::lower(src, &p.tree)));
-    let (mut program, ids) = program::Program::load(modules.collect());
+    let (mut program, ids) = load(sources, &parsed);
     let locals = check::check(&mut program, &ids);
     // Ownership only makes sense for a program whose types are right.
     let well_typed = program.errors.is_empty();
     if well_typed {
         ownership::check(&mut program, &ids, code);
     }
+    let errors = errors_by_file(&program, &ids);
     let file = |m: types::ModId| ids.iter().position(|i| *i == m);
-    // A library module can only be at fault through a bug in its interface.
-    errors = program.errors.iter().map(|(m, e)| (file(*m).unwrap_or(0), e.clone())).collect();
-    errors.sort_by_key(|(i, e)| (*i, e.start));
     let locals = locals.into_iter().filter_map(|l| Some((file(l.module)?, l))).collect();
     (Analysis { errors, well_typed, locals }, Some(program))
 }

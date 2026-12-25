@@ -865,3 +865,150 @@ half(b: u128): str = when b { 0..=170141183460469231731687303715884105727 -> "lo
 //// huge_pattern
 top(b: u128): bool = when b { 340282366920938463463374607431768211455 -> true, _ -> false }
 // error 1: numbers above `i128.MAX` can't be matched yet [compare with `==` instead]
+
+//// names_twice
+type A { x: i32, x: i32, y: Missing }
+type A = One | Two(a: i32, a: i32) | One
+u8() { }
+f(a: i32, a: i32) { }
+f() { }
+const C = 1
+const C: Nope = 2
+// error 1: the field `x` is listed twice
+// error 1: unknown name `Missing`
+// error 2: `A` is defined twice in this module
+// error 2: the field `a` is listed twice
+// error 2: the variant `One` is listed twice
+// error 3: `u8` is the name of a built-in type
+// error 5: `f` is defined twice in this module
+// error 7: `C` is defined twice in this module
+// error 7: unknown name `Nope`
+
+//// names_types
+type T[A, A, comptime N: usize, e] { a: [A; N], b: [i32; 2 + 3 * 4], c: [u8; N + 1], d: [u8; -(1)], e2: [u8; 7 / 0], f: [u8; 1 << 3] }
+type U { a: T[i32], b: T, c: i32[u8], d: Vec, e: Map[i32], f: Self, g: Self.Item, h: i32.x, i: (i32), j: (), k: X, l: Vectr[i32], m: A.B.C }
+type R { a: i32 in 0..=9, b: u8 in 5..<5, c: u8 in 0..=256, d: str in 0..=1, e: i32 in 7, f: u8 in 3.., g: i8 in ..<K, h: u8 in 0..<q, i: i32 in -5..=-(3) }
+const K = 4 + K2
+const K2 = 0x10 % 7
+const L = L
+type S { a: wrap u8, b: sat i16, c: wrap str, d: sat Nope, e: [u8; K], f: [u8; L], g: FixedString[K], h: FixedString[N] }
+type O { a: escaping(edit i32, move str) -> i32? ! (ParseError | RangeError), b: ((i32) -> i32)?, c: ^i32, d: *var *u8, e: any Display, f: any Nope, g: any i32, h: some Display }
+// error 1: the parameter `A` is listed twice
+// error 2: `U` contains itself, so it would be infinitely large [put the inner value behind `Own[...]`, `^` or a `Vec[...]`]
+// error 2: `T` takes 4 type arguments, found 1
+// error 2: `T` takes 4 type arguments, found 0
+// error 2: `Vec` takes 1 type argument, found 0
+// error 2: `Map` takes 2 type arguments, found 1
+// error 2: no associated type `Item` is known here
+// error 2: unknown name `i32`
+// error 2: unknown name `X` [if `X` is a type parameter, declare it first: `[X] Pair[X] has ...` or `f[X](...)`]
+// error 2: unknown name `Vectr` [did you mean `Vec`?]
+// error 2: unknown name `A` [if `A` is a type parameter, declare it first: `[A] Pair[A] has ...` or `f[A](...)`]
+// error 3: this range is empty or doesn't fit the type
+// error 3: this range is empty or doesn't fit the type
+// error 3: only integer types can be limited to a range
+// error 3: expected a range such as `0..=100`
+// error 6: the value of `L` depends on itself
+// error 7: `wrap` and `sat` only apply to integer types
+// error 7: unknown name `Nope`
+// error 7: unknown name `N` [if `N` is a type parameter, declare it first: `[N] Pair[N] has ...` or `f[N](...)`]
+// error 8: a stored closure must be `escaping` [write `escaping` before the function type]
+// error 8: unknown name `Nope`
+// error 8: `i32` isn't an ability [a parameter that stands for a value is written `[comptime N: usize]`]
+// error 8: `some` is only supported directly as a parameter type so far
+
+//// names_functions
+g(self) { }
+h(a: i32, self) { }
+i(x: some Display, y: some i32, z: some Nope) { }
+type P[T] { x: T }
+[T: Display + Nope + i32] P[T] has { a(edit self, u: T): Self { fail 1 }; a() { }; b[U: Eq](x: U, by y: T = 3): Self.Item { }; type Z = Self.Q; a() { }; const N: usize = 3;  type I = T; subscript(i: usize): T { self.x } }
+[T] Q[T] has { }
+P[T] has { }
+P[i32] can Nope, Eq, Display { fmt(self, edit w: Formatter) = w.write("") }
+P can Iterable { type Item = i32; each(self): Generator[Item] from self = 3 }
+ability B[X]: Eq + B[X, X] + Later { type Item; const D: X; const E; f(self): Item; f(self): Self.Item; g(x: X.Item, y: Self.Nope) }
+ability Later: Iterable { h(self): Self.Item }
+j[T: Later](x: T.Item, y: T.Nope, z: T.Item.More) = 3
+k[T: B[i32]](x: T.Item): never ! _ = panic("")
+// error 1: `self` is only allowed in methods [write the function inside `Type has { ... }`]
+// error 2: `self` must be the first parameter
+// error 3: `i32` isn't an ability [a parameter that stands for a value is written `[comptime N: usize]`]
+// error 3: unknown name `Nope`
+// error 5: unknown name `Nope`
+// error 5: `i32` isn't an ability [a parameter that stands for a value is written `[comptime N: usize]`]
+// error 5: this function doesn't say that it can fail with `integer` [add `! integer` after its result type, or handle the error with `catch`]
+// error 5: `a` is defined twice in this block
+// error 5: expected `T`, found `integer`
+// error 5: no associated type `Item` is known here
+// error 5: this body must end with a value of type `?` [the last expression of a block is its value]
+// error 5: no associated type `Q` is known here
+// error 5: `a` is defined twice in this block
+// error 5: this value isn't used
+// error 6: unknown name `Q` [if `Q` is a type parameter, declare it first: `[Q] Pair[Q] has ...` or `f[Q](...)`]
+// error 7: unknown name `T` [if `T` is a type parameter, declare it first: `[T] Pair[T] has ...` or `f[T](...)`]
+// error 8: unknown name `Nope`
+// error 8: `P[i32] can Eq` is missing `eq`
+// error 8: the ability `Eq` has no function `fmt` [put it in `P[i32] has { ... }`]
+// error 9: `P` takes 1 type argument, found 0
+// error 9: expected `Generator[i32]`, found `integer`
+// error 10: `B` takes 1 type argument, found 2
+// error 10: `f` is defined twice in this ability
+// error 10: no associated type `Item` is known here
+// error 10: no associated type `Nope` is known here
+// error 12: no associated type `Nope` is known here
+// error 12: this path is too long
+
+//// names_loops
+type A = B
+type B = C[i32]
+type C[T] = A
+type D = [D]
+type E { x: E? }
+type F[T] = (T, T)
+type G { a: F[i32], b: F[F[str]], c: F }
+type H = distinct H
+type I: u7 = | X(i32)
+type J: Nope = | Y
+// error 1: `A` is defined in terms of itself
+// error 4: `D` is defined in terms of itself
+// error 5: `E` contains itself, so it would be infinitely large [put the inner value behind `Own[...]`, `^` or a `Vec[...]`]
+// error 7: a field can't hold a view (`str`) [store a `String`, or declare a `view type`, which can't outlive what it looks at]
+// error 7: `F` takes 1 type argument, found 0
+// error 8: `H` contains itself, so it would be infinitely large [put the inner value behind `Own[...]`, `^` or a `Vec[...]`]
+// error 10: unknown name `Nope`
+
+//// names_imports
+import std.{os, io, fs.File, nothing, io.Nope}
+import std.os.posix
+import std.os.posix.{getpid}
+import std.io
+import io = std.fs
+import nope.x
+import core.mem.swap.more
+import alloc
+import x = core
+import c "a.h"
+import std.time.{Instant, Instant}
+type Swap { a: x.mem.Nope, b: std.io.Error, c: core.sync.Atomic[i32], d: alloc.collections.Vec[u8], e: os.posix.Nope, f: io.File, g: time.Instant }
+// error 1: there is no module or package named `nothing`
+// error 1: `io` has no public item named `Nope`
+// error 3: there is no module or package named `getpid`
+// error 5: `io` is imported twice with different meanings
+// error 6: there is no module or package named `nope`
+// error 7: `core.mem.swap` has no public item named `more`
+// error 10: importing C headers isn't supported yet
+// error 12: there is no public item named `Nope` here
+// error 12: there is no public item named `Nope` here
+// error 12: unknown name `time`
+
+//// names_foreign
+extern "c" from "m" { type M; sqrt(x: f64): f64; type N { x: i32 } }
+extern "c" from "m" { pow(x: f64, y: f64): f64 = "pow"; sqrt() }
+f() uses trust, io { }
+@projects g(xs: [i32]): [i32] from xs = xs
+@inline type W = | W can Eq, Nope, Display[i32], Eq
+// error 2: `sqrt` is defined twice in this module
+// error 5: unknown name `Nope`
+// error 5: `Display` takes 0 type arguments, found 1
+// error 5: `W` already has the ability `Eq`

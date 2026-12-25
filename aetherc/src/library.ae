@@ -1,0 +1,114 @@
+// Finds the files of a program and of the library.
+import core.ptr
+import std.{env, fs, io}
+
+extern "c" {
+    open_folder(name: str): *var u8 = "opendir"
+    next_entry(folder: *var u8): *u8 = "readdir"
+    close_folder(folder: *var u8): i32 = "closedir"
+    link_target(path: str, edit to: [u8], size: usize): i64 = "readlink"
+}
+
+// Where the name starts in what `readdir` gives, on 64-bit Linux
+const NameAt: usize = 19
+
+// The parts that have only an interface, because the compiler knows them
+export const Interfaces: [str; 19] = [
+    "core.prelude", "core.mem", "core.ptr", "core.sync", "core.arch", "core.simd", "alloc.collections", "alloc.string",
+    "alloc.region", "std.io", "std.fs", "std.net", "std.time", "std.rt", "std.task", "std.sync", "std.env", "std.log", "std.os.posix"
+]
+
+// The parts that are written in AETHER. They are compiled together with the
+// programs that import them.
+export const Written: [str; 7] = [
+    "std.ui", "std.ui.editing", "std.ui.gpu", "std.ui.glyphs", "std.ui.layout", "std.ui.shaders", "std.ui.widths"
+]
+
+// `std.ui.gpu` is in `std/ui/gpu.ae`.
+export file_of(path: str): String {
+    var file = String.new()
+    for c in path.chars() { file.push(if c == '.' { '/' } else { c }) }
+    file.push_str(".ae")
+    file
+}
+
+// Where the library is: what `AETHER_LIBRARY` says, or `lib/aether` next to
+// the directory with the compiler
+export folder(): String {
+    if env.get("AETHER_LIBRARY") is Some(path) and not path.is_empty() { return String.from(path) }
+    var b = [0u8; 4096]
+    let size = trust "there is room for this many bytes" { link_target("/proc/self/exe", edit b, 4096) }
+    let program = str.from_utf8(b[0..<usize(size.max(0))]) catch { _ -> "" }
+    "{parent(parent(program))}/lib/aether"
+}
+
+parent(path: str): str from path {
+    var end = 0usize
+    for (i, b) in path.bytes().enumerate() { if b == b'/' { end = i } }
+    path[0..<end]
+}
+
+// The names in a directory, or `None` if it isn't one
+entries(path: str): Vec[String]? {
+    trust "a folder is only used until it is closed, and each name is copied right away" {
+        let folder = open_folder(path)
+        if folder.is_null() { return None }
+        var names = Vec[String].new()
+        repeat {
+            let entry = next_entry(folder)
+            if entry.is_null() { break }
+            let name = ptr.text(entry.offset(NameAt))
+            if name != "." and name != ".." { names.push(move name) }
+        }
+        close_folder(folder)
+        Some(move names)
+    }
+}
+
+export is_folder(path: str): bool = entries(path).is_some()
+
+// `src/hello.ae` is `hello`.
+export module_name(path: str): String {
+    var start = 0usize
+    for (i, b) in path.bytes().enumerate() { if b == b'/' { start = i + 1 } }
+    let name = path[start..<path.len]
+    var end = name.len
+    for (i, b) in name.bytes().enumerate() { if b == b'.' and i > 0 { end = i } }
+    String.from(name[0..<end])
+}
+
+export type File { export module: String, export path: String } can Copy, Eq, Ord
+
+inside(folder: str, name: str): String = if folder.ends_with('/') { "{folder}{name}" } else { "{folder}/{name}" }
+
+// All modules of a package: `src/net/http.ae` is `name.net.http`.
+export package(folder: str): Vec[File] ! (io.Error | NoName) {
+    let text = try fs.read_text(inside(folder, "aether.toml"))
+    var name = String.new()
+    for line in text.lines() {
+        if line.split_once('=') is Some((key, value)) and key.trim() == "name" {
+            for c in value.trim().chars() { if c != '"' { name.push(if c == '-' { '_' } else { c }) } }
+            break
+        }
+    }
+    if name.is_empty() { fail NoName }
+    var found = Vec[File].new()
+    var waiting = Vec[File].new()
+    waiting.push(File(move name, inside(folder, "src")))
+    while waiting.pop() is Some(f) {
+        let Some(names) = entries(f.path) else { continue }
+        for n in names {
+            let path = inside(f.path, n)
+            let module: String = "{f.module}.{module_name(n)}"
+            if is_folder(path) { waiting.push(File(move module, move path)) } else if n.ends_with(".ae") and n.len > 3 {
+                found.push(File(move module, move path))
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+export type NoName = | NoName can Debug
+NoName can Error
+NoName can Display { fmt(self, edit w: Formatter) = w.write("aether.toml has no package name") }

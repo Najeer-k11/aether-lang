@@ -15,7 +15,7 @@ pub struct Name {
 }
 
 /// Unique within one module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExprId(pub u32);
 
 /// How a value is passed (spec 03 §3.1).

@@ -87,9 +87,9 @@ export type Diagnostic {
     export message: String
     export help: String              // or nothing
     export notes: Vec[Note]          // other places that explain the error
-} can Copy
+} can Copy, Eq
 
-export type Note { export start: u32, export end: u32, export message: String } can Copy
+export type Note { export start: u32, export end: u32, export message: String } can Copy, Eq
 
 // A part of the tree: the number of a node or of a token
 export type Element = Branch(u32) | Leaf(u32) can Eq, Trivial

@@ -422,29 +422,32 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// Keeps what later passes need, now that every type is known.
     fn store_facts(&mut self) {
         let mut facts = std::mem::take(&mut self.facts);
-        for (id, ty) in std::mem::take(&mut self.types) {
+        // In a fixed order, because this can give numbers to new types.
+        let mut types: Vec<(ExprId, Ty)> = std::mem::take(&mut self.types).into_iter().collect();
+        types.sort_unstable();
+        for (id, ty) in types {
             facts.types.insert(id, self.i.full(ty));
         }
-        for call in facts.calls.values_mut() {
+        for call in in_order(&mut facts.calls, |id| *id) {
             for p in &mut call.params {
                 p.ty = self.i.full(p.ty);
             }
             call.types = self.known(&call.types);
         }
-        for (_, types) in facts.each.values_mut() {
+        for (_, types) in in_order(&mut facts.each, |id| *id) {
             *types = self.known(types);
         }
-        for (_, t, _) in facts.choices.values_mut() {
+        for (_, t, _) in in_order(&mut facts.choices, |s| (s.start, s.end)) {
             *t = self.i.full(*t);
         }
-        for g in facts.resolved.values_mut() {
+        for g in in_order(&mut facts.resolved, |id| *id) {
             match g {
                 Global::Const(_, types) | Global::Fn(_, types) => *types = self.known(types),
                 Global::AbilityConst(_, _, t) => *t = self.i.full(*t),
                 _ => {}
             }
         }
-        for b in facts.bindings.values_mut() {
+        for b in in_order(&mut facts.bindings, |s| (s.start, s.end)) {
             b.ty = self.i.full(b.ty);
         }
         let all = self.i.p.facts.entry(self.i.env.module).or_default();
@@ -3135,6 +3138,13 @@ fn tail_span(b: &Block) -> Span {
 
 fn tail_of(e: &Expr) -> Span {
     if let ExprKind::Block(b) = &e.kind { tail_span(b) } else { e.span }
+}
+
+/// The values of a map, sorted by something that all keys have
+fn in_order<K, V, O: Ord>(map: &mut std::collections::HashMap<K, V>, by: impl Fn(&K) -> O) -> impl Iterator<Item = &mut V> {
+    let mut all: Vec<(&K, &mut V)> = map.iter_mut().collect();
+    all.sort_by_key(|(k, _)| by(k));
+    all.into_iter().map(|(_, v)| v)
 }
 
 fn literal_value(e: &Expr) -> Pat {

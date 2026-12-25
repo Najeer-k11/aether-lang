@@ -1,0 +1,118 @@
+// Takes a program through all steps that find out about it.
+import core.mem
+import std.{fs, io}
+import aetherc.{library, parser, program}
+import aetherc.library.{File, NoName}
+import aetherc.parser.Parsed
+import aetherc.program.Program
+import aetherc.syntax.{Diagnostic, Note, Tree}
+import aetherc.types.ModId
+
+// A file with what has been found in it
+export type Source { export file: File, export parsed: Parsed }
+
+// An error, with the index of the file it is in
+export type Mistake { export file: usize, export what: Diagnostic }
+
+export type Analysis {
+    export sources: Vec[Source]
+    export program: Program
+    export modules: Vec[ModId]           // of the files, in the same order
+    export mistakes: Vec[Mistake]
+}
+
+export type NoLibrary { export folder: String } can Debug
+NoLibrary can Error
+NoLibrary can Display {
+    fmt(self, edit w: Formatter) = w.write("the library isn't in `{self.folder}`; `AETHER_LIBRARY` can say where it is")
+}
+
+// The files of a program: one, or all of a package
+files(path: str): Vec[File] ! (io.Error | NoName) {
+    if library.is_folder(path) { return try library.package(path) }
+    Vec[File].from([File(library.module_name(path), String.from(path))])
+}
+
+// How many levels may be inside each other; each part of a long sum is one
+const MaxDepth: usize = 4000
+
+too_deep(tree: Tree): u32? {
+    var found: u32? = None
+    tree.walk { (depth, e) =>
+        if depth > MaxDepth and found.is_none() and e is Leaf(t) { found = Some(tree.tokens[usize(t)].start) }
+    }
+    found
+}
+
+read_library(folder: str, module: str): Parsed ! NoLibrary {
+    let path: String = "{folder}/{library.file_of(module)}"
+    let text = fs.read_text(path) catch { _ -> { fail NoLibrary(String.from(folder)) } }
+    parser.parse(move text, interface: library.Interfaces.contains(module))
+}
+
+// Reads a program and finds out what all its declarations mean.
+export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
+    var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new())
+    for f in try files(path) {
+        let text = try fs.read_text(f.path)
+        a.sources.push(Source(copy f, parser.parse(move text)))
+    }
+    for (i, s) in a.sources.enumerate() {
+        for e in s.parsed.errors { a.mistakes.push(Mistake(i, copy e)) }
+        if too_deep(s.parsed.tree) is Some(start) {
+            let message = program.say("this expression is too long to check")
+            a.mistakes.push(Mistake(i, Diagnostic(start, start, move message, program.say("split it up with `let`"), Vec[Note].new())))
+        }
+    }
+    if not a.mistakes.is_empty() { return a }
+
+    let folder = library.folder()
+    for module in library.Interfaces {
+        let Parsed(src, tree, _) = try read_library(folder, module)
+        a.program.add_module(module, src, move tree, true)
+    }
+    for i in a.sources.indices() { a.add(i) }
+    if a.modules.any(m => imports_ui(a.program, m)) {
+        for module in library.Written {
+            let parsed = try read_library(folder, module)
+            a.sources.push(Source(File(String.from(module), library.file_of(module)), move parsed))
+            a.add(a.sources.len - 1)
+        }
+    }
+    a.program.declare_all()
+    a.sort_mistakes()
+    a
+}
+
+Analysis has {
+    // Hands the tree of a file over to the program.
+    add(edit self, i: usize) {
+        var tree = Tree.new(Vec.new())
+        mem.swap(edit tree, edit self.sources[i].parsed.tree)
+        self.modules.push(self.program.add_module(self.sources[i].file.module, self.sources[i].parsed.src, move tree, false))
+    }
+
+    sort_mistakes(edit self) {
+        for (m, e) in self.program.errors {
+            // A module of the library can only be wrong if its interface is.
+            var file = 0usize
+            for (i, own) in self.modules.enumerate() { if own == m { file = i } }
+            self.mistakes.push(Mistake(file, copy e))
+        }
+        self.mistakes.sort_by((x, y) => (x.file, x.what.start).cmp((y.file, y.what.start)))
+    }
+}
+
+// Whether a module needs the part of the library for apps
+imports_ui(p: Program, m: ModId): bool {
+    let a = p.ast(m)
+    for i in a.imports {
+        let path = a.names[i.path.indices()]
+        if path.is_empty() or p.text(path[0].text) != "std" { continue }
+        if path.len > 1 and p.text(path[1].text) == "ui" { return true }
+        if path.len == 1 and i.chosen is Some(l) {
+            for c in a.paths[l.indices()] { if c.count > 0 and p.text(a.names[usize(c.from)].text) == "ui" { return true } }
+        }
+    }
+    false
+}

@@ -9,7 +9,7 @@ export type Name { export text: Sym, export span: Span } can Debug, Trivial
 
 // Some neighbours in one of the lists of `Ast`. The comment after it says in
 // which one.
-export type List { export from: u32, export count: u32 } can Debug, Trivial
+export type List { export from: u32, export count: u32 } can Eq, Hash, Debug, Trivial
 
 List has { export indices(self): Range[usize] = usize(self.from)..<usize(self.from + self.count) }
 
