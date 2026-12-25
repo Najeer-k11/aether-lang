@@ -941,7 +941,12 @@ impl<'p, 'l> Checker<'p, 'l> {
         {
             self.error_help(e.span, "numbers above `i128.MAX` can't be matched yet", "compare with `==` instead");
         }
-        literal_value(e)
+        // `2` stands for the same as `2.0`, and other numbers lie between
+        // it and `3`.
+        match (self.i.is_float(t), literal_value(e)) {
+            (true, Pat::Range(n, _)) => Pat::Exact(n.to_string().into()),
+            (_, pat) => pat,
+        }
     }
 
     fn path_pattern(&mut self, p: &Pattern, path: &[Name], args: Option<&[PatArg]>, ty: Ty, mutable: bool) -> Pat {

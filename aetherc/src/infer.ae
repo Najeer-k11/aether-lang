@@ -74,6 +74,13 @@ Program has {
         self.kind(t)
     }
 
+    // Whether it is, or will be, a type for numbers such as 2.5
+    export is_float(edit self, t: Ty): bool = when self.shape_of(t) {
+        Float(_) -> true
+        Infer(v) -> self.i.vars[usize(v)].kind == Broken
+        _ -> false
+    }
+
     // The type with everything filled in that is known
     export full(edit self, t: Ty): Ty {
         let t = self.shallow(t)

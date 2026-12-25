@@ -1786,7 +1786,10 @@ impl Interp {
                 Ok(*lo <= n && n <= *hi)
             }
             (Pat::Exact(text), v) => match v {
-                Value::Float(f) => Ok(text.replace('_', "").parse::<f64>().is_ok_and(|x| x == *f)),
+                Value::Float(f) => {
+                    let x: f64 = text.replace('_', "").parse().unwrap_or(f64::NAN);
+                    Ok(*f == self.round(x, ty))
+                }
                 Value::Null => Ok(&**text == "null"),
                 Value::Ptr(_) | Value::Raw(..) => Ok(false),
                 Value::Slice(..) | Value::Text(_) if !text.starts_with("const ") => {

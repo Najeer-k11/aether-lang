@@ -260,7 +260,14 @@ Checker has {
         if at.kind is Int(n, _) and self.ast().ints[usize(n)] > u128(i128.MAX) and self.p.shape_of(t) is Int(i) and i.is_huge() {
             self.error_help(at.span, say("numbers above `i128.MAX` can't be matched yet"), say("compare with `==` instead"))
         }
-        self.literal_value(e)
+        let pat = self.literal_value(e)
+        // `2` stands for the same as `2.0`, and other numbers lie between it
+        // and `3`.
+        if self.p.is_float(t) and self.p.pats.kind(pat) is Range(n, _) {
+            let text: String = "{n}"
+            return self.exactly(text)
+        }
+        pat
     }
 
     one_value(edit self, v: i128): Pat = self.p.pats.make(Range(v, v))

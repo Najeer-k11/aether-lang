@@ -1173,3 +1173,9 @@ extern "c" { more(x: Raw) }
 // error 5: the C function `put` can't use the type `(i32, i32)`
 // error 5: the C function `take` can't use the type `[u8; 2]` [C can't pass a list like this; use a slice or put it into a record]
 // error 7: the C function `more` can't use the type `i32 in 0..=9` [nothing makes sure that C keeps to this range]
+
+//// ranges_of_decimal_numbers
+between(x: f64): i32 { when x { 1..<5 -> 1, _ -> 2 } }
+twice(x: f64): i32 { when x { 2 -> 1, 2 -> 2, _ -> 3 } }
+// error 1: only integers and characters can be matched with a range
+// error 2: this case can never be reached, because earlier ones cover it

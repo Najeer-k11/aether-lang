@@ -145,6 +145,15 @@ impl<'p> Infer<'p> {
         self.kind(t)
     }
 
+    /// Whether it is, or will be, a type for numbers such as 2.5
+    pub fn is_float(&mut self, t: Ty) -> bool {
+        match self.shape_of(t) {
+            TyKind::Float(_) => true,
+            TyKind::Infer(v) => self.vars[v as usize].kind == VarKind::Float,
+            _ => false,
+        }
+    }
+
     /// The type with everything known filled in.
     pub fn full(&mut self, t: Ty) -> Ty {
         let t = self.shallow(t);

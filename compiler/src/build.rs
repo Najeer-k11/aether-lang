@@ -805,7 +805,7 @@ impl<'a, 'p> Builder<'a, 'p> {
         let mut places = Vec::new();
         for a in args {
             let IndexArg::Expr(i) = a else { continue };
-            let p = self.inspect(i);
+            let p = self.only_looking(|b| b.inspect(i));
             self.emit(StmtKind::Read(p.clone()), i.span);
             key = match &i.kind {
                 ExprKind::Int(n, _) => Some(Key::Const(*n as u64)),
@@ -1040,6 +1040,22 @@ impl<'a, 'p> Builder<'a, 'p> {
     }
 
     fn value(&mut self, e: &Expr, mode: Mode) -> Local {
+        let names_place = matches!(
+            e.kind,
+            ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary(UnaryOp::Deref, _)
+        );
+        if names_place { self.value_here(e, mode) } else { self.only_looking(|b| b.value_here(e, mode)) }
+    }
+
+    /// For what is only read, inside of a place that is about to change
+    fn only_looking<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.writing, false);
+        let result = f(self);
+        self.writing = outer;
+        result
+    }
+
+    fn value_here(&mut self, e: &Expr, mode: Mode) -> Local {
         let (ty, span) = (self.ty(e), e.span);
         if let (Some(unit), ExprKind::Field { base, .. }) = (self.duration(e), &e.kind) {
             let count = self.read(base);

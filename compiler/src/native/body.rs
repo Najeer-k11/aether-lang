@@ -2140,7 +2140,7 @@ impl Gen<'_> {
             Pat::Exact(text) => {
                 if let TyKind::Float(_) = self.kind(ty) {
                     let x: f64 = text.replace('_', "").parse().unwrap_or(f64::NAN);
-                    return if x.is_nan() { "false".into() } else { format!("{e} == {x:?}") };
+                    return if x.is_nan() { "false".into() } else { format!("{e} == ({}){x:?}", self.c(ty)) };
                 }
                 if let TyKind::RawPtr(..) = self.kind(ty) {
                     return if &**text == "null" { format!("!{e}") } else { "false".into() };

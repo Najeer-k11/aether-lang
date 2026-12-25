@@ -863,8 +863,9 @@ impl Gen<'_> {
         if ca == cb && !ca.starts_with('T') {
             return "return v;".into();
         }
-        // A value that nobody uses
-        if self.is_unit(to) && !self.drops(from) {
+        // A value that nobody uses. A text made of parts still ends where it
+        // was made.
+        if self.is_unit(to) && (!self.drops(from) || self.std_name(from).as_deref() == Some("Format")) {
             return "return (ae_unit){};".into();
         }
         let (x, y) = (self.p.show(from), self.p.show(to));

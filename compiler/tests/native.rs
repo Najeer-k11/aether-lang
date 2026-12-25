@@ -102,7 +102,15 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
         lines.sort();
         lines
     };
-    let any_order = steps.is_some() && src.contains("sleep") && lines(&stdout) == lines(&wanted.stdout);
+    // If one of them stops the program, others may have done more or less.
+    let part_of = |some: &[String], all: &[String]| {
+        let mut all = all.iter();
+        some.iter().all(|line| all.any(|l| l == line))
+    };
+    let (x, y) = (lines(&stdout), lines(&wanted.stdout));
+    let any_order = steps.is_some()
+        && src.contains("sleep")
+        && (x == y || wanted.trap.is_some() && (part_of(&x, &y) || part_of(&y, &x)));
     // The stack isn't full at the same depth, so one of them prints more.
     let same_start = endless && (stdout.starts_with(&wanted.stdout) || wanted.stdout.starts_with(&*stdout));
     if stdout != wanted.stdout && !any_order && !same_start {
