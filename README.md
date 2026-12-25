@@ -70,7 +70,7 @@ cargo build --release
 
 ![The code editor](docs/editor.png)
 
-[`apps/editor`](apps/editor/) is a code editor, about 3,000 lines. It has tabs, colors for 24 languages, a list of files, find and replace, and saves by itself. A file with a million lines doesn't slow it down. It is new, and doesn't have several cursors, wrapping of long lines, or errors while typing yet.
+[`apps/editor`](apps/editor/) is a code editor, about 3,000 lines. It has tabs, colors for 24 languages, a list of files, find and replace, and saves by itself. A file with a million lines doesn't slow it down. It shows the errors in AETHER code while you type. It is new, and doesn't have several cursors or wrapping of long lines yet.
 
 ## How fast is it?
 

@@ -96,6 +96,12 @@ see: src/screen.ae src/search.ae docs/scr/een.txt
 rm: README.md 
 tr: tests/run.rs 
 zz: 
+read: a.ae:2:4-2:8 one/help/1 a.ae:6:0-7:1 two//0 b.ae:1:0-1:1 three//0 
+next: Some(0) Some(1) Some(2) Some(0) Some(2) Some(1) Some(0) 
+two lines more: a.ae:2:4-2:8 one/help/1 a.ae:8:0-9:1 two//0 b.ae:1:0-1:1 three//0 
+changed there: a.ae:8:0-9:1 two//0 b.ae:1:0-1:1 three//0 
+three lines less: a.ae:5:0-6:1 two//0 b.ae:1:0-1:1 three//0 
+alone 1, in a package 2, nothing 0
 ae: Keyword<export> Function<fill> Sign<(> Keyword<edit> Sign<:> Type<Vec> Sign<[> Builtin<u8> Sign<],> Sign<:> Builtin<usize> Sign<)> Sign<{> Comment<// all> 
 ae: Keyword<let> Sign<=> Text<"a > Escape<{> Sign<+> Function<f> Sign<(> Number<1> Sign<)> Escape<}> Text< > Escape<\n> Text<"> 
 ae: Comment</* one /* two */> 

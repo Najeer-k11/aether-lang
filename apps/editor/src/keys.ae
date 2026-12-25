@@ -8,16 +8,18 @@ export type Command =
     | FindText | ReplaceText | FindNext | FindLast | GoToLine | GoToBracket
     | Undo | Redo | Cut | Copy | Paste | SelectAll | SelectLine | Comment | RemoveLines
     | LinesUp | LinesDown | DoubleUp | DoubleDown | LineBelow | LineAbove | Further | Back
+    | NextMistake | LastMistake | Mistakes
     | Larger | Smaller | UsualSize | Reload | Settings
 Command can Eq, Copy, Debug
 
-const Shown: [(Command, str, str); 38] = [
+const Shown: [(Command, str, str); 41] = [
     (OpenFile, "Open a file by its name", "Ctrl+P"), (NewFile, "New file", "Ctrl+N"), (Save, "Save", "Ctrl+S"),
     (SaveAs, "Save with another name", "Ctrl+Shift+S"), (CloseTab, "Close this file", "Ctrl+W"),
     (NextTab, "Next tab", "Ctrl+Tab"), (LastTab, "Tab before", "Ctrl+Shift+Tab"), (Sidebar, "Show or hide the files", "Ctrl+B"),
     (FindText, "Find", "Ctrl+F"), (ReplaceText, "Find and replace", "Ctrl+H"), (FindNext, "Find the next one", "F3"),
     (FindLast, "Find the one before", "Shift+F3"), (GoToLine, "Go to a line", "Ctrl+G"),
-    (GoToBracket, "Go to the other bracket", "Ctrl+Shift+\\"), (Undo, "Undo", "Ctrl+Z"), (Redo, "Do it again", "Ctrl+Y"),
+    (GoToBracket, "Go to the other bracket", "Ctrl+Shift+\\"), (NextMistake, "Go to the next error", "F8"),
+    (LastMistake, "Go to the error before", "Shift+F8"), (Mistakes, "Show or hide errors in AETHER code", ""), (Undo, "Undo", "Ctrl+Z"), (Redo, "Do it again", "Ctrl+Y"),
     (Cut, "Cut the selection or line", "Ctrl+X"), (Copy, "Copy the selection or line", "Ctrl+C"), (Paste, "Paste", "Ctrl+V"),
     (SelectAll, "Select everything", "Ctrl+A"), (SelectLine, "Select the line", "Ctrl+L"),
     (Comment, "Make a comment, or text of it", "Ctrl+/"), (RemoveLines, "Remove the line", "Ctrl+Shift+K"),
@@ -74,6 +76,7 @@ export command_of(k: KeyPress): Command? {
         }
     }
     if k.key == F(3) { return Some(if k.shift { FindLast } else { FindNext }) }
+    if k.key == F(8) { return Some(if k.shift { LastMistake } else { NextMistake }) }
     None
 }
 

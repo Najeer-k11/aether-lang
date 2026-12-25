@@ -1,0 +1,193 @@
+// Runs the compiler in the background to find mistakes in AETHER code.
+import std.ui
+import editor.{files, mistakes}
+import editor.document.Spot
+import editor.mistakes.Mistake
+import editor.pane.Pane
+
+extern "c" {
+    memory_file(name: str, how: u32): i32 = "memfd_create"
+    write_part(file: i32, from: [u8], size: usize): i64 = "write"
+    read_part(file: i32, edit to: [u8], size: usize, from: i64): i64 = "pread"
+    seek(file: i32, to: i64, from: i32): i64 = "lseek"
+    close_file(file: i32): i32 = "close"
+    make_pipe(edit ends: [i32], how: i32): i32 = "pipe2"
+    own_text(text: str): *var u8 = "strdup"
+    free_text(text: *var u8) = "free"
+    find_symbol(library: *var u8, name: str): *var *var u8 = "dlsym"
+    stop(child: i32, signal: i32): i32 = "kill"
+    wait_for(child: i32, edit status: i32, options: i32): i32 = "waitpid"
+    wait_for_files(edit file: Waiting, count: u64, milliseconds: i32): i32 = "poll"
+    start_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_init"
+    stop_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_destroy"
+    then_open(edit a: [u64], to: i32, name: str, flags: i32, mode: u32): i32 = "posix_spawn_file_actions_addopen"
+    then_copy(edit a: [u64], from: i32, to: i32): i32 = "posix_spawn_file_actions_adddup2"
+    spawn_program(
+        edit child: i32, program: str, actions: [u64], rules: *var u8, arguments: [*var u8], environment: *var u8
+    ): i32 = "posix_spawnp"
+}
+
+@repr(C)
+type Waiting { file: i32, wanted: i16, happened: i16 }
+
+// A file that ends with the program
+type File { number: i32 }
+File can Drop { drop(move self) { trust "nothing else uses the file" { close_file(self.number) } } }
+
+// A check that is going on. `done` ends with it.
+type Job { child: i32, done: File, output: File, alone: bool, since: f64, over: bool }
+Job can Drop {
+    drop(move self) {
+        var status = 0
+        if not self.over {
+            trust "the process exists until this has asked for its end" {
+                stop(self.child, 9)
+                wait_for(self.child, edit status, 0)
+            }
+        }
+    }
+}
+
+const Pause: f64 = 0.4   // after the last change
+const Longest: f64 = 20.0
+
+// Runs the compiler, which reads the text from its input.
+start(program: str, words: [str], text: str, alone: bool): Job? {
+    trust "every list is as long as the C function expects, and lives until it returns" {
+        let input = File(memory_file("text", 1))
+        let output = File(memory_file("mistakes", 1))
+        if input.number < 0 or output.number < 0 { return None }
+        let b = text.bytes()
+        var sent = 0usize
+        while sent < b.len {
+            let n = write_part(input.number, b[sent..<b.len], b.len - sent)
+            if n <= 0 { return None }
+            sent += usize(n)
+        }
+        seek(input.number, 0, 0)
+        var ends = [0i32; 2]
+        if make_pipe(edit ends, 0x80000) != 0 { return None }
+        let (done, other) = (File(ends[0]), File(ends[1]))
+        var actions = [0u64; 32]
+        start_actions(edit actions)
+        // The numbers 0 to 3 may be in use for something else until they are set.
+        then_copy(edit actions, input.number, 100)
+        then_copy(edit actions, output.number, 101)
+        then_copy(edit actions, other.number, 3)
+        then_copy(edit actions, 100, 0)
+        then_copy(edit actions, 101, 1)
+        then_open(edit actions, 2, "/dev/null", 1, 0)
+        var list = Vec[*var u8].new()
+        list.push(own_text(program))
+        for w in words { list.push(own_text(w)) }
+        list.push(null)
+        let environment = find_symbol(null, "environ")
+        var child = 0
+        let result = if environment.is_null() { 1 } else { spawn_program(edit child, program, actions, null, list, environment.read()) }
+        for t in list { free_text(t) }
+        stop_actions(edit actions)
+        if result != 0 { return None }
+        Some(Job(child, move done, move output, alone, ui.seconds(), false))
+    }
+}
+
+Job has {
+    is_done(self): bool {
+        var w = Waiting(self.done.number, 1, 0)
+        trust "there is one file" { wait_for_files(edit w, 1, 0) > 0 }
+    }
+
+    // What it has written, or nothing if it has failed
+    result(edit self): String? {
+        var status = 0
+        self.over = true
+        var text = Vec[u8].new()
+        trust "the process exists until this has asked for its end, and the list is as long as it says" {
+            if wait_for(self.child, edit status, 0) < 0 { return None }
+            // It ends with 0, or with 1 if there are mistakes.
+            if status != 0 and status != 256 { return None }
+            let size = seek(self.output.number, 0, 2)
+            text = Vec[u8].filled(0, len: usize(size.max(0)))
+            let n = read_part(self.output.number, edit text, text.len, 0)
+            if n != size { return None }
+        }
+        Some(String.from(str.from_utf8(text) else ""))
+    }
+}
+
+export type Checker {
+    program: String
+    export on: bool
+    export missing: bool              // there is no compiler
+    export all: Vec[Mistake]
+    job: Job?
+    about: (String, u64)              // the file and the state of its text that was checked last
+    seen: (String, u64, usize)        // and as it was in the last frame, with its count of lines
+    in_front: bool
+}
+
+Checker has {
+    export new(program: str): Checker = Checker(
+        if program.is_empty() { String.from("aetherc") } else { String.from(program) }, true, false, Vec[Mistake].new(), None,
+        (String.new(), 0), (String.new(), 0, 0), true
+    )
+
+    export switch(edit self) {
+        self.on = not self.on
+        self.all.clear()
+        self.job = None
+        self.about = (String.new(), 0)
+    }
+
+    // Call it in every frame, with the file that is shown.
+    export look(edit self, p: Pane, is_aether: bool) {
+        if not self.on { return }
+        if self.job.take() is Some(running) {
+            var j = move running
+            if j.is_done() {
+                if j.result() is Some(text) { self.all = mistakes.read(text, j.alone) }
+                ui.animate()
+            } else if ui.seconds() - j.since < Longest {
+                ui.watch(j.done.number)
+                ui.redraw_after(1.0)
+                self.job = Some(move j)
+            }
+        }
+        if not is_aether or p.file.is_empty() { return }
+
+        let (times, count) = (p.doc.times, p.doc.lines.len)
+        if self.seen.0 == p.file and self.seen.1 != times {
+            mistakes.edited(edit self.all, p.file, p.doc.at.line, i64(count) - i64(self.seen.2))
+        }
+        self.seen = (copy p.file, times, count)
+        // Other files may have changed while the window was behind.
+        let front = ui.in_front()
+        if front and not self.in_front { self.about = (String.new(), 0) }
+        self.in_front = front
+
+        if self.about.0 == p.file and self.about.1 == times or self.missing { return }
+        let left = p.edited + Pause - ui.seconds()
+        if left > 0.0 and p.edited > 0.0 {
+            ui.redraw_after(left + 0.005)
+            return
+        }
+        self.about = (copy p.file, times)
+        let (root, alone) = files.package_of(p.file)
+        if root.is_empty() {
+            self.all.clear()
+            return
+        }
+        let text = p.doc.text()
+        let words = ["check", "--lines", root.as_str(), "--unsaved", p.file.as_str()]
+        self.job = None
+        var job = start(self.program, words, text, alone)
+        // An app that wasn't started by a shell may not know where it is.
+        if job.is_none() { job = start(files.beside_me("aetherc"), words, text, alone) }
+        self.missing = job.is_none()
+        self.job = move job
+        ui.animate()
+    }
+
+    // How many there are, in a file or below a folder
+    export has_some(self, path: str): bool = self.all.any(m => m.file.starts_with(path) and (m.file.len == path.len or m.file.bytes()[path.len] == 47))
+}

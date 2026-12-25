@@ -1,7 +1,9 @@
 // The editor: its files, and everything around them.
 import std.{env, fs, ui}
 import std.ui.{Rect, Point, Color, KeyPress, gpu}
-import editor.{cells, config, document, files, find, keys, pane, tree}
+import editor.{cells, config, document, files, find, keys, mistakes, pane, tree}
+import editor.checker.Checker
+import editor.mistakes.Mistake
 import editor.config.Config
 import editor.document.{Document, Spot}
 import editor.keys.Command
@@ -19,6 +21,7 @@ export type App {
     size: f32
     tree: Tree, sidebar: bool, side: f32 // how far it is open
     walk: Walk
+    checker: Checker
     mode: Mode
     field: Document, other: Document     // what is typed: to find, a name or a number; and to replace it with
     second: bool                         // the second field has the cursor
@@ -37,7 +40,7 @@ const Bottom: f32 = 24.0
 App has {
     export new(config: Config, root: str): App = App(
         copy config, Book.new(), Vec[Pane].new(), 0, config.font_size, Tree.new(root), config.sidebar, if config.sidebar { 1.0 } else { 0.0 },
-        Walk.new(root), Text, Document.field(), Document.field(), false, String.new(), Vec[usize].new(), 0, (0, 0), ui.Scroll.new(),
+        Walk.new(root), new_checker(config), Text, Document.field(), Document.field(), false, String.new(), Vec[usize].new(), 0, (0, 0), ui.Scroll.new(),
         false, String.new(), String.new(), 0.0, 0.0, String.new()
     )
 
@@ -214,6 +217,12 @@ App has {
             GoToBracket -> {
                 if self.panes[p].doc.brackets(s => true) is Some((_, there)) { self.panes[p].show(there, there) }
             }
+            NextMistake -> self.go_to_mistake(false)
+            LastMistake -> self.go_to_mistake(true)
+            Mistakes -> {
+                self.checker.switch()
+                self.say(if self.checker.on { "Errors are shown" } else { "Errors are hidden" })
+            }
             SelectLine -> self.panes[p].doc.select_line()
             Comment -> {
                 let sign = copy self.book.all[self.panes[p].language].line
@@ -262,6 +271,23 @@ App has {
         i = if back { (i + count - 1) % count } else if here { (i + 1) % count } else { i % count }
         let f = self.panes[p].search.found[i]
         self.panes[p].show(f.from, f.to)
+    }
+
+    go_to_mistake(edit self, back: bool) {
+        let p = self.shown
+        let at = self.panes[p].doc.at
+        let Some(i) = mistakes.next(self.checker.all, self.panes[p].file, at, back) else {
+            self.say(if self.checker.missing { "The compiler `aetherc` isn't found" } else { "There are no errors" })
+            return
+        }
+        let m = copy self.checker.all[i]
+        if m.file != self.panes[p].file { self.open(m.file, 0) }
+        let q = self.shown
+        if self.panes[q].file == m.file {
+            let s = self.panes[q].doc.nearest(m.from)
+            self.panes[q].show(s, s)
+        }
+        self.mode = Text
     }
 
     replace_one(edit self, all: bool) {
@@ -611,7 +637,7 @@ App has {
             let cross = Rect(place.x + place.w - 26.0, middle - 9.0, 18.0, 18.0)
             ui.clip(Rect(place.x, place.y, (place.w - 28.0).max(0.0), place.h)) {
                 let name = self.panes[n].name()
-                pane.draw_line(name, Point(place.x + 14.0, ui.whole_pixels(middle - cell.y / 2.0)), cell, size, 4, false, 0, 200, usize.MAX, _ => if here { c.ink } else { c.quiet })
+                pane.draw_line(name, Point(place.x + 14.0, ui.whole_pixels(middle - cell.y / 2.0)), cell, size, 4, false, 0, 200, usize.MAX, _ => if self.checker.has_some(self.panes[n].file) { c.alarm } else if here { c.ink } else { c.quiet })
             }
             let changed = self.panes[n].doc.is_changed()
             let m = cross.center()
@@ -635,15 +661,27 @@ App has {
         let y = ui.whole_pixels(area.y + (area.h - ui.measure("A", font).y) / 2.0)
         let (from, to) = p.doc.selected()
         let right: String = if from != to and from.line != to.line { "{to.line - from.line + 1} lines selected     " } else { String.new() }
-        let more: String = "{right}Line {p.doc.at.line + 1}, column {p.doc.column() + 1}     {self.book.all[p.language].name}{if p.windows { "     Windows" } else { "" }}"
+        let wrong = self.checker.all.len
+        let errors: String = if wrong == 0 { String.new() } else if wrong == 1 { String.from("1 error     ") } else { "{wrong} errors     " }
+        let more: String = "{errors}{right}Line {p.doc.at.line + 1}, column {p.doc.column() + 1}     {self.book.all[p.language].name}{if p.windows { "     Windows" } else { "" }}"
         let wide = ui.measure(more, font).x
         ui.draw_text(more, Point(ui.whole_pixels(area.x + area.w - wide - 14.0), y), c.quiet, font)
         let news = ui.seconds() - self.said_at < 4.0 and not self.said.is_empty()
         let root: String = "{self.tree.root}/"
         let place = if p.file.starts_with(root) { p.file[root.len..<p.file.len] } else { p.file.as_str() }
-        let text = if not p.problem.is_empty() { p.problem.as_str() } else if p.stale { "Another program has changed this file. Ctrl+S decides which one stays." } else if news { self.said.as_str() } else { place }
+        var mistake = String.new()
+        for m in self.checker.all {
+            // Of several ones in a line, the one at the cursor
+            let at = p.doc.at
+            let here = m.from.at <= at.at and (at.line < m.to.line or at.at <= m.to.at)
+            if m.file == p.file and m.from.line == at.line and (here or mistake.is_empty()) {
+                mistake = if m.help.is_empty() { copy m.text } else { "{m.text}: {m.help}" }
+            }
+        }
+        let missing = self.checker.missing and self.book.all[p.language].name == "AETHER"
+        let text = if not p.problem.is_empty() { p.problem.as_str() } else if p.stale { "Another program has changed this file. Ctrl+S decides which one stays." } else if news { self.said.as_str() } else if not mistake.is_empty() { mistake.as_str() } else if missing { "Errors aren't shown: the compiler `aetherc` isn't found" } else { place }
         ui.clip(Rect(area.x, area.y, (area.w - wide - 34.0).max(0.0), area.h)) {
-            ui.draw_text(text, Point(area.x + 14.0, y), if p.stale or not p.problem.is_empty() { c.alarm } else if news { c.ink } else { c.quiet }, font)
+            ui.draw_text(text, Point(area.x + 14.0, y), if p.stale or not p.problem.is_empty() or not news and not mistake.is_empty() { c.alarm } else if news { c.ink } else { c.quiet }, font)
         }
     }
 
@@ -699,11 +737,13 @@ App has {
         let finding = self.mode == Finding or self.mode == Replacing
         let config = copy self.config
         let p = self.shown
-        self.panes[p].frame(text, config, self.size, self.book, self.mode == Text, finding, not covered)
+        let is_aether = self.book.all[self.panes[p].language].name == "AETHER"
+        self.checker.look(self.panes[p], is_aether)
+        self.panes[p].frame(text, config, self.size, self.book, self.mode == Text, finding, not covered, self.checker.all)
         self.draw_tabs(Rect(left, 0.0, whole.x - left, high))
         if left > 0.0 {
             let shown = copy self.panes[self.shown].file
-            if self.tree.frame(Rect(left - wide, 0.0, wide, whole.y - Bottom), config, (config.font_size * 0.93).round(), shown) is Some(name) {
+            if self.tree.frame(Rect(left - wide, 0.0, wide, whole.y - Bottom), config, (config.font_size * 0.93).round(), shown, path => self.checker.has_some(path)) is Some(name) {
                 if not covered { self.open(name, 0) }
             }
         }
@@ -720,4 +760,10 @@ App has {
             self.title = move title
         }
     }
+}
+
+new_checker(config: Config): Checker {
+    var c = Checker.new(config.compiler)
+    c.on = config.errors
+    c
 }

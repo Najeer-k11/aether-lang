@@ -71,6 +71,27 @@ export parts(name: str): (str, str) {
     (name[0..<(if i > 1 { i - 1 } else { i })], name[i..<name.len])
 }
 
+// What has to be checked together with a file: its package, or only the file.
+// The second value says whether it stands alone. Nothing if it can't be
+// checked, because it is a part of the language's own library.
+export package_of(file: str): (String, bool) {
+    var folder = String.from(parts(file).0)
+    while folder.len > 1 {
+        let code: String = "{folder}/src/"
+        if mark("{folder}/aether.toml").is_some() and file.starts_with(code) { return (folder, false) }
+        if mark("{folder}/core/prelude.ae").is_some() { return (String.new(), true) }
+        let above = String.from(parts(folder).0)
+        folder = move above
+    }
+    (String.from(file), true)
+}
+
+// The name of a file in the folder where this program is
+export beside_me(name: str): String {
+    let me = whole_name("/proc/self/exe")
+    "{parts(me).0}/{name}"
+}
+
 // What is in a folder: folders first, by their names
 export list(folder: str): Vec[Item] {
     var found = Vec[Item].new()

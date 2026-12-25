@@ -7,6 +7,7 @@ import editor.config.Config
 import editor.document.{Document, Spot, is_before}
 import editor.find.{Search, Found}
 import editor.languages.Book
+import editor.mistakes.Mistake
 
 type Drag = Not | Letters | Words | Lines
 Drag can Eq, Copy
@@ -276,7 +277,7 @@ Pane has {
         self.states.clear()
     }
 
-    export frame(edit self, area: Rect, config: Config, size: f32, book: Book, active: bool, finding: bool, mouse: bool) {
+    export frame(edit self, area: Rect, config: Config, size: f32, book: Book, active: bool, finding: bool, mouse: bool, mistakes: [Mistake]) {
         let font = font_of(size)
         let cell = ui.grid_size(font)
         self.row = ui.whole_pixels(size * config.line_height).max(cell.y)
@@ -381,12 +382,15 @@ Pane has {
             }
         }
 
+        self.draw_mistakes(text, left, cell, size, config, mistakes, first, last, mouse, top)
+
         // The numbers of the lines
         if config.numbers != Off {
             for line in first..<last {
                 let far = if line > here { line - here } else { here - line }
                 let number: String = if config.numbers == Near and far != 0 { "{far}" } else { "{line + 1}" }
-                let ink = if line == here { config.number_here } else { config.number }
+                let wrong = mistakes.any(m => m.from.line == line and m.file == self.file)
+                let ink = if wrong { config.alarm } else if line == here { config.number_here } else { config.number }
                 let x = area.x + gutter - cell.x * f32(number.len + 2)
                 draw_line(number, Point(ui.whole_pixels(x), top(line) + lift), cell, size, 4, false, 0, 100, usize.MAX, _ => ink)
             }
@@ -402,6 +406,60 @@ Pane has {
         }
     }
 
+    // Lines below what is wrong, and what is wrong behind it
+    draw_mistakes(
+        self, text: Rect, left: f32, cell: Point, size: f32, config: Config, all: [Mistake], first: usize, last: usize, mouse: bool, top: (usize) -> f32
+    ) {
+        var told = usize.MAX // the line that has its message
+        var under: usize? = None
+        let m = ui.mouse()
+        ui.clip(text) {
+            for (n, e) in all.enumerate() {
+                if e.file != self.file { continue }
+                let from = self.doc.nearest(e.from)
+                if from.line < first or from.line >= last { continue }
+                let content = self.doc.lines[from.line].as_str()
+                let end = if e.to.line > from.line { content.len } else { self.doc.nearest(e.to).at }
+                let (a, b) = (cells.column_of(content, from.at, self.doc.tab), cells.column_of(content, end.max(from.at), self.doc.tab))
+                let y = top(from.line)
+                let place = Rect(left + f32(a) * cell.x, y, f32(b.max(a + 1) - a) * cell.x, self.row)
+                wave(place, config.alarm)
+                let x = left + f32(cells.width(content, self.doc.tab) + 3) * cell.x
+                let others = all.count(o => o.file == e.file and o.from.line == e.from.line) - 1
+                let message: String = if others == 0 { copy e.text } else { "{e.text} (and {others} more)" }
+                let long = f32(cells.width(message, 4)) * cell.x
+                if told != from.line {
+                    told = from.line
+                    let lift = ui.whole_pixels((self.row - cell.y) / 2.0)
+                    draw_line(message, Point(ui.whole_pixels(x), y + lift), cell, size, 4, false, 0, 400, usize.MAX, _ => config.alarm.alpha(0.75))
+                    if mouse and ui.hovered(Rect(x, y, long, self.row)) { under = Some(n) }
+                }
+                if mouse and ui.hovered(place) { under = Some(n) }
+            }
+        }
+        let Some(n) = under else { return }
+        // All about the one below the mouse
+        let e = all[n]
+        var whole = copy e.text
+        if not e.help.is_empty() { whole.push_str("\n{e.help}") }
+        for k in e.notes {
+            let name = files.parts(k.file).1
+            let place: String = if k.file == self.file { String.from("Line") } else { "{name}, line" }
+            whole.push_str("\n{place} {k.from.line + 1}: {k.text}")
+        }
+        let font = Font(size: 13.5)
+        let room = (text.w - 40.0).min(560.0).max(100.0)
+        let need = ui.measure(whole, font, width: room)
+        let (w, h) = (need.x + 24.0, need.y + 18.0)
+        let below = top(e.from.line) + self.row + 4.0
+        let y = if below + h > text.y + text.h { top(e.from.line) - h - 4.0 } else { below }
+        let box = Rect(ui.whole_pixels(m.x.min(text.x + text.w - w - 8.0).max(text.x)), ui.whole_pixels(y), w, h)
+        ui.shadow(box, ui.Black.alpha(0.4), blur: 18.0, radius: 8.0)
+        ui.fill(box, config.side, radius: 8.0)
+        ui.outline(box, config.here, radius: 8.0)
+        ui.draw_text(whole, Point(box.x + 12.0, box.y + 9.0), config.ink, font, width: room)
+    }
+
     is_found(self, from: Spot, to: Spot): bool {
         let i = self.search.at_or_after(from)
         i < self.search.found.len and self.search.found[i] == Found(from, to)
@@ -414,6 +472,20 @@ Pane has {
         // Half a cell more says that the end of the line is selected too.
         let b = if line == to.line { f32(cells.column_of(content, to.at, self.doc.tab)) } else { f32(cells.width(content, self.doc.tab)) + 0.5 }
         if b > f32(a) { ui.fill(Rect(left + f32(a) * cell.x, y, (b - f32(a)) * cell.x, self.row), color) }
+    }
+}
+
+// A wavy line at the bottom of a place
+wave(place: Rect, color: Color) {
+    let (y, step) = (place.y + place.h - 4.0, 3.0)
+    var (x, up) = (place.x, false)
+    let end = (place.x + place.w).min(place.x + 2000.0)
+    while x < end {
+        let to = (x + step).min(end)
+        let (a, b) = if up { (y + 2.0, y) } else { (y, y + 2.0) }
+        ui.line(Point(x, a), Point(to, b), color, width: 1.3)
+        x = to
+        up = not up
     }
 }
 

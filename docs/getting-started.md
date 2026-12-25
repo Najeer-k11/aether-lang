@@ -55,6 +55,7 @@ Hello, world!
 | Command | What it does |
 |---|---|
 | `aetherc check file.ae` | only looks for mistakes |
+| `aetherc check --lines file.ae` | the same for editors, with one line for each mistake |
 | `aetherc run file.ae a b` | runs it, with the arguments `a` and `b` |
 | `aetherc build file.ae -o name` | makes a native program |
 | `aetherc build file.ae --emit-c` | writes the C code instead |

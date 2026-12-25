@@ -219,6 +219,12 @@ Document has {
         self.goal = None
     }
 
+    // The place that is there, if the lines have changed since it was found
+    export nearest(self, s: Spot): Spot {
+        let line = s.line.min(self.lines.len - 1)
+        Spot(line, floor(self.lines[line], if s.line > line { self.lines[line].len } else { s.at }))
+    }
+
     // ---- The cursor
 
     export go(edit self, to: Spot, selecting: bool) {

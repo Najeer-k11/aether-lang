@@ -8,8 +8,11 @@ const USAGE: &str = "\
 usage: aetherc <command> <file.ae | package directory>...
        aetherc run <file.ae | package directory> [arguments]
        aetherc build <file.ae | package directory> [-o <program>] [--emit-c]
+       aetherc check --lines <file.ae | package directory> [--unsaved <file.ae>]
 
-  check    report syntax, type and ownership errors
+  check    report syntax, type and ownership errors; `--lines` is for editors:
+           each error is one line, and `--unsaved` reads the text of one file
+           from the input instead
   run      check a program, then run it
   build    compile a program, with the C compiler in $CC, clang or gcc;
            `--emit-c` writes the C code instead
@@ -29,6 +32,9 @@ fn main() -> ExitCode {
     }
     if command == "build" {
         return build(paths);
+    }
+    if command == "check" && paths[0] == "--lines" {
+        return check_for_editor(&paths[1..]);
     }
     let mut errors = 0;
     let mut files = 0;
@@ -67,10 +73,19 @@ type Sources = Vec<(String, String)>;
 
 /// Module names with their files, and module names with their text.
 fn load(path: &Path) -> std::io::Result<(Files, Sources)> {
+    load_with(path, None)
+}
+
+/// The same, but one file has a text that isn't saved yet.
+fn load_with(path: &Path, unsaved: Option<(&Path, &str)>) -> std::io::Result<(Files, Sources)> {
     let mut files = if path.is_dir() { package(path)? } else { vec![(module_name(path), path.to_path_buf())] };
     let mut sources = Vec::new();
     for (module, file) in &files {
-        sources.push((module.clone(), std::fs::read_to_string(file)?));
+        let text = match unsaved {
+            Some((name, text)) if same_file(name, file) => text.to_string(),
+            _ => std::fs::read_to_string(file)?,
+        };
+        sources.push((module.clone(), text));
     }
     let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
     for (module, file, code) in aetherc::library_for(&borrowed) {
@@ -241,6 +256,55 @@ fn check(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
         report(&files[*i].1, &sources[*i].1, d);
     }
     Ok((files.len(), analysis.errors.len()))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Writes one line for each error, with tabs between its parts: `error`, the
+/// file, the line and byte where it starts and those where it ends, all from
+/// 1, the message and the help. Lines with `note` belong to the error before.
+fn check_for_editor(args: &[String]) -> ExitCode {
+    let (path, name) = match args {
+        [path] => (path, None),
+        [path, option, name] if option == "--unsaved" => (path, Some(name)),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut text = String::new();
+    let read = name.map_or(Ok(0), |_| std::io::Read::read_to_string(&mut std::io::stdin(), &mut text));
+    let unsaved = name.map(|n| (Path::new(n), text.as_str()));
+    let (files, sources) = match read.and_then(|_| load_with(Path::new(path), unsaved)) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("error: {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
+    let analysis = aetherc::analyze(&borrowed);
+    let mut out = String::new();
+    for (i, d) in &analysis.errors {
+        let (file, src) = (files[*i].1.display().to_string(), &sources[*i].1);
+        let mut line = |kind: &str, start: u32, end: u32, message: &str, help: &str| {
+            let place = |offset: u32| {
+                let before = &src.as_bytes()[..(offset as usize).min(src.len())];
+                let start = before.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                format!("{}\t{}", before.iter().filter(|b| **b == b'\n').count() + 1, before.len() - start + 1)
+            };
+            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            out += &format!("{kind}\t{}\t{}\t{}\t{}\t{}\n", clean(&file), place(start), place(end.max(start)), clean(message), clean(help));
+        };
+        line("error", d.start, d.end, &d.message, d.help.as_deref().unwrap_or(""));
+        for n in &d.notes {
+            line("note", n.start, n.end, &n.message, "");
+        }
+    }
+    print!("{out}");
+    if analysis.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn module_name(path: &Path) -> String {

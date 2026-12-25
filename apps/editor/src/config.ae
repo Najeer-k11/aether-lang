@@ -18,6 +18,8 @@ export type Config {
     export autosave: bool
     export sidebar: bool        // it is there at the start
     export tab: usize?          // for new files
+    export compiler: String     // for AETHER, or nothing to look for it
+    export errors: bool         // show what it finds
 
     export paper: Color, export ink: Color, export quiet: Color, export side: Color
     export here: Color          // the line of the cursor
@@ -33,7 +35,7 @@ const Order: [str; 17] = [
 ]
 
 usual(): Config = Config(
-    String.new(), 14.0, 1.6, true, Near, true, 8, true, false, None,
+    String.new(), 14.0, 1.6, true, Near, true, 8, true, false, None, String.new(), true,
     rgb(0x2D353B), rgb(0xD3C6AA), rgb(0x9DA9A0), rgb(0x232A2E), rgb(0x343F44),
     rgb(0x7A8478), rgb(0xA7C080), rgb(0xD3C6AA), rgb(0x543A48), rgb(0x5C5A48), rgb(0x8C7F55),
     rgb(0xE67E80), rgb(0xA7C080),
@@ -93,6 +95,8 @@ set(edit c: Config, name: str, value: str) {
         "lines_around_cursor" -> { if number >= 0.0 { c.room = usize(number.min(100.0)) } }
         "autosave" -> { c.autosave = yes }
         "sidebar" -> { c.sidebar = yes }
+        "aetherc" -> { c.compiler = String.from(value) }
+        "errors" -> { c.errors = yes }
         "tab" -> { if number >= 1.0 and number <= 16.0 { c.tab = Some(usize(number)) } }
         else -> {
             let Some(what) = name.strip_prefix("color.") else { return }

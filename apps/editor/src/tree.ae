@@ -33,7 +33,7 @@ Tree has {
     }
 
     // Draws it. Returns a file that was clicked.
-    export frame(edit self, area: Rect, config: Config, size: f32, shown: str): String? {
+    export frame(edit self, area: Rect, config: Config, size: f32, shown: str, bad: (str) -> bool): String? {
         // Other programs make files too.
         if ui.in_front() and ui.seconds() - self.read_at > 2.0 { self.read() }
         ui.fill(area, config.side)
@@ -68,7 +68,7 @@ Tree has {
                         ui.line(Point(x + 6.0, middle), Point(x + 2.0, middle + 4.0), c, width: 1.4)
                     }
                 }
-                let ink = if here { config.ink } else { config.quiet }
+                let ink = if bad(l.path) { config.alarm } else if here { config.ink } else { config.quiet }
                 pane.draw_line(l.name, Point(ui.whole_pixels(x + 14.0), ui.whole_pixels(y + (row - cell.y) / 2.0)), cell, size, 4, false, 0, 200, usize.MAX, _ => ink)
             }
             if over and i.pressed and under < self.lines.len { chosen = Some(under) }

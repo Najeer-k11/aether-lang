@@ -1,5 +1,5 @@
 // What the code editor does with text. See apps/editor.
-import editor.{cells, document, find, syntax}
+import editor.{cells, document, find, mistakes, syntax}
 import editor.document.{Document, Spot}
 import editor.languages.Book
 
@@ -211,11 +211,36 @@ finding() {
     }
 }
 
+errors() {
+    let written = "error\ta.ae\t3\t5\t3\t9\tone\thelp\nnote\ta.ae\t1\t2\t1\t3\tbecause\t\nerror\ta.ae\t7\t1\t8\t2\ttwo\t\nerror\tb.ae\t2\t1\t2\t2\tthree\t\nnot one\n"
+    var all = mistakes.read(written, false)
+    let tell = (name: str, all: [mistakes.Mistake]) => {
+        var line = String.new()
+        for m in all { line.push_str("{m.file}:{m.from.line}:{m.from.at}-{m.to.line}:{m.to.at} {m.text}/{m.help}/{m.notes.len} ") }
+        print("{name}: {line}")
+    }
+    tell("read", all)
+    var line = String.new()
+    for (file, at, back) in [("a.ae", Spot(0, 0), false), ("a.ae", Spot(2, 4), false), ("a.ae", Spot(6, 0), false), ("b.ae", Spot(9, 0), false), ("a.ae", Spot(0, 0), true), ("b.ae", Spot(0, 0), true), ("c.ae", Spot(0, 0), false)] {
+        line.push_str("{mistakes.next(all, file, at, back):?} ")
+    }
+    print("next: {line}")
+    mistakes.edited(edit all, "a.ae", 5, 2) // two lines more below the line 3
+    tell("two lines more", all)
+    mistakes.edited(edit all, "a.ae", 2, 0)
+    tell("changed there", all)
+    mistakes.edited(edit all, "a.ae", 4, -3) // the lines 4 to 7 became one
+    tell("three lines less", all)
+    let lost = "error\tx.ae\t1\t1\t1\t2\tthere is no module or package named `y`\t\nerror\tx.ae\t2\t1\t2\t2\tunknown name `z`\t\n"
+    print("alone {mistakes.read(lost, true).len}, in a package {mistakes.read(lost, false).len}, nothing {mistakes.read("", true).len}")
+}
+
 main() {
     letters()
     writing()
     moving()
     random()
     finding()
+    errors()
     colors()
 }

@@ -40,7 +40,7 @@ fn app_compiles() {
 fn text() {
     let mut modules = modules();
     // Those that don't need a window
-    let used = ["cells", "document", "find", "languages", "syntax"];
+    let used = ["cells", "document", "find", "languages", "mistakes", "syntax"];
     modules.retain(|(name, _)| used.contains(&&name["editor.".len()..]));
     modules.push(("editor.main".into(), fs::read_to_string(format!("{HERE}/tests/programs/editor.ae")).unwrap()));
     let sources = with_library(&modules);

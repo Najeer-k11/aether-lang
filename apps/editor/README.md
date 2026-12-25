@@ -18,12 +18,13 @@ It needs what every AETHER app with a window needs; see [getting started](../../
 - **Colors** for AETHER, Rust, C, C++, Python, JavaScript, TypeScript, Dart, Go, Java, Kotlin, Swift, shell, Lua, SQL, CSS, shaders, JSON, TOML, YAML, settings, Markdown (also the code in it), HTML and patches.
 - **Tabs**, a **list of files** at the side, and `Ctrl+P` to open a file by a few letters of its name.
 - **Find and replace.** Large letters only matter if you type some.
+- **Errors in AETHER code** appear while you type, about half a second after you stop. What is wrong gets a wavy line and the message stands behind it; the bottom of the window, or the mouse over it, says how to fix it. The whole package is checked, and files with errors are red. This needs the compiler, `aetherc`, which `install.sh` installs too.
 - **Brackets and quotes** close themselves, new lines are indented, and the bracket that belongs to the one at the cursor is marked.
 - **Saving by itself**, one second after you stop typing. It never writes over what another program has changed meanwhile: it asks. Only files with more than 200,000 lines wait for `Ctrl+S`.
 - **Large files.** One with a million lines (72 MB) can be scrolled, searched and changed without waiting.
 - All scripts and emoji, ligatures such as `->`, and input methods.
 
-It doesn't have these yet: several cursors, wrapping of long lines, finding in all files, errors and suggestions while typing, and folding. A row of text in Arabic or Hebrew is drawn right, but the cursor isn't always where the letter is.
+It doesn't have these yet: several cursors, wrapping of long lines, finding in all files, errors for other languages than AETHER, suggestions while typing, and folding. A row of text in Arabic or Hebrew is drawn right, but the cursor isn't always where the letter is.
 
 ## Keys
 
@@ -38,6 +39,7 @@ It doesn't have these yet: several cursors, wrapping of long lines, finding in a
 | `Ctrl+F`, `F3`, `Shift+F3` | find, the next one, the one before |
 | `Ctrl+H` | replace: `Tab` changes the field, `Enter` there replaces one, `Ctrl+Enter` all |
 | `Ctrl+G`, `Ctrl+Shift+\` | go to a line, to the other bracket |
+| `F8`, `Shift+F8` | go to the next error, to the one before |
 | `Ctrl+Z`, `Ctrl+Y` | undo, do it again |
 | `Ctrl+X`, `Ctrl+C`, `Ctrl+V` | cut, copy, paste; without a selection, the whole line |
 | `Ctrl+L`, `Ctrl+Shift+K` | select the line, remove it |
@@ -62,9 +64,12 @@ cursor block              # or line
 lines_around_cursor 8
 autosave yes
 sidebar no
+errors yes                # in AETHER code
 color.background #2D353B
 color.keyword #E67E80
 ```
+
+`aetherc` says where the compiler is, if your shell doesn't find it.
 
 The other colors: `text`, `quiet`, `sidebar`, `line`, `line_number`, `line_number_here`, `cursor`, `selection`, `found`, `found_here`, `error`, `good`, and for code `comment`, `function`, `string`, `escape`, `number`, `constant`, `type`, `builtin`, `property`, `sign`, `heading`, `strong`, `link`, `added`, `removed`.
 
@@ -77,6 +82,7 @@ The other colors: `text`, `quiet`, `sidebar`, `line`, `line_number`, `line_numbe
 | `src/languages.ae`, `src/syntax.ae` | the languages, and the colors for them |
 | `src/pane.ae` | how a file is drawn and scrolled, and the mouse |
 | `src/find.ae` | finding text, and files by a few letters |
+| `src/checker.ae`, `src/mistakes.ae` | running the compiler, and the errors that it finds |
 | `src/files.ae` | reading, writing and listing files |
 | `src/tree.ae` | the files at the side |
 | `src/keys.ae`, `src/config.ae` | the keys and the settings |

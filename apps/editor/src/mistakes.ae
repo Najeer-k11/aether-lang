@@ -1,0 +1,70 @@
+// The mistakes that the compiler has found, and where they are.
+import editor.document.Spot
+
+export type Note { export file: String, export from: Spot, export text: String } can Copy
+
+export type Mistake {
+    export file: String
+    export from: Spot, export to: Spot
+    export text: String, export help: String
+    export notes: Vec[Note]          // other places that explain it
+} can Copy
+
+// What `aetherc check --lines` has written. A file that is checked `alone` may
+// be a part of something that the compiler doesn't know about. Then it only
+// helps to say which import is missing, not everything that follows from it.
+export read(text: str, alone: bool): Vec[Mistake] {
+    var found = Vec[Mistake].new()
+    for line in text.split("\n") {
+        var parts = Vec[String].new()
+        for p in line.split("\t") { parts.push(String.from(p)) }
+        if parts.len != 8 { continue }
+        let number = (i: usize) => (parse[usize](parts[i]) else 1).max(1) - 1
+        let (from, to) = (Spot(number(2), number(3)), Spot(number(4), number(5)))
+        if parts[0] == "error" {
+            found.push(Mistake(copy parts[1], from, to, copy parts[6], copy parts[7], Vec[Note].new()))
+        } else if found.len > 0 { found[found.len - 1].notes.push(Note(copy parts[1], from, copy parts[6])) }
+    }
+    let missing = (m: Mistake) => m.text.contains("there is no module")
+    if not alone or not found.any(m => missing(m)) { return found }
+    var kept = Vec[Mistake].new()
+    for m in found { if missing(m) { kept.push(copy m) } }
+    kept
+}
+
+// The text has changed: the cursor is in `line` now, and there are `by` more
+// lines. Until the next check, the mistakes move with their lines, and those
+// where something was changed are gone.
+export edited(edit all: Vec[Mistake], file: str, line: usize, by: i64) {
+    let (first, last) = if by > 0 { (i64(line) - by, i64(line) - by) } else { (i64(line), i64(line) - by) }
+    var kept = Vec[Mistake].new()
+    for m in all {
+        let n = i64(m.from.line)
+        if m.file != file or n < first { kept.push(copy m) } else if n > last {
+            var m = copy m
+            m.from.line = usize(n + by)
+            m.to.line = usize(i64(m.to.line) + by)
+            kept.push(move m)
+        }
+    }
+    all = move kept
+}
+
+// The next mistake after a place in a file, or the one before it. After the
+// last one comes the first one of the next file.
+export next(all: [Mistake], file: str, at: Spot, back: bool): usize? {
+    if all.is_empty() { return None }
+    let order = (a: str, s: Spot, b: str, t: Spot) => {
+        let files = a.cmp(b)
+        if files != Equal { files } else if s.line != t.line { s.line.cmp(t.line) } else { s.at.cmp(t.at) }
+    }
+    var (best, end): (usize?, usize) = (None, 0)
+    for (i, m) in all.enumerate() {
+        let here = order(m.file, m.from, file, at)
+        let wanted = if back { Less } else { Greater }
+        let nearer = (o: usize) => order(m.file, m.from, all[o].file, all[o].from) == (if back { Greater } else { Less })
+        if here == wanted and (if best is Some(b) { nearer(b) } else { true }) { best = Some(i) }
+        if nearer(end) { end = i }
+    }
+    if best is Some(b) { Some(b) } else { Some(end) }
+}
