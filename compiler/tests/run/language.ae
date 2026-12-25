@@ -843,3 +843,26 @@ main() {
 //> 14
 //> ok
 //> 14
+//// several places get new values at once
+type Size { wide: i32, high: i32, name: String }
+main() {
+    var s = Size(1, 2, String.from("s"))
+    (s.wide, s.high) = (s.high, s.wide)
+    print("{s.wide} {s.high}")
+    var (a, b) = (String.from("a"), String.from("b"))
+    (a, b) = (move b, move a)
+    print("{a} {b}")
+    var list = [1, 2, 3]
+    (list[0], list[2]) = (list[2], list[0])
+    var f: f64 = 1.5
+    (f, (s.name, s.wide)) = (3, (move a, 9))
+    print("{list:?} {f} {s.name} {s.wide}")
+    let turn = (x: i32, y: i32) => (y, x + y)
+    var (x, y) = (0, 1)
+    for _ in 0..<10 { (x, y) = turn(x, y) }
+    print("{x}")
+}
+//> 2 1
+//> b a
+//> [3, 2, 1] 3 b 9
+//> 55

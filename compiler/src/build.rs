@@ -1901,6 +1901,10 @@ impl<'a, 'p> Builder<'a, 'p> {
         }
         let v = self.own(value, ty, false);
         self.settle(v);
+        if let ExprKind::Tuple(parts) = &place.kind {
+            self.assign_parts(e, parts, Place::of(v));
+            return;
+        }
         let p = self.assigned(place);
         self.must_be_writable(&p, place.span);
         let op = Op::Use { from: self.decl(v).ty, to: ty };
@@ -1909,6 +1913,27 @@ impl<'a, 'p> Builder<'a, 'p> {
             self.f().closures.remove(&p.local);
         }
         self.emit(StmtKind::Assign(p, Rvalue::Make { from: vec![from], region: None, op }), e.span);
+    }
+
+    /// `(a, b) = (b, a)`: the new value is complete before the first part of it
+    /// is stored.
+    fn assign_parts(&mut self, e: &Expr, parts: &[Expr], from: Place) {
+        for (i, part) in parts.iter().enumerate() {
+            let mut from = from.clone();
+            from.proj.push(Proj::Field(i as u32));
+            if let ExprKind::Tuple(inner) = &part.kind {
+                self.assign_parts(e, inner, from);
+                continue;
+            }
+            let ty = self.ty(part);
+            let p = self.assigned(part);
+            self.must_be_writable(&p, part.span);
+            if p.proj.is_empty() {
+                self.f().closures.remove(&p.local);
+            }
+            let from = vec![if self.cx.trivial(ty) { Operand::Copy(from) } else { Operand::Move(from) }];
+            self.emit(StmtKind::Assign(p, Rvalue::Make { from, region: None, op: Op::Use { from: ty, to: ty } }), e.span);
+        }
     }
 
     fn assigned(&mut self, e: &Expr) -> Place {

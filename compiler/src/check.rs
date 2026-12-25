@@ -1974,6 +1974,9 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     fn must_be_mutable(&mut self, e: &Expr) {
+        if let ExprKind::Tuple(parts) = &e.kind {
+            return parts.iter().for_each(|p| self.must_be_mutable(p));
+        }
         let place = self.place(e);
         self.report_fixed(place, e.span);
     }
