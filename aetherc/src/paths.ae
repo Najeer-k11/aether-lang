@@ -1,0 +1,596 @@
+// Checks names and paths: what `a.b.c` stands for, and fields and elements.
+import aetherc.ast
+import aetherc.ast.{ExprId, List, Name, Span, TypeKind, TypeRef}
+import aetherc.check.{Checker, Need, Want, plural}
+import aetherc.facts.{Global, ParamFact}
+import aetherc.names.Sym
+import aetherc.program.{Def, FnInfo, say}
+import aetherc.types.{AbilityId, Bound, ConstId, FnId, NeverTy, NoTy, ParamId, Passed, StrTy, Subst, Ty, TyKind, TypeId, UsizeTy, pair_up}
+
+// A name or path that isn't a plain value
+export type Found =
+    | Space(Def)
+    | TypeFound(Ty)
+    | GenericFound(TypeId)       // without its arguments
+    | FnFound(FnId, Subst, Vec[Ty])
+    | ConstFound(ConstId)
+    | ValueFound(Ty, Global)
+    | VariantFound(Ty, u32)
+    | Failed                     // it has been reported
+
+no_args(f: FnId, move map: Subst): Found = FnFound(f, move map, Vec[Ty].new())
+
+Checker has {
+    // A variant of the type that is expected here
+    expected_variant(edit self, name: Sym, want: Want): (Ty, u32)? {
+        let Like(t) = want else { return None }
+        var t = self.p.shallow(t)
+        if self.p.kind(t) is Fallible(of, _) { t = self.p.shallow(of) }
+        for m in self.p.error_members(t) {
+            let m = self.pointee(m)
+            if self.p.kind(m) is Adt(id, _) and self.p.shape(id) is Variants(l) and self.variant_at(l, name) is Some(i) {
+                return Some((m, i))
+            }
+        }
+        None
+    }
+
+    // A type with arguments that have to be found out
+    export fresh_type(edit self, id: TypeId, span: Span): Ty {
+        let map = self.p.instantiate(self.p.adts[id.at()].env.params, span)
+        var args = Vec[Ty].new()
+        for (_, t) in map.pairs { args.push(t) }
+        for (p, t) in map.pairs { self.need_bounds(p, t, map, span) }
+        self.p.apply(self.module(), id, args, span)
+    }
+
+    need_bounds(edit self, p: ParamId, t: Ty, map: Subst, span: Span) {
+        for i in self.p.params[p.at()].bounds.indices() {
+            let b = self.p.bounds[i]
+            let args = self.p.subst_list(b.args, map)
+            self.work.needs.push(Need(t, Bound(b.id, args), span))
+        }
+    }
+
+    def_found(edit self, def: Def): Found = when def {
+        Namespace(_) | ModuleDef(_) | AbilityDef(_) -> Space(def)
+        TypeDef(id) if self.p.adts[id.at()].env.params.count == 0 -> TypeFound(self.p.apply(self.module(), id, [], Span(0, 0)))
+        TypeDef(id) -> GenericFound(id)
+        FnDef(f) -> no_args(f, Subst.new())
+        ConstDef(c) -> ConstFound(c)
+        Builtin(t) -> TypeFound(t)
+    }
+
+    // What names, members of modules, types and their functions stand for;
+    // `None` for an ordinary value
+    export resolve(edit self, e: ExprId, want: Want): Found? {
+        let at = self.expr_at(e)
+        when at.kind {
+            Named(name) -> self.resolve_name(at.span, name, want)
+            FieldOf(base, name, false) -> {
+                let Some(found) = self.resolve(base, Nothing) else { return None }
+                when found {
+                    Space(def) -> Some(self.member_of(def, name))
+                    TypeFound(t) -> Some(self.associated(t, name))
+                    GenericFound(id) -> {
+                        let t = self.fresh_type(id, self.span(base))
+                        Some(self.associated(t, name))
+                    }
+                    Failed -> Some(Failed)
+                    // A field or method of a value
+                    _ -> None
+                }
+            }
+            Index(base, args) -> {
+                let Some(found) = self.resolve(base, Nothing) else { return None }
+                when found {
+                    GenericFound(id) -> {
+                        let args = self.type_arguments(args)
+                        Some(TypeFound(self.p.apply(self.module(), id, args, at.span)))
+                    }
+                    FnFound(f, map, _) -> {
+                        let args = self.type_arguments(args)
+                        Some(FnFound(f, copy map, move args))
+                    }
+                    TypeFound(t) -> {
+                        let shown = self.p.shown(t)
+                        self.error(at.span, "`{shown}` takes no type arguments")
+                        Some(Failed)
+                    }
+                    Failed -> Some(Failed)
+                    _ -> None
+                }
+            }
+            _ -> None
+        }
+    }
+
+    resolve_name(edit self, span: Span, name: Sym, want: Want): Found? {
+        if self.local(name).is_some() { return None }
+        if self.expected_variant(name, want) is Some((t, i)) { return Some(VariantFound(t, i)) }
+        let env = self.p.i.env
+        if self.text(name) == "Self" and env.self_ty is Some(t) { return Some(TypeFound(t)) }
+        if self.p.param_named(env, name) is Some(p) {
+            return Some(if self.p.params[p.at()].kind is ValueParam(t) { ValueFound(t, ParamUse(p)) } else { TypeFound(self.p.types.make(Param(p))) })
+        }
+        if self.p.builtin_type(name) is Some(t) { return Some(TypeFound(t)) }
+
+        // The variants of the module come before the names of the prelude.
+        let m = env.module.at()
+        let own = self.p.modules[m].variants.contains(name)
+        let explicit = self.p.modules[m].names.contains(name) or self.p.modules[m].imports.contains(name)
+        let home = if own { m } else { self.p.library("core.prelude").at() }
+        let variants = if self.p.modules[home].variants.get(name) is Some(all) { copy all } else { Vec[(TypeId, u32)].new() }
+        let def = if explicit or not own { self.p.lookup(env.module, name) } else { None }
+        // A record and a variant can have the same name. Then the type is
+        // meant, unless it can't be built itself.
+        if def is Some(d) {
+            var is_choice = false
+            if d is TypeDef(id) and self.p.shape(id) is Variants(_) { is_choice = true }
+            if variants.is_empty() or not is_choice { return Some(self.def_found(d)) }
+        }
+        if variants.is_empty() {
+            var known = Vec[Sym].new()
+            for l in self.work.locals { known.push(l.name) }
+            var help = self.suggest(name, known)
+            if help.is_empty() { help = self.p.suggest_name(env.module, name) }
+            self.error_help(span, "unknown name `{self.text(name)}`", move help)
+            return Some(Failed)
+        }
+        let (id, i) = variants[0]
+        if variants.len == 1 { return Some(VariantFound(self.fresh_type(id, span), i)) }
+        let help: String = "say which one, as in `{self.text(self.p.adts[id.at()].name)}.{self.text(name)}`"
+        self.error_help(span, "several types have a variant `{self.text(name)}`", move help)
+        Some(Failed)
+    }
+
+    // `module.name`
+    member_of(edit self, def: Def, name: Name): Found {
+        if self.p.member(self.module(), def, name.text) is Some(d) { return self.def_found(d) }
+        var known = Vec[Sym].new()
+        if def is ModuleDef(m) { for n in self.p.modules[m.at()].names.keys() { known.push(n) } }
+        let help = self.suggest(name.text, known)
+        self.error_help(name.span, "there is no public item named `{self.text(name.text)}` here", move help)
+        Failed
+    }
+
+    // `T.name`
+    associated(edit self, t: Ty, name: Name): Found {
+        let t = self.p.shallow(t)
+        if t == NoTy { return Failed }
+        let kind = self.p.kind(t)
+        if kind is Adt(id, _) and self.p.shape(id) is Variants(l) and self.variant_at(l, name.text) is Some(i) { return VariantFound(t, i) }
+        if self.p.function_of(t, name.text, false) is Some((f, map)) { return no_args(f, copy map) }
+        let is_max = self.text(name.text) == "MAX"
+        let is_number = when kind { Int(_) | Float(_) -> true, _ -> false }
+        if is_number and (is_max or self.text(name.text) == "MIN") { return ValueFound(t, LimitUse(is_max)) }
+
+        let count = if self.p.method_consts.get(name.text) is Some(all) { all.len } else { 0 }
+        for k in 0..<count {
+            let (i, c) = self.p.method_consts[name.text][k]
+            let (pattern, params) = (self.p.impls[i.at()].ty, self.p.impls[i.at()].env.params)
+            let ty = self.const_type(c)
+            let map = self.p.instantiate(params, Span(0, 0))
+            let pattern = self.p.types.subst(pattern, map)
+            if self.p.unify(pattern, t) and self.p.bounds_hold(params, map) {
+                let types = self.facts[self.module().at()].add_type_args(map)
+                return ValueFound(self.p.types.subst(ty, map), ConstUse(c, types))
+            }
+        }
+        for k in 0..<self.p.abilities.len {
+            let Some(ty) = self.p.abilities[k].consts.get(name.text) else { continue }
+            let a = AbilityId(u32(k))
+            if self.p.ability_arguments(t, a) is Some(found) {
+                var map = copy found
+                map.set(self.p.abilities[k].self_param, t)
+                return ValueFound(self.p.types.subst(ty, map), AbilityConstUse(a, name.text, t))
+            }
+        }
+        self.nothing_named(t, name)
+        Failed
+    }
+
+    nothing_named(edit self, t: Ty, name: Name) {
+        let shown = self.p.shown(t)
+        let kind = self.p.kind(t)
+        if self.text(name.text) == "info" and kind is Param(_) {
+            self.error(name.span, say("compile-time reflection (`T.info`) isn't supported yet"))
+            return
+        }
+        var known = Vec[Sym].new()
+        for n in self.p.methods.keys() { known.push(n) }
+        if kind is Adt(id, _) and self.p.shape(id) is Variants(l) { for v in self.p.variants[l.indices()] { known.push(v.name) } }
+        let help = self.suggest(name.text, known)
+        self.error_help(name.span, "`{shown}` has nothing named `{self.text(name.text)}`", move help)
+    }
+
+    // ---- Types that are written like values ----
+
+    export type_arguments(edit self, l: List): Vec[Ty] {
+        var found = Vec[Ty].new()
+        for i in l.indices() { found.push(self.type_argument(self.ast().index_args[i])) }
+        found
+    }
+
+    type_argument(edit self, a: ast.IndexArg): Ty = when a {
+        ByType(t) -> self.written_type(t)
+        ByExpr(e) -> if self.as_type(e) is Some(t) { self.written_type(t) } else {
+            self.error(self.span(e), say("expected a type here"))
+            NoTy
+        }
+    }
+
+    add_type(edit self, kind: TypeKind, span: Span): TypeRef {
+        let m = self.module().at()
+        self.p.modules[m].ast.types.push(ast.TypeExpr(kind, span))
+        u32(self.p.modules[m].ast.types.len - 1)
+    }
+
+    add_ids(edit self, ids: [u32]): List = ast.append(edit self.p.modules[self.p.i.env.module.at()].ast.ids, ids)
+
+    // Reads an expression in `name[...]` as the type that it may stand for.
+    as_type(edit self, e: ExprId): TypeRef? {
+        if self.type_from(e) is Some(t) { return Some(t) }
+        // `Ring[u8, 256]`
+        let at = self.expr_at(e)
+        when at.kind {
+            Int(_, _) | Binary(_, _, _) | Bool(_) | Block(_) -> Some(self.add_type(Value(e), at.span))
+            _ -> None
+        }
+    }
+
+    type_from(edit self, e: ExprId): TypeRef? {
+        let at = self.expr_at(e)
+        let kind: TypeKind = when at.kind {
+            Named(n) -> {
+                let m = self.module().at()
+                Path(ast.append(edit self.p.modules[m].ast.names, [Name(n, at.span)]), ast.Empty)
+            }
+            FieldOf(base, name, false) -> {
+                let Some(t) = self.type_from(base) else { return None }
+                let Path(path, args) = self.ast().types[usize(t)].kind else { return None }
+                if args.count > 0 { return None }
+                var names = Vec[Name].from(self.ast().names[path.indices()])
+                names.push(name)
+                let m = self.module().at()
+                Path(ast.append(edit self.p.modules[m].ast.names, names), args)
+            }
+            Index(base, l) -> {
+                let Some(t) = self.type_from(base) else { return None }
+                let Path(path, old) = self.ast().types[usize(t)].kind else { return None }
+                if old.count > 0 { return None }
+                var args = Vec[u32].new()
+                for i in l.indices() {
+                    let arg = when self.ast().index_args[i] { ByType(t) -> Some(t), ByExpr(e) -> self.as_type(e) }
+                    let Some(t) = arg else { return None }
+                    args.push(t)
+                }
+                Path(path, self.add_ids(args))
+            }
+            Unary(Alloc, a) -> {
+                let Some(t) = self.type_from(a) else { return None }
+                RegionPtr(t)
+            }
+            Unary(Deref, a) -> {
+                let Some(t) = self.type_from(a) else { return None }
+                RawPtr(false, t)
+            }
+            TupleOf(l) -> {
+                var parts = Vec[u32].new()
+                for k in l.indices() {
+                    let Some(t) = self.type_from(self.ast().ids[k]) else { return None }
+                    parts.push(t)
+                }
+                Tuple(self.add_ids(parts))
+            }
+            ArrayOf(l) if l.count == 1 -> {
+                let Some(t) = self.type_from(self.ast().ids[usize(l.from)]) else { return None }
+                Slice(t)
+            }
+            ArrayRepeat(of, count) -> {
+                let Some(t) = self.type_from(of) else { return None }
+                Array(t, count)
+            }
+            _ -> { return None }
+        }
+        Some(self.add_type(kind, at.span))
+    }
+
+    // ---- Values ----
+
+    resolve_to(edit self, e: ExprId, g: Global) {
+        self.facts[self.module().at()].resolved.insert(e, g)
+        self.work.resolved.push(e)
+    }
+
+    export path_or_value(edit self, e: ExprId, want: Want): Ty {
+        let at = self.expr_at(e)
+        let m = self.module().at()
+        let Some(found) = self.resolve(e, want) else {
+            return when at.kind {
+                Named(name) -> if self.local(name) is Some(l) { l.ty } else { NoTy }
+                FieldOf(base, name, optional) -> {
+                    let t = self.check(base, Nothing)
+                    self.field(t, base, name, optional)
+                }
+                Index(base, args) -> self.index(e, at.span, base, args)
+                _ -> NoTy
+            }
+        }
+        self.facts[m].globals[usize(e)] = true
+        when found {
+            Failed -> NoTy
+            ConstFound(c) -> {
+                self.facts[m].statics[usize(e)] = true
+                self.resolve_to(e, ConstUse(c, ast.Empty))
+                if self.p.const_decl(c).is_mutable { self.needs_trust(at.span, "using a `static var`") }
+                self.const_type(c)
+            }
+            ValueFound(t, g) -> {
+                self.facts[m].statics[usize(e)] = true
+                self.resolve_to(e, g)
+                t
+            }
+            VariantFound(t, i) -> {
+                self.resolve_to(e, VariantUse(i))
+                let fields = self.variant_fields(t, i)
+                self.prefer(t, want)
+                if not fields.is_empty() {
+                    var names = String.new()
+                    for (k, f) in fields.enumerate() {
+                        if k > 0 { names.push_str(", ") }
+                        names.push_str(self.text(f.name))
+                    }
+                    self.error(at.span, "this variant needs its fields: `({names})`")
+                }
+                t
+            }
+            FnFound(f, map, explicit) -> {
+                self.facts[m].functions.insert(e, f)
+                self.function_value(f, copy map, explicit, e, at.span)
+            }
+            TypeFound(_) | GenericFound(_) -> {
+                self.error(at.span, say("this is a type, but a value is needed here"))
+                NoTy
+            }
+            Space(def) -> {
+                let what = if def is AbilityDef(_) { "an ability" } else { "a module" }
+                self.error(at.span, "this is {what}, but a value is needed here")
+                NoTy
+            }
+        }
+    }
+
+    // `x.subscript(i)` isn't a way to write `x[i]`.
+    export not_by_name(edit self, f: FnId, span: Span) {
+        if self.p.fn_decl(f).is_subscript { self.error_help(span, say("a `subscript` can't be called by its name"), say("write `x[...]`")) }
+    }
+
+    // A function that is used as a value
+    function_value(edit self, f: FnId, move map: Subst, explicit: [Ty], e: ExprId, span: Span): Ty {
+        var map = move map
+        let info = self.p.fns[f.at()]
+        self.not_by_name(f, span)
+        if info.uses_trust {
+            // Whoever calls it later doesn't know that it is unsafe.
+            let what: String = "using `{self.text(info.name)}` as a value"
+            self.needs_trust(span, what)
+        }
+        self.generic_arguments(info, edit map, explicit, span)
+        let types = self.facts[self.module().at()].add_type_args(map)
+        self.resolve_to(e, FnUse(f, types))
+        let (ret, errors) = self.result_of(f)
+        var params = Vec[Passed].new()
+        if info.self_convention is Some(c) and info.env.self_ty is Some(t) { params.push(Passed(c, t)) }
+        for p in self.p.param_sigs[info.params.indices()] { params.push(Passed(p.convention, p.ty)) }
+        let ret = if errors == NeverTy { ret } else { self.p.types.make(Fallible(ret, errors)) }
+        let l = self.p.types.params.add(params)
+        let ty = self.p.types.make(Function(l, ret))
+        self.p.types.subst(ty, map)
+    }
+
+    // Gives a value to each type parameter of a function.
+    export generic_arguments(edit self, info: FnInfo, edit map: Subst, explicit: [Ty], span: Span) {
+        let all = info.generics
+        let is_own = (i: usize) => i >= usize(all.from + info.outer)
+        var count = 0usize
+        for i in all.indices() { if is_own(i) and not self.is_effect(i) { count += 1 } }
+        if explicit.len > count {
+            self.error(span, "`{self.text(info.name)}` takes {plural(count, "type argument")}, found {explicit.len}")
+        }
+        var k = 0usize
+        for i in all.indices() {
+            if not is_own(i) or self.is_effect(i) { continue }
+            let t = if k < explicit.len { explicit[k] } else { self.p.fresh(Anything, span) }
+            map.set(self.p.param_ids[i], t)
+            k += 1
+        }
+        for i in all.indices() {
+            let p = self.p.param_ids[i]
+            if self.is_effect(i) {
+                map.set(p, NoTy)
+                continue
+            }
+            if map.get(p).is_none() { map.set(p, NoTy) }
+            // Those of the block around it are true already.
+            if is_own(i) { self.need_bounds(p, map.get(p) else NoTy, map, span) }
+        }
+    }
+
+    is_effect(self, i: usize): bool = self.p.params[self.p.param_ids[i].at()].kind == EffectParam
+
+    // ---- Fields and elements ----
+
+    export open_type(edit self, t: Ty): bool = if self.p.kind(t) is Infer(v) and self.p.i.vars[usize(v)].kind == Anything { true } else { false }
+
+    export must_be_known(edit self, span: Span) {
+        self.error_help(span, say("the type of this must be known here"), say("write it, as in `(x: T) => ...`"))
+    }
+
+    field(edit self, t: Ty, base: ExprId, name: Name, optional: bool): Ty {
+        let base_span = self.span(base)
+        self.handled(t, base_span)
+        if optional {
+            let Some(inner) = self.p.in_option(t) else {
+                if self.p.shallow(t) != NoTy { self.error(base_span, say("`?.` needs an optional value on its left")) }
+                return NoTy
+            }
+            let t = self.field(inner, base, name, false)
+            return if self.p.in_option(t).is_some() { t } else { self.p.option_of(t) }
+        }
+        var hidden = false
+        for step in self.p.steps(t) {
+            if step.ty == NoTy { return NoTy }
+            if self.open_type(step.ty) {
+                self.must_be_known(base_span)
+                return NoTy
+            }
+            let (found, is_private) = self.field_in(step.ty, name.text)
+            if is_private { hidden = true }
+            let Some(t) = found else { continue }
+            if step.raw { self.needs_trust(name.span, "reading through a raw pointer") }
+            return t
+        }
+        self.no_field(t, name, hidden)
+        NoTy
+    }
+
+    // A field of exactly this type, and whether there is one that can't be
+    // used here
+    field_in(edit self, t: Ty, name: Sym): (Ty?, bool) {
+        when self.p.kind(t) {
+            // `5.s`, `200.ms`
+            Int(_) | Infer(_) -> when self.text(name) {
+                "s" | "ms" | "us" | "ns" -> (Some(self.p.std_type("std.time", "Duration", [])), false)
+                _ -> (None, false)
+            }
+            Slice(_) | Array(_, _) | Str -> (if self.text(name) == "len" { Some(UsizeTy) } else { None }, false)
+            Tuple(l) -> {
+                let i = number(self.text(name)) else usize.MAX
+                (if i < usize(l.count) { Some(self.p.types_in(l)[i]) } else { None }, false)
+            }
+            Adt(id, args) -> {
+                let Record(l) = self.p.shape(id) else { return (None, false) }
+                let env = self.p.adts[id.at()].env
+                for i in l.indices() {
+                    let f = self.p.fields[i]
+                    if f.name != name { continue }
+                    if env.module != self.module() and not f.exported { return (None, true) }
+                    let map = pair_up(self.p.params_in(env.params), self.p.types_in(args))
+                    return (Some(self.p.types.subst(f.ty, map)), false)
+                }
+                (None, false)
+            }
+            _ -> (None, false)
+        }
+    }
+
+    no_field(edit self, t: Ty, name: Name, hidden: bool) {
+        let shown = self.p.shown(t)
+        if hidden { return self.error(name.span, "the field `{self.text(name.text)}` of `{shown}` is private") }
+        if self.p.find_method(t, name.text).is_some() {
+            let help: String = "call it: `.{self.text(name.text)}(...)`"
+            return self.error_help(name.span, "`{self.text(name.text)}` is a method", move help)
+        }
+        var help = String.new()
+        if self.p.in_option(t) is Some(of) {
+            let of = self.p.shown(of)
+            help = "the value may be `None`; use `?.{self.text(name.text)}` or take the `{of}` out first"
+        } else {
+            var known = Vec[Sym].new()
+            for step in self.p.steps(t) {
+                if self.p.kind(step.ty) is Adt(id, _) and self.p.shape(id) is Record(l) {
+                    for f in self.p.fields[l.indices()] { known.push(f.name) }
+                }
+            }
+            help = self.suggest(name.text, known)
+        }
+        self.error_help(name.span, "`{shown}` has no field `{self.text(name.text)}`", move help)
+    }
+
+    index(edit self, e: ExprId, span: Span, base: ExprId, args: List): Ty {
+        let t = self.check_value(base, Nothing)
+        var values = Vec[ExprId].new()
+        for i in args.indices() {
+            when self.ast().index_args[i] {
+                ByExpr(v) -> values.push(v)
+                ByType(t) -> {
+                    self.error(self.ast().types[usize(t)].span, say("expected an index, found a type"))
+                    return NoTy
+                }
+            }
+        }
+        for step in self.p.steps(t) {
+            if step.ty == NoTy { return NoTy }
+            let elem = self.p.element(step.ty)
+            if elem.is_some() or step.ty == StrTy {
+                if values.len != 1 {
+                    self.error(span, say("exactly one index is needed here"))
+                    return NoTy
+                }
+                if step.raw { self.needs_trust(span, "reading through a raw pointer") }
+                return self.element_at(span, elem, values[0])
+            }
+            let name = self.p.names.add("subscript")
+            if self.p.function_of(step.ty, name, true) is Some((f, map)) { return self.by_subscript(e, span, step.ty, f, map, values) }
+        }
+        let shown = self.p.shown(t)
+        self.error(span, "a value of type `{shown}` can't be indexed")
+        NoTy
+    }
+
+    // An element, or several of them; text has no elements
+    element_at(edit self, span: Span, elem: Ty?, at: ExprId): Ty {
+        let is_range = if self.expr_at(at).kind is Range(_, _, _) { true } else { false }
+        if is_range {
+            let range = self.p.std_type("core.prelude", "Range", [UsizeTy])
+            self.check_to(at, range, false)
+            return if elem is Some(e) { self.p.types.make(Slice(e)) } else { StrTy }
+        }
+        let found = self.check(at, Like(UsizeTy))
+        if self.p.is_known(found, RangeType).is_some() { return if elem is Some(e) { self.p.types.make(Slice(e)) } else { StrTy } }
+        let Some(elem) = elem else {
+            self.error_help(
+                span, say("text can't be indexed by one position"), say("use a range such as `s[0..<1]`, or `.chars()`")
+            )
+            return NoTy
+        }
+        if not self.p.converts(found, UsizeTy, false) {
+            let shown = self.p.shown(found)
+            self.error_help(self.span(at), "an index must be a `usize`, found `{shown}`", say("convert it with `usize(...)`"))
+        }
+        elem
+    }
+
+    // `x[i]` for a type that says itself what this means
+    by_subscript(edit self, e: ExprId, span: Span, t: Ty, f: FnId, map: Subst, values: [ExprId]): Ty {
+        let info = self.p.fns[f.at()]
+        if usize(info.params.count) != values.len {
+            self.error(span, "this needs {plural(usize(info.params.count), "index")}, found {values.len}")
+            return NoTy
+        }
+        var params = Vec[ParamFact].from([ParamFact(Read, t, t)])
+        var slots = Vec[u32?].new()
+        for (i, k) in info.params.indices().enumerate() {
+            let p = self.p.param_sigs[k]
+            let ty = self.p.types.subst(p.ty, map)
+            self.check_to(values[i], ty, true)
+            params.push(ParamFact(p.convention, ty, p.ty))
+            slots.push(Some(u32(i + 1)))
+        }
+        let types = self.facts[self.module().at()].add_type_args(map)
+        self.keep_call(e, CallsFn(f), params, true, slots, types, None)
+        self.p.types.subst(info.ret else NoTy, map)
+    }
+}
+
+// The number of a field, as in `pair.0`
+export number(text: str): usize? {
+    if text.is_empty() or text.len > 9 { return None }
+    var n = 0usize
+    for b in text.bytes() {
+        if b < b'0' or b > b'9' { return None }
+        n = n * 10 + usize(b - b'0')
+    }
+    Some(n)
+}

@@ -14,6 +14,7 @@ use crate::build::{Builder, Cx};
 use crate::facts::*;
 use crate::mir::{Body, Stmt, *};
 use crate::program::*;
+use crate::syntax::Diagnostic;
 use crate::types::*;
 
 type Origins = Rc<BTreeSet<Origin>>;
@@ -64,7 +65,16 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
         let mut cx = Cx::new(p, env, facts.clone(), &summaries);
         let body = Builder::new(&mut cx).function(&sig, &decl, result, fails, end);
         let mut summary = analyze(&mut cx, &body);
-        let (used, found) = (cx.used, cx.errors);
+        let (used, mut found) = (cx.used, cx.errors);
+        if decl.subscript && !always_yields(&body) {
+            found.push(Diagnostic {
+                start: decl.name.span.start,
+                end: decl.name.span.end,
+                message: "not every way through this `subscript` comes to a `yield`".into(),
+                help: Some("`yield` the place that `x[...]` stands for, or call `panic` if there is none".into()),
+                notes: Vec::new(),
+            });
+        }
         errors.insert(f, found);
         for g in used {
             callers.entry(g).or_default().insert(f);
@@ -135,6 +145,27 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
             }
         }
     }
+}
+
+/// Whether a `subscript` can't end without giving a place
+fn always_yields(body: &Body) -> bool {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut waiting = vec![0];
+    while let Some(b) = waiting.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        let block = &body.blocks[b];
+        // What follows a `yield` doesn't run.
+        if block.stmts.iter().any(|s| matches!(s.kind, StmtKind::Run(Run::Yield(_)))) {
+            continue;
+        }
+        if block.returns {
+            return false;
+        }
+        waiting.extend(&block.next);
+    }
+    true
 }
 
 /// Compares what a function returns with what its signature, or the ability

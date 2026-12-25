@@ -1,7 +1,9 @@
 // Takes a program through all steps that find out about it.
 import core.mem
 import std.{fs, io}
-import aetherc.{library, parser, program}
+import aetherc.{check, library, parser, program}
+import aetherc.check.{Checked, LocalInfo}
+import aetherc.facts.Facts
 import aetherc.library.{File, NoName}
 import aetherc.parser.Parsed
 import aetherc.program.Program
@@ -19,6 +21,8 @@ export type Analysis {
     export program: Program
     export modules: Vec[ModId]           // of the files, in the same order
     export mistakes: Vec[Mistake]
+    export facts: Vec[Facts]             // by module, once the types are checked
+    export locals: Vec[LocalInfo]
 }
 
 export type NoLibrary { export folder: String } can Debug
@@ -52,7 +56,7 @@ read_library(folder: str, module: str): Parsed ! NoLibrary {
 
 // Reads a program and finds out what all its declarations mean.
 export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
-    var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new())
+    var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new(), Vec[Facts].new(), Vec[LocalInfo].new())
     for f in try files(path) {
         let text = try fs.read_text(f.path)
         a.sources.push(Source(copy f, parser.parse(move text)))
@@ -84,6 +88,16 @@ export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
     a
 }
 
+// Also checks the types in all bodies, if everything could be read.
+export with_types(move a: Analysis): Analysis {
+    if a.modules.is_empty() { return a }
+    let Analysis(sources, program, modules, _, _, _) = move a
+    let Checked(program, facts, locals) = check.check(move program, modules)
+    var a = Analysis(move sources, move program, move modules, Vec[Mistake].new(), move facts, move locals)
+    a.sort_mistakes()
+    a
+}
+
 Analysis has {
     // Hands the tree of a file over to the program.
     add(edit self, i: usize) {
@@ -92,13 +106,15 @@ Analysis has {
         self.modules.push(self.program.add_module(self.sources[i].file.module, self.sources[i].parsed.src, move tree, false))
     }
 
+    // The file of a module. One of the library is in none.
+    export file_of(self, m: ModId): usize? {
+        for (i, own) in self.modules.enumerate() { if own == m { return Some(i) } }
+        None
+    }
+
     sort_mistakes(edit self) {
-        for (m, e) in self.program.errors {
-            // A module of the library can only be wrong if its interface is.
-            var file = 0usize
-            for (i, own) in self.modules.enumerate() { if own == m { file = i } }
-            self.mistakes.push(Mistake(file, copy e))
-        }
+        // A module of the library can only be wrong if its interface is.
+        for (m, e) in self.program.errors { self.mistakes.push(Mistake(self.file_of(m) else 0, copy e)) }
         self.mistakes.sort_by((x, y) => (x.file, x.what.start).cmp((y.file, y.what.start)))
     }
 }

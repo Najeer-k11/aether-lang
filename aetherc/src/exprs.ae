@@ -1,0 +1,776 @@
+// Checks expressions: what they are, what operators do, and what can be
+// changed.
+import aetherc.ast
+import aetherc.ast.{BinaryOp, Code, ExprId, ExprKind, List, Name, Span}
+import aetherc.check.{Checker, Literal, Loop, Want, frame, is_number, plural}
+import aetherc.facts.EachFact
+import aetherc.names.Sym
+import aetherc.program.say
+import aetherc.types.{BoolTy, CharTy, NeverTy, NoTy, Passed, StrTy, Ty, TyKind, U8Ty, UnitTy, UsizeTy}
+
+// What an expression stands for where something is changed: nothing that is
+// stored, something that can change, or something that can't, with the reason
+// and a help text
+export type Spot = Temporary | Changeable | Fixed(String, String)
+
+Checker has {
+    // A condition. The names that `is` gives stay in this scope.
+    export condition(edit self, e: ExprId) {
+        when self.expr_at(e).kind {
+            Binary(And, a, b) -> {
+                self.condition(a)
+                self.condition(b)
+            }
+            Binary(Or, a, b) -> {
+                self.condition_alone(a)
+                self.condition_alone(b)
+            }
+            Unary(Not, a) -> self.condition_alone(a)
+            Is(value, pattern) -> {
+                let t = self.check(value, Nothing)
+                self.handled(t, self.span(value))
+                self.pattern(pattern, t, false)
+            }
+            _ -> { return self.check_to(e, BoolTy, true) }
+        }
+        self.set_type(e, BoolTy)
+    }
+
+    condition_alone(edit self, e: ExprId) {
+        self.open_scope()
+        self.condition(e)
+        self.close_scope()
+    }
+
+    // The type to aim for, if it is known
+    export hint(edit self, want: Want): Ty? {
+        let Like(t) = want else { return None }
+        let t = self.p.shallow(t)
+        when self.p.kind(t) {
+            Infer(_) | Unknown -> None
+            Fallible(of, _) -> Some(self.p.shallow(of))
+            _ -> Some(t)
+        }
+    }
+
+    // The kind of the type to aim for; `Unknown` if there is none
+    hint_kind(edit self, want: Want): TyKind = if self.hint(want) is Some(t) { self.p.kind(t) } else { Unknown }
+
+    // Checks a value that has to be there: its errors are dealt with.
+    export check_value(edit self, e: ExprId, want: Want): Ty {
+        let t = self.check(e, want)
+        self.handled(t, self.span(e))
+        t
+    }
+
+    ids(self, l: List): Vec[u32] = Vec[u32].from(self.ast().ids[l.indices()])
+
+    export expr(edit self, e: ExprId, want: Want): Ty {
+        let at = self.expr_at(e)
+        when at.kind {
+            BadExpr -> NoTy
+            Int(n, suffix) -> {
+                var ty = NoTy
+                if suffix is Some(s) { ty = self.p.builtin_type(s) else NoTy } else {
+                    let hint = self.hint(want) else NoTy
+                    ty = if self.p.kind(hint) is Refined(_, _, _) { hint } else { self.p.fresh(Whole, at.span) }
+                }
+                let value = self.ast().ints[usize(n)]
+                self.work.literals.push(Literal(at.span, value, false, ty))
+                ty
+            }
+            Float(_, Some(s)) -> self.p.builtin_type(s) else NoTy
+            Float(_, None) -> self.p.fresh(Broken, at.span)
+            Char(_) -> CharTy
+            Byte(_) -> U8Ty
+            Bool(_) -> BoolTy
+            Str(_) -> StrTy
+            ByteStr(_) -> self.p.types.make(Slice(U8Ty))
+            Null -> {
+                let hint = self.hint(want) else NoTy
+                if self.p.kind(hint) is RawPtr(_, _) { return hint }
+                self.error_help(
+                    at.span, say("`null` is only for raw pointers"), say("use `T?` and `None` for a value that may be absent")
+                )
+                NoTy
+            }
+            Interpolated(parts) -> self.interpolated(parts, want)
+            Named(_) | FieldOf(_, _, _) | Index(_, _) -> self.path_or_value(e, want)
+            Call(callee, args) -> self.call(e, callee, args, want)
+            Unary(op, a) -> self.unary(e, at.span, op, a, want)
+            Binary(And | Or, _, _) | Is(_, _) -> {
+                self.condition(e)
+                BoolTy
+            }
+            Binary(op, a, b) -> {
+                // For `a < b`, the wanted type is that of the result.
+                let operand: Want = when want { Like(t) if not op.is_comparison() -> Like(t), _ -> Nothing }
+                let left = self.check_value(a, operand)
+                self.operate(at.span, op, left, self.span(a), b, operand)
+            }
+            Range(start, end, _) -> self.range(at.span, start, end, want)
+            Copy(a) -> {
+                let t = self.check_value(a, want)
+                // Through a pointer, `copy x` copies what it points to.
+                let t = self.pointee(t)
+                self.need(t, "Copy", self.span(a))
+                t
+            }
+            Move(a) -> {
+                let t = self.check_value(a, want)
+                if self.spot(a) is Temporary { self.error(at.span, say("this value isn't stored anywhere, so `move` isn't needed")) }
+                t
+            }
+            At(a, place) -> {
+                self.known_region(self.ast().names[usize(place.from)])
+                self.check(a, want)
+            }
+            Try(a) -> self.try_it(at.span, a, want)
+            Fail(a) -> {
+                let hint: Want = if self.work.frames[self.top()].declared is Some(t) and t != NeverTy { Like(t) } else { Nothing }
+                let t = self.check(a, hint)
+                self.raise(t, at.span)
+                NeverTy
+            }
+            Else(a, b) -> self.fallback(a, b, want)
+            Catch(a, handler) -> self.catch_errors(a, handler, want)
+            Pipe(a, b) -> self.pipe(a, b)
+            If(cond, then, otherwise) -> self.choose(cond, then, otherwise, want)
+            When(value, arms) -> {
+                let t = self.check_value(value, Nothing)
+                let head = Span(at.span.start, self.span(value).end)
+                self.arms(arms, t, head, want, "when", None) else NeverTy
+            }
+            For(label, changes, pattern, iter, body, _) -> {
+                let t = self.check_value(iter, Nothing)
+                let elem = self.iterated(t, iter)
+                if changes { self.must_be_mutable(iter) }
+                self.open_scope()
+                let pat = self.pattern(pattern, elem, changes)
+                self.must_match(pattern, elem, pat, "use a plain name here and match inside the loop")
+                self.loop_body(label, false, body)
+                self.close_scope()
+                UnitTy
+            }
+            While(label, cond, body) -> {
+                self.open_scope()
+                self.condition(cond)
+                self.loop_body(label, false, body)
+                self.close_scope()
+                UnitTy
+            }
+            Repeat(label, body) -> {
+                let done = self.loop_body(label, true, body)
+                if done.broken { done.value else UnitTy } else { NeverTy }
+            }
+            Break(label, value) -> {
+                self.leave_loop(at.span, label, value)
+                NeverTy
+            }
+            Continue(label) -> {
+                self.target(label, "continue", at.span)
+                NeverTy
+            }
+            Return(value) -> {
+                self.leave_function(at.span, value)
+                NeverTy
+            }
+            Yield(value) -> {
+                let top = self.top()
+                let ret = self.work.frames[top].ret else NoTy
+                if not self.work.frames[top].is_subscript { self.error(at.span, say("`yield` is only allowed in a `subscript`")) }
+                if value is Some(v) { self.check_to(v, ret, true) }
+                UnitTy
+            }
+            Scope(b) | Block(b) -> self.block(b, want)
+            Trust(b) -> {
+                let top = self.top()
+                let outer = self.work.frames[top].in_trust
+                self.work.frames[top].in_trust = true
+                let t = self.block(b, want)
+                self.work.frames[top].in_trust = outer
+                t
+            }
+            Spawn(a) -> {
+                self.work.frames.push(frame(None, None, self.trusted()))
+                let t = self.check(a, Nothing)
+                let result = self.close_frame(t, self.span(a))
+                self.p.std_type("std.task", "Task", [result])
+            }
+            Select(arms) -> {
+                var joined: Ty? = None
+                for i in arms.indices() {
+                    let arm = self.ast().select_arms[i]
+                    self.open_scope()
+                    let t = self.check(arm.source, Nothing)
+                    self.pattern(arm.pattern, t, false)
+                    let t = self.check(arm.body, want)
+                    joined = self.join(joined, t, self.span(arm.body), want)
+                    self.close_scope()
+                }
+                joined else NeverTy
+            }
+            Region(name, backing, body) -> {
+                if backing is Some(b) {
+                    let kind = self.p.std_type("alloc.region", "Region", [])
+                    self.check_to(b, kind, false)
+                }
+                self.work.regions.push(name.text)
+                let t = self.block(body, want)
+                self.work.regions.pop()
+                t
+            }
+            Comptime(a) -> self.check(a, want)
+            Lambda(params, body) -> self.lambda(at.span, params, body, want)
+            TupleOf(parts) -> self.tuple(parts, want)
+            ArrayOf(items) -> self.array(at.span, items, want)
+            ArrayRepeat(value, count) -> {
+                let hint = if self.hint(want) is Some(t) { self.p.element(t) } else { None }
+                var elem = NoTy
+                if hint is Some(t) {
+                    self.check_to(value, t, false)
+                    elem = t
+                } else { elem = self.check(value, Nothing) }
+                self.check_to(count, UsizeTy, false)
+                let len = self.p.const_value(self.p.i.env, count)
+                self.p.types.make(Array(elem, len))
+            }
+            Assign(op, place, value) -> {
+                let t = self.check(place, Nothing)
+                self.must_be_mutable(place)
+                if op is Some(op) {
+                    let result = self.operate(at.span, op, t, self.span(place), value, Like(t))
+                    self.convert(self.span(value), result, t, false)
+                } else { self.check_to(value, t, false) }
+                UnitTy
+            }
+        }
+    }
+
+    interpolated(edit self, parts: List, want: Want): Ty {
+        for i in parts.indices() {
+            let Shown(v, format) = self.ast().parts[i] else { continue }
+            let t = self.check_value(v, Nothing)
+            let debug = self.text(format).ends_with('?')
+            self.need(t, if debug { "Debug" } else { "Display" }, self.span(v))
+        }
+        if self.hint(want) is Some(t) {
+            if self.p.is_known(t, StringType).is_some() { return t }
+            // The text is built, and what expects a `str` looks at it.
+            if t == StrTy { return self.p.std_type("alloc.string", "String", []) }
+        }
+        self.p.std_type("core.prelude", "Format", [])
+    }
+
+    range(edit self, span: Span, start: ExprId?, end: ExprId?, want: Want): Ty {
+        let hint = if self.hint(want) is Some(t) { self.p.first_of(t, RangeType) } else { None }
+        var elem: Ty? = None
+        for bound in [start, end] {
+            let Some(e) = bound else { continue }
+            let aim: Want = if elem is Some(t) { Like(t) } else if hint is Some(t) { Like(t) } else { Nothing }
+            let t = self.check_value(e, aim)
+            let t = self.plain(t)
+            let Some(old) = elem else {
+                elem = Some(t)
+                continue
+            }
+            elem = self.same_number(old, t)
+            if elem.is_some() { continue }
+            let (a, b) = (self.p.shown(old), self.p.shown(t))
+            self.error(span, "the ends of this range have different types, `{a}` and `{b}`")
+            elem = Some(NoTy)
+        }
+        let of = if elem is Some(t) { t } else { hint else UsizeTy }
+        self.p.std_type("core.prelude", "Range", [of])
+    }
+
+    known_region(edit self, name: Name) {
+        if self.text(name.text) == "heap" or self.work.regions.contains(name.text) { return }
+        if self.local(name.text) is Some(l) and self.p.kind(l.ty) is Adt(id, _) {
+            if self.text(self.p.adts[id.at()].name) == "Region" { return }
+        }
+        self.error(name.span, "there is no region named `{self.text(name.text)}` here")
+    }
+
+    try_it(edit self, span: Span, a: ExprId, want: Want): Ty {
+        let t = self.check(a, want)
+        when self.p.shape_of(t) {
+            Fallible(of, errors) -> {
+                self.raise(errors, span)
+                of
+            }
+            Unknown -> t
+            _ -> {
+                if self.p.in_option(t).is_some() {
+                    self.error_help(
+                        span, say("`try` passes on errors, but this is an optional value"), say("use `else \u{7B} return None \u{7D}`")
+                    )
+                    return NoTy
+                }
+                self.error(span, say("this can't fail, so `try` isn't needed"))
+                t
+            }
+        }
+    }
+
+    // `a else b`
+    fallback(edit self, a: ExprId, b: ExprId, want: Want): Ty {
+        let is_dropped = if want is Dropped { true } else { false }
+        let t = self.check(a, if is_dropped { Nothing } else { want })
+        var value = NoTy
+        when self.p.shape_of(t) {
+            Fallible(of, _) -> { value = of }
+            Unknown -> { value = t }
+            _ -> if self.p.in_option(t) is Some(of) { value = of } else {
+                let shown = self.p.shown(t)
+                self.error(self.span(a), "`else` needs an optional value or one that can fail, found `{shown}`")
+            }
+        }
+        if is_dropped {
+            self.check_value(b, Dropped)
+            return UnitTy
+        }
+        let other = self.check(b, Like(value))
+        self.join(Some(value), other, self.span(b), Nothing) else NoTy
+    }
+
+    catch_errors(edit self, a: ExprId, handler: ast.Handler, want: Want): Ty {
+        let is_dropped = if want is Dropped { true } else { false }
+        let t = self.check(a, if is_dropped { Nothing } else { want })
+        let at = self.span(a)
+        let (value, errors): (Ty, Ty) = when self.p.shape_of(t) {
+            Fallible(of, errors) -> (of, errors)
+            Unknown -> (t, NoTy)
+            _ -> {
+                self.error(at, say("this can't fail, so there is nothing to catch"))
+                (t, NoTy)
+            }
+        }
+        let first = if is_dropped { UnitTy } else { value }
+        let want: Want = if is_dropped { Dropped } else { Like(value) }
+        let joined = when handler {
+            ByArms(arms) -> self.arms(arms, errors, at, want, "catch", Some(first))
+            ByCode(b) -> {
+                let t = self.block(b, want)
+                self.join(Some(first), t, b.span, want)
+            }
+        }
+        joined else NoTy
+    }
+
+    // `x |> f` is `f(x)`.
+    pipe(edit self, a: ExprId, b: ExprId): Ty {
+        let t = self.check_value(a, Nothing)
+        let f = self.check(b, Nothing)
+        when self.p.shape_of(f) {
+            Function(l, ret) if l.count == 1 -> {
+                self.convert(self.span(a), t, self.p.types.params.items(l)[0].ty, true)
+                ret
+            }
+            Unknown -> f
+            _ -> {
+                let shown = self.p.shown(f)
+                self.error(self.span(b), "`|>` needs a function of one parameter, found `{shown}`")
+                NoTy
+            }
+        }
+    }
+
+    choose(edit self, cond: ExprId, then: Code, otherwise: ExprId?, want: Want): Ty {
+        let want: Want = if otherwise.is_none() { Dropped } else { want }
+        self.open_scope()
+        self.condition(cond)
+        let t = self.block(then, want)
+        let joined = self.join(None, t, self.tail_of_code(then), want)
+        self.close_scope()
+        let Some(other) = otherwise else { return UnitTy }
+        let t = self.check(other, want)
+        self.join(joined, t, self.tail_of(other), want) else NeverTy
+    }
+
+    tuple(edit self, parts: List, want: Want): Ty {
+        let hints: List? = when self.hint_kind(want) { Tuple(l) if l.count == parts.count -> Some(l), _ -> None }
+        var types = Vec[Ty].new()
+        for (i, e) in self.ids(parts).enumerate() {
+            let aim: Want = if hints is Some(l) { Like(self.p.types_in(l)[i]) } else { Nothing }
+            types.push(self.check_value(e, aim))
+        }
+        let l = self.p.types.lists.add(types)
+        self.p.types.make(Tuple(l))
+    }
+
+    array(edit self, span: Span, items: List, want: Want): Ty {
+        let hint = self.hint(want)
+        let known = if hint is Some(t) { self.p.element(t) } else { None }
+        var elem = NoTy
+        if known is Some(t) {
+            for e in self.ids(items) { self.check_to(e, t, false) }
+            elem = t
+        } else {
+            var joined: Ty? = None
+            for e in self.ids(items) {
+                let t = self.check_value(e, if joined is Some(t) { Like(t) } else { Nothing })
+                joined = self.join(joined, t, self.span(e), Nothing)
+            }
+            elem = if joined is Some(t) { t } else { self.p.fresh(Anything, span) }
+        }
+        // What is written can become the contents of a `Vec` right away.
+        if hint is Some(t) and self.p.is_known(t, VecType).is_some() { return t }
+        let len = self.p.types.make(ConstInt(i128(items.count)))
+        self.p.types.make(Array(elem, len))
+    }
+
+    // ---- Errors, loops and closures ----
+
+    // Passes errors on to the function, closure or task around this place.
+    raise(edit self, errors: Ty, span: Span) {
+        let top = self.top()
+        let Some(declared) = self.work.frames[top].declared else {
+            self.work.frames[top].raised.push(errors)
+            return
+        }
+        if self.p.errors_fit(errors, declared) or self.p.shallow(errors) == NoTy { return }
+        let shown = self.p.shown(errors)
+        if self.p.shallow(declared) == NeverTy {
+            let help: String = "add `! {shown}` after its result type, or handle the error with `catch`"
+            self.error_help(span, "this function doesn't say that it can fail with `{shown}`", move help)
+        } else {
+            let allowed = self.p.shown(declared)
+            self.error_help(
+                span, "this can fail with `{shown}`, but the function only allows `{allowed}`",
+                say("add the error type to the signature, or convert it with `catch`")
+            )
+        }
+    }
+
+    // Ends a closure or task: its value, what it returns and its errors
+    // become one type.
+    close_frame(edit self, t: Ty, span: Span): Ty {
+        let Some(done) = self.work.frames.pop() else { return NoTy }
+        var errors = copy done.raised
+        var value = self.p.shallow(t)
+        // The last expression may pass its error on just like that.
+        if self.p.kind(value) is Fallible(of, e) {
+            value = of
+            errors.push(e)
+        }
+        let value = self.join(done.returned, value, span, Nothing) else NeverTy
+        if errors.is_empty() { return value }
+        var set = errors[0]
+        if errors.len > 1 {
+            var list = Vec[Ty].new()
+            for t in errors { list.push(self.p.full(t)) }
+            set = self.p.types.error_set(list)
+        }
+        self.p.types.make(Fallible(value, set))
+    }
+
+    loop_body(edit self, label: Name?, is_repeat: bool, body: Code): Loop {
+        let label = if label is Some(l) { Some(l.text) } else { None }
+        let now = Loop(label, is_repeat, false, None)
+        let top = self.top()
+        self.work.frames[top].loops.push(now)
+        self.block(body, Dropped)
+        self.work.frames[top].loops.pop() else now
+    }
+
+    target(edit self, label: Name?, word: str, span: Span): usize? {
+        let top = self.top()
+        var i = self.work.frames[top].loops.len
+        while i > 0 {
+            i -= 1
+            let Some(l) = label else { return Some(i) }
+            if self.work.frames[top].loops[i].label == Some(l.text) { return Some(i) }
+        }
+        self.error(span, "`{word}` isn't inside a loop of this function, closure or task")
+        None
+    }
+
+    leave_loop(edit self, span: Span, label: Name?, value: ExprId?) {
+        let Some(i) = self.target(label, "break", span) else { return }
+        let top = self.top()
+        self.work.frames[top].loops[i].broken = true
+        let Some(v) = value else { return }
+        let t = self.check_value(v, Nothing)
+        if not self.work.frames[top].loops[i].is_repeat {
+            self.error(self.span(v), say("only a `repeat` loop can end with a value"))
+            return
+        }
+        let joined = self.join(self.work.frames[top].loops[i].value, t, self.span(v), Nothing)
+        self.work.frames[top].loops[i].value = joined
+    }
+
+    leave_function(edit self, span: Span, value: ExprId?) {
+        let top = self.top()
+        if self.work.frames[top].ret is Some(ret) {
+            if value is Some(v) { return self.check_to(v, ret, false) }
+            if self.p.shallow(ret) != UnitTy {
+                let shown = self.p.shown(ret)
+                self.error(span, "`return` needs a value of type `{shown}` here")
+            }
+            return
+        }
+        var (t, at) = (UnitTy, span)
+        if value is Some(v) {
+            t = self.check(v, Nothing)
+            at = self.span(v)
+        }
+        let joined = self.join(self.work.frames[top].returned, t, at, Nothing)
+        self.work.frames[top].returned = joined
+    }
+
+    // What `for` gives in each step
+    iterated(edit self, t: Ty, iter: ExprId): Ty {
+        let span = self.span(iter)
+        if self.p.shallow(t) == NoTy { return NoTy }
+        for step in self.p.steps(t) {
+            if self.p.element(step.ty) is Some(e) { return e }
+            if self.p.first_of(step.ty, RangeType) is Some(e) { return e }
+            if self.p.first_of(step.ty, GeneratorType) is Some(e) { return e }
+            if self.p.first_of(step.ty, StreamType) is Some(e) { return e }
+        }
+        if self.p.find_method(t, self.p.names.add("each")) is Some(found) {
+            let types = self.facts[self.module().at()].add_type_args(found.map)
+            self.facts[self.module().at()].each.insert(iter, EachFact(found.f, types))
+            self.work.each.push(iter)
+            let ret = self.p.fns[found.f.at()].ret else NoTy
+            let ret = self.p.types.subst(ret, found.map)
+            if self.p.first_of(ret, GeneratorType) is Some(e) { return e }
+        }
+        let shown = self.p.shown(t)
+        let is_text = self.p.shallow(t) == StrTy or self.p.is_known(t, StringType).is_some()
+        let help: str = if is_text { "choose what to visit: `.chars()`, `.bytes()` or `.lines()`" } else {
+            when self.p.shape_of(t) { Infer(_) | Int(_) -> "write a range, as in `0..<n`", _ -> "" }
+        }
+        self.error_help(span, "`for` can't go through a value of type `{shown}`", say(help))
+        NoTy
+    }
+
+    lambda(edit self, span: Span, params: List, body: ExprId, want: Want): Ty {
+        var expected: (List, Ty)? = None
+        if self.hint_kind(want) is Function(l, ret) { expected = Some((l, ret)) }
+        if expected is Some((l, _)) and l.count != params.count {
+            self.error(span, "this closure must take {plural(usize(l.count), "parameter")}, but it takes {params.count}")
+            return NoTy
+        }
+        self.open_scope()
+        var types = Vec[Passed].new()
+        for (i, k) in params.indices().enumerate() {
+            let p = self.ast().lambda_params[k]
+            let at = self.ast().patterns[usize(p.pattern)].span
+            var now = Passed(p.convention, NoTy)
+            if expected is Some((l, _)) { now = self.p.types.params.items(l)[i] }
+            if p.ty is Some(t) {
+                let written = self.written_type(t)
+                if expected.is_some() { self.convert(at, now.ty, written, true) }
+                now.ty = written
+            } else if expected.is_none() { now.ty = self.p.fresh(Anything, at) }
+            if p.convention != Read and p.convention != now.convention {
+                self.error(at, say("this closure isn't given a value that it may change or keep"))
+                now.convention = p.convention
+            }
+            let pat = self.pattern(p.pattern, now.ty, p.convention != Read)
+            self.must_match(p.pattern, now.ty, pat, "use a plain name and match inside the closure")
+            types.push(now)
+        }
+        self.work.frames.push(frame(None, None, self.trusted()))
+        let t = self.check(body, if expected is Some((_, ret)) { Like(ret) } else { Nothing })
+        var result = self.close_frame(t, self.span(body))
+        if expected is Some((_, ret)) {
+            self.fit_result(body, result, ret)
+            result = ret
+        }
+        self.close_scope()
+        let l = self.p.types.params.add(types)
+        self.p.types.make(Function(l, result))
+    }
+
+    // Compares the result of a closure with the one that is expected.
+    fit_result(edit self, body: ExprId, result: Ty, ret: Ty) {
+        var (value, inner, fails) = (ret, result, false)
+        if self.p.shape_of(result) is Fallible(of, _) {
+            inner = of
+            fails = true
+        }
+        if self.p.shape_of(ret) is Fallible(of, errors) {
+            // A closure that can't fail fits where failing is allowed.
+            if not fails { self.p.unify(errors, NeverTy) }
+            value = of
+        }
+        if self.p.shallow(inner) == NeverTy and self.is_unknown(value) { self.p.unify(value, NeverTy) }
+        // Without a wanted value, any will do.
+        let given = if self.p.shallow(value) == UnitTy and not fails { UnitTy } else { result }
+        self.convert(self.tail_of(body), given, ret, false)
+    }
+
+    // ---- Operators ----
+
+    // Without limits and pointers: what can be calculated with
+    export plain(edit self, t: Ty): Ty {
+        let t = self.pointee(t)
+        if self.p.kind(t) is Refined(base, _, _) { base } else { t }
+    }
+
+    // The wider one of two types of numbers, if one fits into the other
+    same_number(edit self, a: Ty, b: Ty): Ty? {
+        if self.p.unify(a, b) or self.p.converts(b, a, false) { return Some(a) }
+        if self.p.converts(a, b, false) { Some(b) } else { None }
+    }
+
+    unary(edit self, e: ExprId, span: Span, op: ast.UnaryOp, a: ExprId, want: Want): Ty {
+        let is_int = if self.expr_at(a).kind is Int(_, _) { true } else { false }
+        when op {
+            Not -> {
+                self.condition(e)
+                BoolTy
+            }
+            Alloc -> {
+                let aim: Want = if self.hint_kind(want) is RegionPtr(t) { Like(t) } else { Nothing }
+                let t = self.check_value(a, aim)
+                self.p.types.make(RegionPtr(t))
+            }
+            Deref -> {
+                let t = self.check(a, Nothing)
+                when self.p.shape_of(t) {
+                    RawPtr(_, to) -> {
+                        self.needs_trust(span, "reading a raw pointer")
+                        if self.p.shape_of(to) is Adt(id, _) and self.p.type_decl(id).like_c and self.p.shape(id) is Opaque {
+                            let shown = self.p.shown(to)
+                            self.error(span, "only C knows what is in a `{shown}`, so it can't be read here")
+                            return NoTy
+                        }
+                        to
+                    }
+                    RegionPtr(to) -> to
+                    Unknown -> t
+                    _ -> {
+                        let shown = self.p.shown(t)
+                        self.error(span, "`*` needs a pointer, found `{shown}`")
+                        NoTy
+                    }
+                }
+            }
+            Neg -> {
+                let count = self.work.literals.len
+                let t = self.check(a, want)
+                if is_int and self.work.literals.len > count {
+                    let last = self.work.literals.len - 1
+                    self.work.literals[last].negative = true
+                    self.work.literals[last].span = span
+                }
+                let t = self.plain(t)
+                // The check of its range reports a literal.
+                if is_int { return t }
+                if self.p.kind(t) is Int(i) and not i.signed {
+                    let shown = self.p.shown(t)
+                    self.error(span, "`{shown}` has no negative values")
+                } else { self.need(t, "Neg", span) }
+                t
+            }
+            BitNot -> {
+                let t = self.check(a, want)
+                let t = self.plain(t)
+                self.need(t, "BitXor", span)
+                t
+            }
+        }
+    }
+
+    operate(edit self, span: Span, op: BinaryOp, left: Ty, left_span: Span, b: ExprId, want: Want): Ty {
+        let l = self.plain(left)
+        if op == Shl or op == Shr {
+            // It can be moved by a number of any integer type.
+            let r = self.check(b, Nothing)
+            let r = self.plain(r)
+            self.need(l, "Integer", left_span)
+            self.need(r, "Integer", self.span(b))
+            return l
+        }
+        let r = self.check_value(b, if self.p.kind(l) is Infer(_) { want } else { Like(l) })
+        let r = self.plain(r)
+        let failed = if op.is_comparison() { BoolTy } else { NoTy }
+        if l == NoTy or r == NoTy { return failed }
+        let Some(t) = self.same_number(l, r) else {
+            self.cant_combine(span, op, l, r)
+            return failed
+        }
+        let kind = self.p.shape_of(t)
+        if op.is_comparison() {
+            if kind is Simd(_, lanes) { return self.p.types.make(Mask(lanes)) }
+            let is_open = if kind is Infer(_) { true } else { false }
+            let is_float = if kind is Float(_) { true } else { false }
+            if op == Eq or op == Ne { self.need(t, "Eq", span) } else if not is_float { self.need(t, if is_open { "Eq" } else { "Ord" }, span) }
+            return BoolTy
+        }
+        if op == Add and (t == StrTy or self.p.is_known(t, StringType).is_some()) {
+            self.error_help(
+                span, say("text can't be joined with `+`"), say("use `\"\u{7B}a\u{7D}\u{7B}b\u{7D}\"`, or `push_str` on a `String`")
+            )
+            return NoTy
+        }
+        let name = when op {
+            Add -> "Add", Sub -> "Sub", Mul -> "Mul", Div -> "Div", Rem -> "Rem", BitAnd -> "BitAnd", BitOr -> "BitOr", _ -> "BitXor"
+        }
+        self.need(t, name, span)
+        t
+    }
+
+    cant_combine(edit self, span: Span, op: BinaryOp, l: Ty, r: Ty) {
+        let (x, y) = (self.p.shown(l), self.p.shown(r))
+        var help = String.new()
+        if is_number(self.p.kind(l)) and is_number(self.p.kind(r)) { help = "convert one of them, as in `{x}(...)`" } else if
+            self.p.in_option(l).is_some() or self.p.in_option(r).is_some() {
+            help = say("the value may be `None`; take it out first, as in `value else 0`")
+        }
+        self.error_help(span, "`{op.symbol()}` can't combine `{x}` and `{y}`", move help)
+    }
+
+    export needs_trust(edit self, span: Span, what: str) {
+        if self.trusted() { return }
+        self.error_help(
+            span, "{what} is only allowed inside `trust`", say("write `trust \"why this is safe\" \u{7B} ... \u{7D}`")
+        )
+    }
+
+    // ---- What can be changed ----
+
+    spot(edit self, e: ExprId): Spot = when self.expr_at(e).kind {
+        Named(name) -> {
+            if self.local(name) is Some(l) {
+                if l.is_mutable { return Changeable }
+                let help = when l.fix {
+                    FixSelf -> "declare it as `edit self` to change it"
+                    FixParam -> "declare the parameter with `edit` to change it"
+                    FixVar -> "declare it with `var` to change it"
+                    FixConst -> "constants never change"
+                }
+                return Fixed("`{self.text(name)}` can't be changed", say(help))
+            }
+            let Some(ConstDef(c)) = self.p.lookup(self.module(), name) else { return Temporary }
+            // Using a `static var` at all already needs `trust`.
+            if self.p.const_decl(c).is_mutable { return Changeable }
+            Fixed("`{self.text(name)}` can't be changed", say("use an `Atomic` or a `Mutex` for shared data that changes"))
+        }
+        FieldOf(base, _, _) | Index(base, _) | Unary(Deref, base) -> {
+            let t = self.facts[self.module().at()].types[usize(base)]
+            when self.p.shape_of(t) {
+                RegionPtr(_) -> Fixed(
+                    say("data behind a `^` pointer can't be changed"), say("put a `RegionCell` in the part that has to change")
+                )
+                RawPtr(true, _) -> Changeable
+                RawPtr(false, _) -> Fixed(say("data behind a `*T` pointer can't be changed"), say("use `*var T`"))
+                _ -> self.spot(base)
+            }
+        }
+        _ -> Temporary
+    }
+
+    export must_be_mutable(edit self, e: ExprId) {
+        let at = self.expr_at(e)
+        if at.kind is TupleOf(l) {
+            for part in self.ids(l) { self.must_be_mutable(part) }
+            return
+        }
+        if self.spot(e) is Fixed(message, help) { self.error_help(at.span, copy message, copy help) }
+    }
+}

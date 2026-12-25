@@ -189,6 +189,35 @@ fn renamed(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
+/// Whole packages, each with a few other words in one of its files. Nearly
+/// all of it still makes sense, so that the types are really looked at.
+fn changed_packages(place: &Path, packages: &[PathBuf]) -> Vec<PathBuf> {
+    let mut rng = Rng(0xE703_7ED1_A0B4_28DB ^ number("FUZZ_SEED", 0));
+    let mut copies = Vec::new();
+    for i in 0..number("FUZZ_ROUNDS", 3_000) / 20 {
+        let package = &packages[rng.below(packages.len())];
+        let to = place.join(format!("package-{i}"));
+        fs::create_dir_all(to.join("src")).unwrap();
+        fs::copy(package.join("aether.toml"), to.join("aether.toml")).unwrap();
+        let mut files = Vec::new();
+        find(&package.join("src"), &mut files);
+        let chosen = rng.below(files.len());
+        for (k, file) in files.iter().enumerate() {
+            let mut text = fs::read_to_string(file).unwrap();
+            if k == chosen {
+                let mut words = tokens(&text);
+                (0..1 + rng.below(3)).for_each(|_| change(&mut words, &mut rng));
+                text = words.into_iter().map(|(_, word)| word).collect();
+            }
+            let file = to.join("src").join(file.strip_prefix(package.join("src")).unwrap());
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        copies.push(to);
+    }
+    copies
+}
+
 /// Very deep, very long and very short files
 fn hard(place: &Path) -> Vec<PathBuf> {
     let mut texts: Vec<String> = Vec::new();
@@ -243,8 +272,16 @@ fn reads_like_the_other_one() {
     compare(&own, "names", &rejected);
     compare(&own, "names", &renamed);
     // Whole packages, with all of the library
-    let package = |dir: &str| Path::new(HERE).join(dir);
-    compare(&own, "names", &["--all".into(), package("../aetherc"), package("../apps/editor"), package("../apps/terminal")]);
+    let packages = ["../aetherc", "../apps/editor", "../apps/terminal"].map(|dir| Path::new(HERE).join(dir));
+    compare(&own, "names", &[&["--all".into()], &packages[..]].concat());
+
+    for some in [&files, &hard(&place), &rejected, &renamed, &changed, &packages.to_vec()] {
+        compare(&own, "types", some);
+    }
+    let packages = changed_packages(&place, &packages);
+    let whole = packages.iter().filter(|p| !say(rust, "types", std::slice::from_ref(p)).0.is_empty()).count();
+    assert!(whole * 2 > packages.len(), "only {whole} of {} packages can be read", packages.len());
+    compare(&own, "types", &packages);
 
     // The library, where functions may have no bodies
     for file in below("std") {

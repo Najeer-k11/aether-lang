@@ -1,0 +1,712 @@
+// The type checker. It goes through each body once and works out the types
+// of all expressions, from what is known about their parts and from what is
+// expected where they are.
+//
+// Who owns a value, and how long a view can be used, is checked later.
+// `patterns.ae`, `exprs.ae`, `paths.ae` and `calls.ae` have more of it.
+import core.mem
+import aetherc.{ast, program}
+import aetherc.ast.{Ast, BinaryOp, Code, Expr, ExprId, ExprKind, List, Name, PatternId, Span, Stmt, TypeRef}
+import aetherc.exhaust.Pat
+import aetherc.facts.{CallFact, Facts, Global, ParamFact, Part}
+import aetherc.names.Sym
+import aetherc.program.{Env, FnInfo, Program, VarKind, say}
+import aetherc.types.{AbilityId, Bound, ConstId, F64Ty, FnId, I64Ty, ModId, NeverTy, NoTy, StrTy, Ty, TyKind, TypeId, UnitTy}
+
+// A variable and its type, for tools and tests
+export type LocalInfo { export module: ModId, export name: Sym, export span: Span, export ty: Ty } can Trivial
+
+// What the place of an expression asks for. `Like` is the type that would be
+// best; whoever asks still checks it.
+export type Want = Nothing | Dropped | Like(Ty) can Trivial
+
+// How a variable could be made changeable
+export type Fix = FixSelf | FixParam | FixVar | FixConst can Trivial
+export type Local { export name: Sym, export ty: Ty, export is_mutable: bool, export fix: Fix } can Trivial
+
+// Only `repeat` can have a value.
+export type Loop { export label: Sym?, export is_repeat: bool, export broken: bool, export value: Ty? } can Trivial
+
+// A function, closure or task: what `return`, `try` and `break` refer to
+export type Frame {
+    export ret: Ty?              // not while it is being worked out
+    export returned: Ty?
+    export declared: Ty?         // the errors it may have; if it is open, they are collected
+    export raised: Vec[Ty]
+    export loops: Vec[Loop]
+    export in_trust: bool
+    export is_subscript: bool
+}
+
+export frame(ret: Ty?, declared: Ty?, in_trust: bool): Frame = Frame(ret, None, declared, Vec[Ty].new(), Vec[Loop].new(), in_trust, false)
+
+export type Literal { export span: Span, export value: u128, export negative: bool, export ty: Ty } can Trivial
+
+// An ability that a type must have, which is checked once everything is known
+export type Need { export ty: Ty, export bound: Bound, export span: Span } can Trivial
+
+// `2.min(x)`: it may turn out to be another kind of number.
+export type NumberCall { export call: ExprId, export name: Name, export ty: Ty } can Trivial
+
+// What is only needed while one body is checked
+export type Work {
+    export locals: Vec[Local]
+    export scopes: Vec[usize]    // where each of them starts in `locals`
+    export regions: Vec[Sym]
+    export frames: Vec[Frame]
+    export literals: Vec[Literal]
+    export number_calls: Vec[NumberCall]
+    export needs: Vec[Need]
+    export errors_before: usize
+
+    // The names in the current pattern, and the way to its current part
+    export bound: Vec[Sym]
+    export path: Vec[Part]
+    export in_drop: bool
+
+    // What was found out, to fill in the types at the end
+    export named: Vec[(Sym, Span, Ty)]
+    export exprs: Vec[ExprId]
+    export calls: Vec[ExprId]
+    export each: Vec[ExprId]
+    export resolved: Vec[ExprId]
+    export bindings: Vec[Span]
+    export choices: Vec[Span]
+}
+
+new_work(errors: usize): Work {
+    var frames = Vec[Frame].new()
+    frames.push(frame(None, Some(NeverTy), false))
+    Work(
+        Vec[Local].new(), Vec[usize].new(), Vec[Sym].new(), move frames, Vec[Literal].new(), Vec[NumberCall].new(), Vec[Need].new(),
+        errors, Vec[Sym].new(), Vec[Part].new(), false, Vec[(Sym, Span, Ty)].new(), Vec[ExprId].new(), Vec[ExprId].new(),
+        Vec[ExprId].new(), Vec[ExprId].new(), Vec[Span].new(), Vec[Span].new()
+    )
+}
+
+// How far a function is: its result and its errors, once they are known
+type Progress = Todo | Busy | Done(Ty, Ty) can Trivial
+
+export type Checker {
+    export p: Program
+    export facts: Vec[Facts]     // for each module
+    export work: Work
+    export self_name: Sym
+    progress: Vec[Progress]
+    busy_consts: Vec[bool]
+    found: Vec[LocalInfo]
+}
+
+// A body that has to wait for another one
+type Waiting { work: Work, infer: program.Infer }
+
+export type Checked { export program: Program, export facts: Vec[Facts], export locals: Vec[LocalInfo] }
+
+// Checks some modules. What is wrong is added to `program.errors`.
+export check(move p: Program, modules: [ModId]): Checked {
+    var p = move p
+    p.check_items(modules)
+    var facts = Vec[Facts].new()
+    for m in p.modules { facts.push(Facts.new(m.ast.exprs.len)) }
+    let self_name = p.names.add("self")
+    let progress = Vec[Progress].filled(Todo, len: p.fns.len)
+    let busy = Vec[bool].filled(false, len: p.consts.len)
+    var c = Checker(move p, move facts, new_work(0), self_name, move progress, move busy, Vec[LocalInfo].new())
+    c.check_all(modules)
+    let Checker(program, facts, _, _, _, _, found) = move c
+    Checked(move program, move facts, move found)
+}
+
+export plural(n: usize, what: str): String {
+    if n == 1 { return "{n} {what}" }
+    if what.ends_with('x') { "{n} {what}es" } else { "{n} {what}s" }
+}
+
+Checker has {
+    check_all(edit self, modules: [ModId]) {
+        for i in 0..<self.p.fns.len {
+            let f = FnId(u32(i))
+            if modules.contains(self.p.fns[i].env.module) and self.progress[i] is Todo { self.check_fn(f) }
+        }
+        for i in 0..<self.p.adts.len {
+            if modules.contains(self.p.adts[i].env.module) { self.check_defaults(TypeId(u32(i))) }
+        }
+        for i in 0..<self.p.consts.len {
+            if modules.contains(self.p.consts[i].env.module) { self.check_const(ConstId(u32(i))) }
+        }
+        self.p.check_arguments(modules)
+        self.found.sort_by((a, b) => (a.module, a.span.start).cmp((b.module, b.span.start)))
+        var once = Vec[LocalInfo].new()
+        for l in self.found {
+            if once.last() is Some(o) and o.module == l.module and o.span == l.span { continue }
+            once.push(l)
+        }
+        self.found = move once
+    }
+
+    // Starts with another body, and gives back what has to go on after it.
+    start(edit self, env: Env): Waiting {
+        var work = new_work(self.p.errors.len)
+        var infer = program.Infer.new(env)
+        mem.swap(edit work, edit self.work)
+        mem.swap(edit infer, edit self.p.i)
+        self.open_scope()
+        Waiting(move work, move infer)
+    }
+
+    go_on(edit self, move w: Waiting) {
+        let Waiting(work, infer) = move w
+        self.work = move work
+        self.p.i = move infer
+    }
+
+    // Checks a function and returns its result and errors.
+    check_fn(edit self, f: FnId): (Ty, Ty) {
+        when self.progress[f.at()] {
+            Done(ret, errors) -> { return (ret, errors) }
+            Busy -> {
+                let info = self.p.fns[f.at()]
+                self.p.error(
+                    info.env.module, self.p.fn_decl(f).name.span, "`{self.p.text(info.name)}` calls itself, so its type can't be inferred",
+                    say("write the result type, as in `f(n: i64): i64`, and the error type if it can fail")
+                )
+                return (NoTy, NeverTy)
+            }
+            Todo -> {}
+        }
+        self.progress[f.at()] = Busy
+        let info = self.p.fns[f.at()]
+        let waiting = self.start(info.env)
+        let (ret, errors) = self.function(info, self.p.fn_decl(f))
+        self.go_on(move waiting)
+        self.progress[f.at()] = Done(ret, errors)
+        (ret, errors)
+    }
+
+    // What is written after `=` for the fields of a record
+    check_defaults(edit self, id: TypeId) {
+        let env = self.p.adts[id.at()].env
+        let Record(written) = self.p.type_decl(id).def else { return }
+        let Record(fields) = self.p.shape(id) else { return }
+        for i in 0..<usize(written.count.min(fields.count)) {
+            let Some(e) = self.p.ast(env.module).fields[usize(written.from) + i].default else { continue }
+            let ty = self.p.fields[usize(fields.from) + i].ty
+            let waiting = self.start(env)
+            self.check_to(e, ty, false)
+            self.finish()
+            self.go_on(move waiting)
+        }
+    }
+
+    check_const(edit self, id: ConstId): Ty {
+        let info = self.p.consts[id.at()]
+        let d = self.p.const_decl(id)
+        if self.busy_consts[id.at()] {
+            self.p.error(info.env.module, d.name.span, "the value of `{self.p.text(d.name.text)}` depends on itself")
+            return NoTy
+        }
+        let Some(value) = d.value else { return info.ty else NoTy }
+        self.busy_consts[id.at()] = true
+        let waiting = self.start(info.env)
+        var ty = NoTy
+        if info.ty is Some(t) {
+            self.check_to(value, t, false)
+            ty = t
+        } else {
+            ty = self.check(value, Nothing)
+            self.handled(ty, self.span(value))
+        }
+        self.finish()
+        let ty = self.p.full(ty)
+        self.go_on(move waiting)
+        self.busy_consts[id.at()] = false
+        self.p.consts[id.at()].ty = Some(ty)
+        ty
+    }
+
+    export const_type(edit self, c: ConstId): Ty = if self.p.consts[c.at()].ty is Some(t) { t } else { self.check_const(c) }
+
+    // The result and errors of a function, which may have to be worked out
+    export result_of(edit self, f: FnId): (Ty, Ty) {
+        let info = self.p.fns[f.at()]
+        if info.ret is Some(ret) and info.errors is Some(errors) { return (ret, errors) }
+        self.check_fn(f)
+    }
+
+    // ---- Small helpers ----
+
+    export module(self): ModId = self.p.i.env.module
+    export ast(self): Ast from self = self.p.ast(self.p.i.env.module)
+    export expr_at(self, e: ExprId): Expr = self.ast().exprs[usize(e)]
+    export span(self, e: ExprId): Span = self.ast().exprs[usize(e)].span
+    export text(self, s: Sym): str from self = self.p.text(s)
+
+    export error(edit self, span: Span, move message: String) { self.p.error(self.p.i.env.module, span, move message) }
+
+    // An empty help text is none.
+    export error_help(edit self, span: Span, move message: String, move help: String) {
+        self.p.error(self.p.i.env.module, span, move message, move help)
+    }
+
+    export top(self): usize = self.work.frames.len - 1
+    export trusted(self): bool = self.work.frames[self.top()].in_trust
+
+    export is_unknown(edit self, t: Ty): bool = if self.p.shape_of(t) is Infer(_) { true } else { false }
+
+    export written_type(edit self, t: TypeRef): Ty = self.p.resolve_type(self.p.i.env, t)
+
+    // ---- Bodies ----
+
+    function(edit self, info: FnInfo, d: ast.FnDecl): (Ty, Ty) {
+        var own = frame(info.ret, info.errors, info.uses_trust)
+        own.is_subscript = d.is_subscript
+        self.work.frames.push(move own)
+
+        if info.self_convention is Some(convention) and info.env.self_ty is Some(ty) {
+            self.add_local(self.self_name, None, ty, convention != Read or d.is_subscript, FixSelf)
+        }
+        var k = usize(info.params.from)
+        for i in d.params.indices() {
+            let written = self.ast().params[i]
+            if written.ty.is_none() or k >= usize(info.params.from + info.params.count) { continue }
+            let p = self.p.param_sigs[k]
+            k += 1
+            if written.default is Some(e) { self.check_to(e, p.ty, true) }
+            self.add_local(p.name, Some(written.name.span), p.ty, p.convention != Read, FixParam)
+        }
+
+        var result = info.ret else UnitTy
+        when d.body {
+            NoBody -> {}
+            Braced(b) if result == UnitTy or d.is_subscript -> { self.block(b, Dropped) }
+            Braced(b) -> {
+                let t = self.block(b, Like(result))
+                self.block_result(b, t, result)
+            }
+            Short(e) -> if info.ret is Some(ret) { self.check_to(e, ret, false) } else {
+                let t = self.check(e, Nothing)
+                self.handled(t, self.span(e))
+                let returned = self.join(self.work.frames[self.top()].returned, t, self.span(e), Nothing)
+                result = returned else NeverTy
+            }
+        }
+        self.finish()
+        let errors = if self.work.frames[self.top()].declared is Some(e) { e } else { self.all_raised() }
+        self.work.frames.pop()
+        (self.p.full(result), errors)
+    }
+
+    // The errors that were collected in the innermost frame, as one type
+    export all_raised(edit self): Ty {
+        let raised = copy self.work.frames[self.top()].raised
+        var list = Vec[Ty].new()
+        for t in raised { list.push(self.p.full(t)) }
+        self.p.types.error_set(list)
+    }
+
+    // Converts the value of a body, with a clearer message if there is none.
+    export block_result(edit self, b: Code, t: Ty, expected: Ty) {
+        var span = Span(b.span.end - 1, b.span.end)
+        var has_value = false
+        if self.last_stmt(b) is Some(ExprStmt(e)) {
+            let e = self.expr_at(e)
+            has_value = if e.kind is Assign(_, _, _) { false } else { true }
+            if has_value { span = e.span }
+        }
+        if not has_value and self.p.shallow(t) != NeverTy and self.p.shallow(expected) != UnitTy {
+            let expected = self.p.shown(expected)
+            self.error_help(
+                span, "this body must end with a value of type `{expected}`", say("the last expression of a block is its value")
+            )
+            return
+        }
+        self.convert(span, t, expected, false)
+    }
+
+    export last_stmt(self, b: Code): Stmt? = if b.stmts.count == 0 { None } else {
+        Some(self.ast().stmts[usize(b.stmts.from + b.stmts.count - 1)])
+    }
+
+    // Where the value of a block comes from
+    export tail_of_code(self, b: Code): Span =
+        if self.last_stmt(b) is Some(ExprStmt(e)) { self.tail_of(e) } else { Span(b.span.end.saturating_sub(1), b.span.end) }
+
+    export tail_of(self, e: ExprId): Span {
+        let e = self.expr_at(e)
+        if e.kind is Block(b) { self.tail_of_code(b) } else { e.span }
+    }
+
+    // Decides what is still open, and checks everything that waited for it.
+    finish(edit self) {
+        for v in 0..<self.p.i.vars.len {
+            let x = self.p.i.vars[v]
+            if x.to.is_some() { continue }
+            when x.kind {
+                Whole -> self.p.bind(u32(v), I64Ty)
+                Broken -> self.p.bind(u32(v), F64Ty)
+                Anything -> {}
+            }
+        }
+        for i in 0..<self.work.number_calls.len { self.choose_again(self.work.number_calls[i]) }
+        for i in 0..<self.work.needs.len {
+            let n = self.work.needs[i]
+            if not self.p.implements(n.ty, n.bound.id, n.bound.args) { self.lacks_ability(n.ty, n.bound.id, n.span) }
+        }
+        for i in 0..<self.work.literals.len { self.check_literal(self.work.literals[i]) }
+        if self.p.errors.len == self.work.errors_before {
+            for v in 0..<self.p.i.vars.len {
+                let x = self.p.i.vars[v]
+                if x.to.is_some() or x.span == Span(0, 0) { continue }
+                self.error_help(
+                    x.span, say("the type of this can't be inferred"), say("write the type, as in `Vec[u8].new()` or `let x: T = ...`")
+                )
+                break
+            }
+        }
+        self.fill_in()
+        for i in 0..<self.work.named.len {
+            let (name, span, ty) = self.work.named[i]
+            self.found.push(LocalInfo(self.module(), name, span, self.p.full(ty)))
+        }
+    }
+
+    check_literal(edit self, l: Literal) {
+        let (lo, hi): (i128, i128) = when self.p.shape_of(l.ty) {
+            Int(i) if i.is_huge() and not l.negative -> { return }
+            Int(i) -> (i.min(), i.max())
+            Refined(_, lo, hi) -> (lo, hi)
+            _ -> { return }
+        }
+        if l.value <= u128(i128.MAX) {
+            let v = if l.negative { -i128(l.value) } else { i128(l.value) }
+            if lo <= v and v <= hi { return }
+        }
+        let ty = self.p.shown(l.ty)
+        self.error(l.span, "`{if l.negative { "-" } else { "" }}{l.value}` doesn't fit in `{ty}`, which holds {lo}..={hi}")
+    }
+
+    // `100.min(x)` was a method of some kind of number when it was checked.
+    // Takes the one that belongs to the type that `x` gave it.
+    choose_again(edit self, n: NumberCall) {
+        let m = self.module().at()
+        let Some(call) = self.facts[m].calls.get(n.call) else { return }
+        let CallsFn(old) = call.callee else { return }
+        let was_method = self.p.fns[old.at()].self_convention.is_some()
+        let shown = self.p.shown(n.ty)
+        let Some((f, map)) = self.p.function_of(n.ty, n.name.text, true) else {
+            // Functions that aren't methods can be called like one.
+            if was_method {
+                self.error_help(
+                    n.name.span, "`{shown}` has no method `{self.text(n.name.text)}`", say("write the number with a point, as in `2.0`")
+                )
+            }
+            return
+        }
+        if f == old or not was_method { return }
+        let info = self.p.fns[f.at()]
+        var params = Vec[ParamFact].new()
+        if info.self_convention is Some(c) and info.env.self_ty is Some(t) { params.push(ParamFact(c, t, t)) }
+        for p in self.p.param_sigs[info.params.indices()] { params.push(ParamFact(p.convention, p.ty, p.ty)) }
+        var same = params.len == usize(call.params.count)
+        for i in 0..<params.len {
+            let t = self.p.types.subst(params[i].declared, map)
+            params[i].ty = self.p.full(t)
+            if same { same = self.p.full(self.facts[m].params[usize(call.params.from) + i].ty) == params[i].ty }
+        }
+        if not same {
+            self.error_help(
+                n.name.span, "it isn't clear which `{self.text(n.name.text)}` this is",
+                "write the type of the number, as in `{shown}(2)`"
+            )
+            return
+        }
+        var call = call
+        call.callee = CallsFn(f)
+        call.params = ast.append(edit self.facts[m].params, params)
+        call.types = self.facts[m].add_type_args(map)
+        self.facts[m].calls.insert(n.call, call)
+    }
+
+    // Fills in the types that are known now, for the next steps. Types are
+    // looked at in a fixed order, because this can give numbers to new ones.
+    fill_in(edit self) {
+        let m = self.module().at()
+        self.work.exprs.sort()
+        for i in 0..<self.work.exprs.len {
+            let e = usize(self.work.exprs[i])
+            self.facts[m].types[e] = self.p.full(self.facts[m].types[e])
+        }
+        self.work.calls.sort()
+        for i in 0..<self.work.calls.len {
+            let Some(c) = self.facts[m].calls.get(self.work.calls[i]) else { continue }
+            for k in c.params.indices() { self.facts[m].params[k].ty = self.p.full(self.facts[m].params[k].ty) }
+            self.fill_in_args(m, c.types)
+        }
+        self.work.each.sort()
+        for i in 0..<self.work.each.len { if self.facts[m].each.get(self.work.each[i]) is Some(e) { self.fill_in_args(m, e.types) } }
+        self.work.choices.sort_by((a, b) => (a.start, a.end).cmp((b.start, b.end)))
+        for i in 0..<self.work.choices.len {
+            let at = self.work.choices[i]
+            let Some(found) = self.facts[m].choices.get(at) else { continue }
+            var choice = found
+            choice.ty = self.p.full(choice.ty)
+            self.facts[m].choices.insert(at, choice)
+        }
+        self.work.resolved.sort()
+        for i in 0..<self.work.resolved.len {
+            let e = self.work.resolved[i]
+            when self.facts[m].resolved.get(e) {
+                Some(ConstUse(_, l) | FnUse(_, l)) -> self.fill_in_args(m, l)
+                Some(AbilityConstUse(a, name, t)) -> {
+                    let t = self.p.full(t)
+                    self.facts[m].resolved.insert(e, AbilityConstUse(a, name, t))
+                }
+                _ -> {}
+            }
+        }
+        self.work.bindings.sort_by((a, b) => (a.start, a.end).cmp((b.start, b.end)))
+        for i in 0..<self.work.bindings.len {
+            let at = self.work.bindings[i]
+            let Some(found) = self.facts[m].bindings.get(at) else { continue }
+            var binding = found
+            binding.ty = self.p.full(binding.ty)
+            self.facts[m].bindings.insert(at, binding)
+        }
+    }
+
+    fill_in_args(edit self, m: usize, l: List) {
+        for k in l.indices() {
+            let (p, t) = self.facts[m].type_args[k]
+            self.facts[m].type_args[k] = (p, self.p.full(t))
+        }
+    }
+
+    lacks_ability(edit self, ty: Ty, a: AbilityId, span: Span) {
+        let shown = self.p.shown(ty)
+        let kind = self.p.shape_of(ty)
+        let is_display = self.p.abilities[a.at()].core == Display
+        let can_debug = is_display and self.p.has_ability(ty, "Debug")
+        let name = self.text(self.p.abilities[a.at()].name)
+        let help: String = when kind {
+            Param(_) -> "add the bound: `[{shown}: {name}]`"
+            Adt(id, _) if not self.p.is_interface(self.p.adts[id.at()].env.module) -> {
+                let own = self.text(self.p.adts[id.at()].name)
+                if name == "Display" { "write `{own} can Display {{ ... }}`, or print it with `{{x:?}}` if it can Debug" } else {
+                    "add `can {name}` to the declaration of `{own}`"
+                }
+            }
+            _ -> if can_debug { say("use `\u{7B}x:?\u{7D}` to print it for debugging") } else { String.new() }
+        }
+        self.error_help(span, "`{shown}` doesn't have the ability `{name}`", move help)
+    }
+
+    export need(edit self, ty: Ty, name: str, span: Span) {
+        self.work.needs.push(Need(ty, Bound(self.p.lang_ability(name), ast.Empty), span))
+    }
+
+    // ---- Scopes ----
+
+    export open_scope(edit self) { self.work.scopes.push(self.work.locals.len) }
+    export close_scope(edit self) { if self.work.scopes.pop() is Some(from) { self.work.locals.truncate(from) } }
+
+    export add_local(edit self, name: Sym, span: Span?, ty: Ty, is_mutable: bool, fix: Fix) {
+        if span is Some(span) { self.work.named.push((name, span, ty)) }
+        self.work.locals.push(Local(name, ty, is_mutable, fix))
+    }
+
+    export local(self, name: Sym): Local? {
+        var i = self.work.locals.len
+        while i > 0 {
+            i -= 1
+            if self.work.locals[i].name == name { return Some(self.work.locals[i]) }
+        }
+        None
+    }
+
+    // ---- Conversions ----
+
+    export set_type(edit self, e: ExprId, t: Ty) {
+        self.facts[self.p.i.env.module.at()].types[usize(e)] = t
+        self.work.exprs.push(e)
+    }
+
+    export check(edit self, e: ExprId, want: Want): Ty {
+        let t = self.expr(e, want)
+        self.set_type(e, t)
+        t
+    }
+
+    // Checks an expression and converts it. With `view_only`, it is only
+    // looked at where it is.
+    export check_to(edit self, e: ExprId, ty: Ty, view_only: bool) {
+        var t = self.check(e, Like(ty))
+        if self.p.shape_of(t) is Fallible(of, _) and self.is_unknown(ty) {
+            self.handled(t, self.span(e))
+            t = of
+        }
+        if self.p.converts(t, ty, view_only) { return }
+        let at = self.expr_at(e)
+        if at.kind is Str(_) and self.p.is_known(ty, StringType).is_some() {
+            self.error_help(
+                at.span, say("expected an owned `String`, found a string literal, which is a `str`"), say("write `String.from(\"...\")`")
+            )
+            return
+        }
+        if at.kind is Block(b) { self.block_result(b, t, ty) } else { self.convert(at.span, t, ty, view_only) }
+    }
+
+    export convert(edit self, span: Span, from: Ty, to: Ty, view_only: bool) {
+        if self.p.converts(from, to, view_only) { return }
+        let (a, b) = (self.p.shown(from), self.p.shown(to))
+        let message: String = "expected `{b}`, found `{a}`"
+        let (from_kind, to_kind) = (self.p.shape_of(from), self.p.shape_of(to))
+        if from_kind is Fallible(_, _) { return self.handled(from, span) }
+        let help = self.conversion_help(from, to, from_kind, to_kind, b, view_only)
+        self.error_help(span, copy message, copy help)
+    }
+
+    conversion_help(edit self, from: Ty, to: Ty, from_kind: TyKind, to_kind: TyKind, b: str, view_only: bool): String {
+        if self.p.in_option(to) is Some(inner) and self.p.converts(from, inner, view_only) { return say("wrap the value in `Some(...)`") }
+        if self.p.in_option(from) is Some(inner) and self.p.converts(inner, to, view_only) {
+            return say("the value may be `None`; use `else` or `is Some(x)`")
+        }
+        if to_kind is Adt(id, _) and self.p.shape(id) is Distinct(base) and self.p.converts(from, base, view_only) {
+            return "write `{b}(...)`"
+        }
+        if is_number(from_kind) and is_number(to_kind) { return "convert it with `{b}(...)`, which traps if the value doesn't fit" }
+        if to_kind == Str and self.p.is_known(from, FormatType).is_some() {
+            return say("an interpolated string becomes a `String` by itself where one is expected: leave out `String.from(...)`, or write `let s: String = \"...\"`")
+        }
+        if from_kind == Str and self.p.is_known(to, StringType).is_some() { return say("copy the text with `String.from(...)`") }
+        if from_kind is RegionPtr(t) and self.p.converts(t, to, view_only) {
+            return say("a `^` pointer is read-only; use `copy` to get a value of your own")
+        }
+        String.new()
+    }
+
+    // Reports an error value that nothing deals with.
+    export handled(edit self, t: Ty, span: Span) {
+        let Fallible(_, e) = self.p.shape_of(t) else { return }
+        let e = self.p.shown(e)
+        self.error_help(
+            span, "this can fail with `{e}`, and the error isn't handled",
+            say("use `try` to pass the error on, `else` for a fallback, or `catch \u{7B} ... \u{7D}`")
+        )
+    }
+
+    // Combines the type of one more branch with that of those before it.
+    export join(edit self, old: Ty?, t: Ty, span: Span, want: Want): Ty? {
+        let t = self.p.shallow(t)
+        if t == NeverTy { return old }
+        when want {
+            Dropped -> {
+                self.handled(t, span)
+                return Some(UnitTy)
+            }
+            Like(w) if not self.is_unknown(w) -> {
+                // Errors may still go through to whoever deals with them.
+                let fails = if self.p.shape_of(t) is Fallible(_, _) { true } else { false }
+                let may_fail = if self.p.shape_of(w) is Fallible(_, _) { true } else { false }
+                if fails and not may_fail { self.handled(t, span) } else { self.convert(span, t, w, true) }
+                return Some(w)
+            }
+            _ -> {}
+        }
+        let Some(old) = old else { return Some(t) }
+        if self.p.converts(t, old, true) { return Some(old) }
+        if self.p.converts(old, t, true) { return Some(t) }
+        let (a, b) = (self.p.shown(old), self.p.shown(t))
+        self.error(span, "these values must have the same type: `{a}` before, `{b}` here")
+        Some(NoTy)
+    }
+
+    // ---- Statements ----
+
+    export block(edit self, b: Code, want: Want): Ty {
+        self.open_scope()
+        let t = self.stmts(b.stmts, want)
+        self.close_scope()
+        t
+    }
+
+    stmts(edit self, l: List, want: Want): Ty {
+        let is_dropped = if want is Dropped { true } else { false }
+        var stops = false
+        for i in l.indices() {
+            let is_last = i + 1 == usize(l.from + l.count)
+            when self.ast().stmts[i] {
+                LetStmt(is_mutable, pattern, ty, init, otherwise, _) -> {
+                    if self.let_stmt(is_mutable, pattern, ty, init, otherwise) { stops = true }
+                }
+                ConstStmt(c) -> {
+                    let d = self.ast().consts[usize(c)]
+                    let ty = if d.ty is Some(t) { self.written_type(t) } else { self.p.fresh(Anything, d.name.span) }
+                    if d.value is Some(v) { self.check_to(v, ty, false) }
+                    self.add_local(d.name.text, Some(d.name.span), ty, false, FixConst)
+                }
+                ExprStmt(e) -> {
+                    // The names that `is` gives end with the statement.
+                    self.open_scope()
+                    let t = self.check(e, if is_last { want } else { Dropped })
+                    self.close_scope()
+                    if is_last and not is_dropped { return if stops { NeverTy } else { t } }
+                    self.handled(t, self.span(e))
+                    let t = self.p.shallow(t)
+                    if t == NeverTy { stops = true }
+                    if t != NeverTy and t != NoTy and self.is_pure(e) { self.error(self.span(e), say("this value isn't used")) }
+                }
+            }
+        }
+        if stops { NeverTy } else { UnitTy }
+    }
+
+    // Says whether the value never comes.
+    let_stmt(edit self, is_mutable: bool, pattern: PatternId, written: TypeRef?, init: ExprId, otherwise: Code?): bool {
+        let written = if written is Some(t) { Some(self.written_type(t)) } else { None }
+        self.open_scope()
+        var ty = NoTy
+        if written is Some(t) {
+            self.check_to(init, t, false)
+            ty = t
+        } else {
+            ty = self.check(init, Nothing)
+            self.handled(ty, self.span(init))
+            if self.p.shape_of(ty) is Fallible(of, _) { ty = of }
+        }
+        self.close_scope()
+        let stops = self.p.shallow(ty) == NeverTy
+        if otherwise is Some(b) {
+            // The names mean nothing if the pattern didn't match.
+            let t = self.block(b, Dropped)
+            if self.p.shallow(t) != NeverTy {
+                self.error_help(
+                    Span(b.span.end - 1, b.span.end), say("this `else` block must leave the function or loop"),
+                    say("end it with `return`, `fail`, `break` or `continue`")
+                )
+            }
+        }
+        let pat = self.pattern(pattern, ty, is_mutable)
+        if otherwise.is_none() { self.must_match(pattern, ty, pat, "add `else \u{7B} ... \u{7D}` for the other cases") }
+        stops
+    }
+
+    // Reports a pattern that can fail in a place where it must not.
+    export must_match(edit self, p: PatternId, ty: Ty, pat: Pat, help: str) {
+        let ty = self.p.full(ty)
+        if self.p.missing(ty, [pat]) is Some(example) {
+            let span = self.ast().patterns[usize(p)].span
+            self.error_help(span, "this pattern doesn't match every value, for example `{example}`", say(help))
+        }
+    }
+
+    // Working this out does nothing else, so it is a mistake to drop it.
+    is_pure(self, e: ExprId): bool = when self.expr_at(e).kind {
+        Int(_, _) | Float(_, _) | Char(_) | Byte(_) | Bool(_) | Null | Str(_) | ByteStr(_) | Interpolated(_) | Named(_)
+            | Lambda(_, _) | Copy(_) | Is(_, _) | Range(_, _, _) | Unary(_, _) | Binary(_, _, _) | ArrayOf(_) | ArrayRepeat(_, _) -> true
+        TupleOf(l) -> l.count > 0
+        FieldOf(base, _, _) | Index(base, _) -> self.is_pure(base)
+        _ -> false
+    }
+}
+
+export is_number(k: TyKind): bool = when k { Int(_) | Float(_) -> true, _ -> false }

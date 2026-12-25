@@ -1,0 +1,572 @@
+// Works out types: which are the same, which can stand for another one, and
+// which have an ability.
+import aetherc.ast
+import aetherc.ast.{List, Span}
+import aetherc.names.Sym
+import aetherc.program.{Core, Env, Known, Program, Var, VarKind}
+import aetherc.types.{AbilityId, Bound, F64Ty, FnId, I64Ty, ImplId, NeverTy, NoTy, ParamId, StrTy, Subst, Ty, TyKind, TypeId, pair_up}
+
+// Where to go back to
+export type Mark { log: usize, vars: usize } can Trivial
+
+// How a method gets to its value: the value itself or something it owns,
+// `^T` or `*T`, or `*var T`
+export type Through = Direct | ReadOnly | RawChanging can Eq, Debug, Trivial
+
+export type Step { export ty: Ty, export through: Through, export raw: bool } can Trivial
+export type Method { export f: FnId, export map: Subst, export step: Step }
+
+Program has {
+    export kind(self, t: Ty): TyKind = self.types.kind(t)
+
+    // ---- Variables ----
+
+    export fresh(edit self, kind: VarKind, span: Span): Ty {
+        self.i.vars.push(Var(kind, None, span))
+        self.types.make(Infer(u32(self.i.vars.len - 1)))
+    }
+
+    export bind(edit self, v: u32, to: Ty) {
+        let old = self.i.vars[usize(v)]
+        self.i.log.push((v, old))
+        self.i.vars[usize(v)].to = Some(to)
+    }
+
+    // What is found out after a mark can be forgotten again.
+    export mark(self): Mark = Mark(self.i.log.len, self.i.vars.len)
+
+    export go_back(edit self, m: Mark) {
+        while self.i.log.len > m.log { if self.i.log.pop() is Some((v, old)) { self.i.vars[usize(v)] = old } }
+        self.i.vars.truncate(m.vars)
+    }
+
+    // Goes back if something didn't work.
+    keep(edit self, m: Mark, worked: bool): bool {
+        if not worked { self.go_back(m) }
+        worked
+    }
+
+    // The type with its outermost layer known, as far as possible
+    export shallow(edit self, t: Ty): Ty {
+        var t = t
+        repeat {
+            when self.kind(t) {
+                Infer(v) -> {
+                    let Some(to) = self.i.vars[usize(v)].to else { break }
+                    t = to
+                }
+                Fallible(of, e) -> {
+                    if self.shallow(e) != NeverTy { break }
+                    t = of
+                }
+                Proj(base, a, name) -> {
+                    let Some(to) = self.associated_type(base, a, name) else { break }
+                    t = to
+                }
+                _ -> { break }
+            }
+        }
+        t
+    }
+
+    export shape_of(edit self, t: Ty): TyKind {
+        let t = self.shallow(t)
+        self.kind(t)
+    }
+
+    // The type with everything filled in that is known
+    export full(edit self, t: Ty): Ty {
+        let t = self.shallow(t)
+        var parts = self.types.parts(t)
+        if parts.is_empty() { return t }
+        var same = true
+        for i in 0..<parts.len {
+            let new = self.full(parts[i])
+            if new != parts[i] { same = false }
+            parts[i] = new
+        }
+        if same { t } else { self.types.with_parts(t, parts) }
+    }
+
+    export shown(edit self, t: Ty): String {
+        let t = self.full(t)
+        if self.kind(t) is Infer(v) {
+            return String.from(when self.i.vars[usize(v)].kind { Anything -> "_", Whole -> "integer", Broken -> "float" })
+        }
+        self.show(t)
+    }
+
+    export instantiate(edit self, params: List, span: Span): Subst {
+        var map = Subst.new()
+        for i in params.indices() {
+            let t = self.fresh(Anything, span)
+            map.set(self.param_ids[i], t)
+        }
+        map
+    }
+
+    occurs(edit self, v: u32, t: Ty): bool {
+        let t = self.full(t)
+        self.types.contains(t, k => k == Infer(v))
+    }
+
+    // ---- The same type ----
+
+    export unify(edit self, a: Ty, b: Ty): bool {
+        if a == b { return true }
+        let m = self.mark()
+        let worked = self.unify_inner(a, b)
+        self.keep(m, worked)
+    }
+
+    unify_inner(edit self, a: Ty, b: Ty): bool {
+        let a = self.shallow(a)
+        let b = self.shallow(b)
+        if a == b { return true }
+        let (ka, kb) = (self.kind(a), self.kind(b))
+        if a == NoTy or b == NoTy {
+            // What depends on this isn't known because of an error that has
+            // been reported.
+            if ka is Infer(v) { self.bind(v, NoTy) } else if kb is Infer(v) { self.bind(v, NoTy) }
+            return true
+        }
+        if ka is Infer(x) and kb is Infer(y) {
+            // The more specific one stays.
+            let (kx, ky) = (self.i.vars[usize(x)].kind, self.i.vars[usize(y)].kind)
+            if kx == Anything or kx == Whole and ky == Broken { self.bind(x, b) } else { self.bind(y, a) }
+            return true
+        }
+        if ka is Infer(v) { return self.bind_if_fits(v, b) }
+        if kb is Infer(v) { return self.bind_if_fits(v, a) }
+        when (ka, kb) {
+            (ConstUnknown, ConstInt(_) | Param(_)) | (ConstInt(_) | Param(_), ConstUnknown) -> true
+            (Simd(x, n), Simd(y, m)) -> n == m and self.unify_inner(x, y)
+            (Tuple(x), Tuple(y)) -> self.unify_all(x, y)
+            (Adt(i, x), Adt(j, y)) -> i == j and self.unify_all(x, y)
+            (Any(i, x), Any(j, y)) -> i == j and self.unify_all(x, y)
+            (Slice(x), Slice(y)) | (RegionPtr(x), RegionPtr(y)) -> self.unify_inner(x, y)
+            (RawPtr(m, x), RawPtr(n, y)) -> m == n and self.unify_inner(x, y)
+            (Array(x, n), Array(y, m)) -> self.unify_inner(x, y) and self.unify_inner(n, m)
+            (Fallible(x, e), Fallible(y, f)) -> self.unify_inner(x, y) and self.unify_inner(e, f)
+            (Function(x, r), Function(y, s)) -> self.same_params(x, y) and self.unify_inner(r, s)
+            (Proj(x, i, n), Proj(y, j, m)) -> i == j and n == m and self.unify_inner(x, y)
+            (ErrorSet(_), ErrorSet(_)) -> {
+                let a = self.full(a)
+                a == self.full(b)
+            }
+            _ -> false
+        }
+    }
+
+    bind_if_fits(edit self, v: u32, t: Ty): bool {
+        let kind = self.kind(t)
+        let fits = when self.i.vars[usize(v)].kind {
+            Anything -> not self.occurs(v, t)
+            Whole -> when kind { Int(_) | Float(_) | Refined(_, _, _) -> true, _ -> false }
+            Broken -> when kind { Float(_) -> true, _ -> false }
+        }
+        if fits { self.bind(v, t) }
+        fits
+    }
+
+    same_params(edit self, x: List, y: List): bool {
+        if x.count != y.count { return false }
+        for i in 0..<usize(x.count) {
+            let (a, b) = (self.types.params.items(x)[i], self.types.params.items(y)[i])
+            if a.convention != b.convention or not self.unify_inner(a.ty, b.ty) { return false }
+        }
+        true
+    }
+
+    export unify_all(edit self, x: List, y: List): bool {
+        if x.count != y.count { return false }
+        for i in 0..<usize(x.count) {
+            let (a, b) = (self.types_in(x)[i], self.types_in(y)[i])
+            if not self.unify_inner(a, b) { return false }
+        }
+        true
+    }
+
+    // ---- Types that the compiler knows ----
+
+    export std_type(edit self, module: str, name: str, args: [Ty]): Ty = self.types.adt(self.lang_type(module, name), args)
+    export option_of(edit self, of: Ty): Ty = self.std_type("core.prelude", "Option", [of])
+
+    // The arguments of a type, if it is this one
+    export is_known(edit self, t: Ty, known: Known): List? =
+        if self.shape_of(t) is Adt(id, args) and self.adts[id.at()].known == known { Some(args) } else { None }
+
+    export first_of(edit self, t: Ty, known: Known): Ty? =
+        if self.is_known(t, known) is Some(args) { Some(self.types_in(args)[0]) } else { None }
+
+    export in_option(edit self, t: Ty): Ty? = self.first_of(t, OptionType)
+
+    export is_text(edit self, t: Ty): bool = self.is_known(t, StringType).is_some() or self.is_known(t, FixedStringType).is_some()
+
+    // What a sequence consists of
+    export element(edit self, t: Ty): Ty? = when self.shape_of(t) {
+        Slice(e) | Array(e, _) -> Some(e)
+        _ -> self.first_of(t, VecType)
+    }
+
+    // ---- Values that can stand for another type ----
+
+    // With `view`, also what only makes sense for looking at a value where
+    // it is.
+    export converts(edit self, from: Ty, to: Ty, view_only: bool): bool {
+        let m = self.mark()
+        let worked = self.converts_inner(from, to, view_only)
+        self.keep(m, worked)
+    }
+
+    converts_inner(edit self, from: Ty, to: Ty, view_only: bool): bool {
+        let from = self.shallow(from)
+        let to = self.shallow(to)
+        if from == NeverTy { return true }
+        if self.kind(from) is Refined(base, _, _) and self.kind(to) is Infer(_) { return self.unify(base, to) }
+        if self.unify(from, to) { return true }
+        when (self.kind(from), self.kind(to)) {
+            (Int(a), Int(b)) -> a.widens_to(b)
+            (Float(a), Float(b)) -> a < b
+            // Values outside of the range are for the prover to find.
+            (_, Refined(base, _, _)) -> self.converts_inner(from, base, view_only)
+            (Refined(base, _, _), _) -> self.converts_inner(base, to, view_only)
+            (RawPtr(true, a), RawPtr(false, b)) -> self.unify(a, b)
+            (Fallible(a, e), Fallible(b, f)) -> self.converts_inner(a, b, view_only) and self.errors_fit(e, f)
+            (_, Fallible(b, _)) -> self.converts_inner(from, b, view_only)
+            (_, ErrorSet(_)) -> self.errors_fit(from, to)
+            (Function(a, r), Function(b, s)) -> self.converts_params(a, b) and self.converts_inner(r, s, false)
+            (Tuple(a), Tuple(b)) -> self.converts_all(a, b)
+            (RegionPtr(a), RegionPtr(b)) -> self.becomes_any(a, b)
+            _ -> self.converts_known(from, to, view_only)
+        }
+    }
+
+    converts_params(edit self, x: List, y: List): bool {
+        if x.count != y.count { return false }
+        for i in 0..<usize(x.count) {
+            let (a, b) = (self.types.params.items(x)[i], self.types.params.items(y)[i])
+            if a.convention != b.convention or not self.unify(a.ty, b.ty) { return false }
+        }
+        true
+    }
+
+    converts_all(edit self, x: List, y: List): bool {
+        if x.count != y.count { return false }
+        for i in 0..<usize(x.count) {
+            let (a, b) = (self.types_in(x)[i], self.types_in(y)[i])
+            if not self.converts_inner(a, b, false) { return false }
+        }
+        true
+    }
+
+    converts_known(edit self, from: Ty, to: Ty, view_only: bool): bool {
+        if self.is_text(from) { return to == StrTy or self.is_known(to, FormatType).is_some() }
+        if from == StrTy { return self.is_known(to, FormatType).is_some() }
+        if self.in_option(from) is Some(a) and self.in_option(to) is Some(b) { return self.converts_inner(a, b, view_only) }
+        if self.first_of(from, OwnType) is Some(a) and self.first_of(to, OwnType) is Some(b) { return self.becomes_any(a, b) }
+        if self.element(from) is Some(a) and self.kind(to) is Slice(b) { return self.unify(a, b) }
+        // Reading through a pointer
+        let inner = if self.kind(from) is RegionPtr(t) { Some(t) } else { self.first_of(from, OwnType) }
+        if inner is Some(t) { return (view_only or self.is_trivial(t)) and self.converts_inner(t, to, view_only) }
+        view_only and self.becomes_any(from, to)
+    }
+
+    becomes_any(edit self, from: Ty, to: Ty): bool = if self.shape_of(to) is Any(a, args) { self.implements(from, a, args) } else { false }
+
+    export error_members(edit self, t: Ty): Vec[Ty] = when self.shape_of(t) {
+        ErrorSet(l) -> Vec[Ty].from(self.types_in(l))
+        Never -> Vec[Ty].new()
+        _ -> Vec[Ty].from([t])
+    }
+
+    // Whether every error of one type is also in the other
+    export errors_fit(edit self, from: Ty, to: Ty): bool {
+        let to = self.shallow(to)
+        if self.kind(to) is Infer(_) { return self.unify(from, to) }
+        let allowed = self.error_members(to)
+        for e in self.error_members(from) {
+            var found = false
+            for a in allowed {
+                if self.unify(e, a) {
+                    found = true
+                    break
+                }
+            }
+            if not found { return false }
+        }
+        true
+    }
+
+    // ---- Abilities ----
+
+    export is_trivial(edit self, t: Ty): bool = self.implements(t, self.lang_ability("Trivial"), ast.Empty)
+    export has_ability(edit self, t: Ty, name: str): bool = self.implements(t, self.lang_ability(name), ast.Empty)
+
+    export implements(edit self, t: Ty, a: AbilityId, args: List): bool {
+        // Deeper than a type that makes sense: it goes in circles.
+        if self.i.depth > 40 { return true }
+        self.i.depth += 1
+        let m = self.mark()
+        let result = self.implements_inner(t, a, args)
+        self.go_back(m)
+        self.i.depth -= 1
+        result
+    }
+
+    all_implement(edit self, l: List, a: AbilityId, args: List): bool {
+        for i in 0..<usize(l.count) { if not self.implements(self.types_in(l)[i], a, args) { return false } }
+        true
+    }
+
+    // Whether one of some bounds, or what they need, is this ability
+    bound_gives(edit self, bounds: [Bound], a: AbilityId, args: List): bool {
+        for b in self.all_supers(bounds) { if b.id == a and self.unify_all(b.args, args) { return true } }
+        false
+    }
+
+    implements_inner(edit self, t: Ty, a: AbilityId, args: List): bool {
+        let t = self.shallow(t)
+        let core = self.abilities[a.at()].core
+        when self.kind(t) {
+            Unknown | Never -> { return true }
+            Infer(v) -> {
+                return when self.i.vars[usize(v)].kind {
+                    Anything -> true
+                    Whole -> self.implements(I64Ty, a, args) or self.implements(F64Ty, a, args)
+                    Broken -> self.implements(F64Ty, a, args)
+                }
+            }
+            Param(p) -> {
+                let bounds = Vec[Bound].from(self.bounds_in(self.params[p.at()].bounds))
+                if self.bound_gives(bounds, a, args) { return true }
+            }
+            Any(b, own) -> { return self.bound_gives([Bound(b, own)], a, args) }
+            Int(i) -> when core {
+                Eq | Ord | Hash | Debug | Display | Copy | Trivial | Default | Zero | Add | Sub | Mul | Div | Rem | BitAnd | BitOr
+                    | BitXor | Number | Integer | Parse -> { return true }
+                Neg if i.signed -> { return true }
+                _ -> {}
+            }
+            Float(_) -> when core {
+                Eq | Debug | Display | Copy | Trivial | Default | Zero | Add | Sub | Mul | Div | Rem | Neg | Number | Float
+                    | Parse -> { return true }
+                _ -> {}
+            }
+            Refined(base, _, _) if core != Default and core != Zero -> { return self.implements(base, a, args) }
+            Bool | Char -> when core {
+                Eq | Ord | Hash | Debug | Display | Copy | Trivial | Default | Parse -> { return true }
+                _ -> {}
+            }
+            Str -> when core {
+                Eq | Ord | Hash | Debug | Display | Copy | Trivial | Default -> { return true }
+                _ -> {}
+            }
+            Simd(_, _) -> when core {
+                Add | Sub | Mul | Div | Neg | Copy | Trivial | Debug -> { return true }
+                _ -> {}
+            }
+            Mask(_) -> when core {
+                Copy | Trivial | Debug | BitAnd | BitOr | BitXor -> { return true }
+                _ -> {}
+            }
+            Tuple(parts) if from_parts(core) -> { return self.all_implement(parts, a, args) }
+            Array(e, _) if from_parts(core) -> { return self.implements(e, a, args) }
+            Slice(e) -> when core {
+                Eq | Ord | Hash | Debug -> { return self.implements(e, a, args) }
+                // It only looks at something, so copying it copies nothing else.
+                Copy | Trivial -> { return true }
+                _ -> {}
+            }
+            RawPtr(_, _) -> when core {
+                Eq | Hash | Debug | Copy | Trivial -> { return true }
+                _ -> {}
+            }
+            RegionPtr(e) -> {
+                return when core {
+                    Copy | Trivial -> true
+                    Drop -> false
+                    _ -> self.implements(e, a, args)
+                }
+            }
+            ErrorSet(members) -> { return self.all_implement(members, a, args) }
+            Fallible(of, e) if core == Debug -> { return self.implements(of, a, args) and self.implements(e, a, args) }
+            _ -> {}
+        }
+        if core != Trivial and core != Drop and self.first_of(t, OwnType) is Some(inner) { return self.implements(inner, a, args) }
+        if self.find_impl(t, a, args).is_some() { return true }
+        when core {
+            // It follows from the parts: nothing to clean up, and no memory
+            // of its own.
+            Trivial -> self.has_trivial_parts(t)
+            Copy -> self.is_trivial(t)
+            _ -> false
+        }
+    }
+
+    has_trivial_parts(edit self, t: Ty): bool {
+        let Adt(id, args) = self.shape_of(t) else { return false }
+        if self.has_ability(t, "Drop") or self.is_known(t, OwnType).is_some() { return false }
+        let map = pair_up(self.params_in(self.adts[id.at()].env.params), self.types_in(args))
+        when self.shape(id) {
+            Record(_) | Variants(_) | Distinct(_) -> {}
+            Opaque -> { return self.type_decl(id).is_view }
+            _ -> { return false }
+        }
+        for f in self.field_types(id) {
+            let f = self.types.subst(f, map)
+            if not self.is_trivial(f) { return false }
+        }
+        true
+    }
+
+    // The types of all fields, also of variants
+    export field_types(edit self, id: TypeId): Vec[Ty] {
+        var found = Vec[Ty].new()
+        when self.shape(id) {
+            Record(l) -> for f in self.fields[l.indices()] { found.push(f.ty) }
+            Variants(l) -> for v in self.variants[l.indices()] { for f in self.fields[v.fields.indices()] { found.push(f.ty) } }
+            Distinct(t) -> found.push(t)
+            _ -> {}
+        }
+        found
+    }
+
+    // The block that gives a type an ability, and what its parameters are
+    export find_impl(edit self, t: Ty, a: AbilityId, args: List): (ImplId, Subst)? {
+        let count = if self.impls_of.get(a) is Some(all) { all.len } else { 0 }
+        for k in 0..<count {
+            let i = self.impls_of[a][k]
+            let m = self.mark()
+            if self.match_impl(i, t) is Some(map) and self.impls[i.at()].bound is Some(b) {
+                let given = self.subst_list(b.args, map)
+                if self.unify_all(given, args) { return Some((i, move map)) }
+            }
+            self.go_back(m)
+        }
+        None
+    }
+
+    export subst_list(edit self, l: List, map: Subst): List {
+        var made = Vec[Ty].new()
+        for i in 0..<usize(l.count) {
+            let t = self.types_in(l)[i]
+            made.push(self.types.subst(t, map))
+        }
+        self.types.lists.add(made)
+    }
+
+    // Compares a type with the one of a `has` or `can` block.
+    export match_impl(edit self, i: ImplId, t: Ty): Subst? {
+        let (params, pattern) = (self.impls[i.at()].env.params, self.impls[i.at()].ty)
+        let map = self.instantiate(params, Span(0, 0))
+        let pattern = self.types.subst(pattern, map)
+        if self.unify_inner(pattern, t) and self.bounds_hold(params, map) { Some(move map) } else { None }
+    }
+
+    export bounds_hold(edit self, params: List, map: Subst): bool {
+        for i in params.indices() {
+            let p = self.param_ids[i]
+            for k in self.params[p.at()].bounds.indices() {
+                let b = self.bounds[k]
+                let args = self.subst_list(b.args, map)
+                if not self.implements(map.get(p) else NoTy, b.id, args) { return false }
+            }
+        }
+        true
+    }
+
+    associated_type(edit self, base: Ty, a: AbilityId, name: Sym): Ty? {
+        let base = self.shallow(base)
+        when self.kind(base) { Infer(_) | Param(_) -> { return None }, _ -> {} }
+        var args = Vec[Ty].new()
+        for _ in 0..<self.abilities[a.at()].params.count { args.push(self.fresh(Anything, Span(0, 0))) }
+        let Some((i, map)) = self.find_impl(base, a, self.types.lists.add(args)) else { return None }
+        let Some(t) = self.impls[i.at()].types.get(name) else { return None }
+        Some(self.types.subst(t, map))
+    }
+
+    // ---- Methods ----
+
+    // The types in which a method or field can be: the type itself, then
+    // what it points to, then what it can be looked at as
+    export steps(edit self, t: Ty): Vec[Step] {
+        var found = Vec[Step].new()
+        var step = Step(self.shallow(t), Direct, false)
+        for _ in 0..<16 {
+            found.push(step)
+            let next: Step? = when self.kind(step.ty) {
+                RegionPtr(t) -> Some(Step(t, ReadOnly, step.raw))
+                RawPtr(true, t) -> Some(Step(t, RawChanging, true))
+                RawPtr(false, t) -> Some(Step(t, ReadOnly, true))
+                Refined(t, _, _) -> Some(Step(t, step.through, step.raw))
+                _ -> if self.first_of(step.ty, OwnType) is Some(t) { Some(Step(t, step.through, step.raw)) } else { None }
+            }
+            let Some(next) = next else { break }
+            step = Step(self.shallow(next.ty), next.through, next.raw)
+        }
+        let is_slice = if self.kind(step.ty) is Slice(_) { true } else { false }
+        var seen_as: Ty? = None
+        if not is_slice and self.element(step.ty) is Some(e) { seen_as = Some(self.types.make(Slice(e))) } else if self.is_text(step.ty) {
+            seen_as = Some(StrTy)
+        } else if self.first_of(step.ty, RangeType) is Some(of) { seen_as = Some(self.std_type("core.prelude", "Generator", [of])) }
+        if seen_as is Some(t) { found.push(Step(t, step.through, step.raw)) }
+        found
+    }
+
+    // A method that takes `self`
+    export find_method(edit self, t: Ty, name: Sym): Method? {
+        for step in self.steps(t) {
+            if self.function_of(step.ty, name, true) is Some((f, map)) { return Some(Method(f, move map, step)) }
+        }
+        None
+    }
+
+    // `T.name`, from a `has` block or an ability
+    export function_of(edit self, t: Ty, name: Sym, with_self: bool): (FnId, Subst)? {
+        let count = if self.methods.get(name) is Some(all) { all.len } else { 0 }
+        for k in 0..<count {
+            let (i, f) = self.methods[name][k]
+            let info = self.fns[f.at()]
+            if with_self and info.self_convention.is_none() or not info.exported and info.env.module != self.i.env.module { continue }
+            let m = self.mark()
+            if self.match_impl(i, t) is Some(map) { return Some((f, move map)) }
+            self.go_back(m)
+        }
+        let count = if self.ability_methods.get(name) is Some(all) { all.len } else { 0 }
+        for k in 0..<count {
+            let (a, f) = self.ability_methods[name][k]
+            if with_self and self.fns[f.at()].self_convention.is_none() { continue }
+            let m = self.mark()
+            if self.ability_arguments(t, a) is Some(found) {
+                var map = move found
+                map.set(self.abilities[a.at()].self_param, t)
+                return Some((f, move map))
+            }
+            self.go_back(m)
+        }
+        None
+    }
+
+    // The arguments of an ability for a type, or `None` if it doesn't have it
+    export ability_arguments(edit self, t: Ty, a: AbilityId): Subst? {
+        let params = self.abilities[a.at()].params
+        let t = self.shallow(t)
+        var bounds = Vec[Bound].new()
+        when self.kind(t) {
+            Param(p) -> bounds.extend_from(self.bounds_in(self.params[p.at()].bounds))
+            Any(b, args) -> bounds.push(Bound(b, args))
+            _ -> {}
+        }
+        for b in self.all_supers(bounds) { if b.id == a { return Some(pair_up(self.params_in(params), self.types_in(b.args))) } }
+        let map = self.instantiate(params, Span(0, 0))
+        var args = Vec[Ty].new()
+        for (_, t) in map.pairs { args.push(t) }
+        let args = self.types.lists.add(args)
+        let has_it = if params.count > 0 { self.find_impl(t, a, args).is_some() } else { self.implements(t, a, args) }
+        if has_it { Some(move map) } else { None }
+    }
+}
+
+// Whether tuples and arrays have it if all their parts do
+from_parts(core: Core): bool = when core { Eq | Ord | Hash | Debug | Copy | Trivial | Default -> true, _ -> false }

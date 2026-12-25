@@ -269,7 +269,7 @@ Program has {
     projection(edit self, env: Env, base: Ty, name: Name): Ty {
         if env.self_ty is Some(self_ty) and self_ty == base and self.member_type(env, base, name.text) is Some(t) { return t }
         let bounds = if self.types.kind(base) is Param(p) { self.params[p.at()].bounds } else { ast.Empty }
-        for b in self.with_supers(bounds) {
+        for b in self.all_supers(Vec[Bound].from(self.bounds_in(bounds))) {
             if self.has_member_type(b.id, name.text) { return self.types.make(Proj(base, b.id, name.text)) }
         }
         self.error(env.module, name.span, "no associated type `{self.text(name.text)}` is known here")
@@ -277,21 +277,16 @@ Program has {
     }
 
     // The bounds together with everything that they need
-    export with_supers(edit self, bounds: List): Vec[Bound] {
+    export all_supers(edit self, bounds: [Bound]): Vec[Bound] {
         var found = Vec[Bound].new()
-        var waiting = Vec[Bound].from(self.bounds_in(bounds))
+        var waiting = Vec[Bound].from(bounds)
         while waiting.pop() is Some(b) {
             if found.contains(b) { continue }
             let info = (self.abilities[b.id.at()].params, self.abilities[b.id.at()].supers)
             let map = pair_up(self.params_in(info.0), self.types_in(b.args))
             for i in info.1.indices() {
                 let above = self.bounds[i]
-                var args = Vec[Ty].new()
-                for k in above.args.indices() {
-                    let t = self.types_in(above.args)[k - usize(above.args.from)]
-                    args.push(self.types.subst(t, map))
-                }
-                waiting.push(Bound(above.id, self.types.lists.add(args)))
+                waiting.push(Bound(above.id, self.subst_list(above.args, map)))
             }
             found.push(b)
         }
@@ -309,16 +304,18 @@ Program has {
         if d.value is Some(v) and depth < 50 and not d.is_static { self.const_expr(self.consts[c.at()].env, v, depth + 1) } else { ConstUnknownTy }
     }
 
+    export named_value(edit self, env: Env, name: Sym, depth: u32): Ty {
+        if self.param_named(env, name) is Some(p) { return self.types.make(Param(p)) }
+        if self.lookup(env.module, name) is Some(ConstDef(c)) { self.const_item_value(c, depth) } else { ConstUnknownTy }
+    }
+
     const_expr(edit self, env: Env, e: ExprId, depth: u32): Ty {
         let value: i128? = when self.ast(env.module).exprs[usize(e)].kind {
             Int(i, _) -> {
                 let n = self.ast(env.module).ints[usize(i)]
                 if n <= u128(i128.MAX) { Some(i128(n)) } else { None }
             }
-            Named(name) -> {
-                if self.param_named(env, name) is Some(p) { return self.types.make(Param(p)) }
-                return if self.lookup(env.module, name) is Some(ConstDef(c)) { self.const_item_value(c, depth) } else { ConstUnknownTy }
-            }
+            Named(name) -> { return self.named_value(env, name, depth) }
             Unary(Neg, a) -> if self.const_int(env, a, depth) is Some(a) and a != i128.MIN { Some(-a) } else { None }
             Binary(op, a, b) -> {
                 let a = self.const_int(env, a, depth)

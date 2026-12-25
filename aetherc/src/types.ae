@@ -41,6 +41,19 @@ IntTy has {
         let n = self.width() - (if self.signed { 1 } else { 0 })
         if n >= 127 { i128.MAX } else { (1i128 << n) - 1 }
     }
+
+    // More values than `min` and `max` can say
+    export is_huge(self): bool = not self.signed and self.bits == 128
+
+    // Whether every value of it is also one of another type, on every machine
+    export widens_to(self, to: IntTy): bool {
+        if self.overflow != Trap or to.overflow != Trap or self.signed and not to.signed { return false }
+        let gap: u32 = if to.signed and not self.signed { 1 } else { 0 }
+        let (from, room) = (u32(self.bits), u32(to.bits))
+        if from == 0 { return room == 0 and gap == 0 }
+        // A pointer has at least 16 bits.
+        from + gap <= (if room == 0 { 16 } else { room })
+    }
 }
 
 export type Bound { export id: AbilityId, export args: List } can Eq, Hash, Debug, Trivial   // types
@@ -218,6 +231,40 @@ Types has {
             }
         }
         self.make(new)
+    }
+
+    // The direct parts of a type, in order
+    export parts(self, t: Ty): Vec[Ty] {
+        var found = Vec[Ty].new()
+        when self.kind(t) {
+            Refined(of, _, _) | Simd(of, _) | Slice(of) | RegionPtr(of) | RawPtr(_, of) | Proj(of, _, _) -> found.push(of)
+            Array(a, b) | Fallible(a, b) -> {
+                found.push(a)
+                found.push(b)
+            }
+            Tuple(l) | Adt(_, l) | Any(_, l) | ErrorSet(l) -> found.extend_from(self.lists.items(l))
+            Function(l, ret) -> {
+                for p in self.params.items(l) { found.push(p.ty) }
+                found.push(ret)
+            }
+            _ -> {}
+        }
+        found
+    }
+
+    // The same type with other parts
+    export with_parts(edit self, t: Ty, new: [Ty]): Ty {
+        var i = 0usize
+        self.map_parts(t) { (_, _) =>
+            i += 1
+            new[i - 1]
+        }
+    }
+
+    // Whether a test is true for a type or something in it
+    export contains(self, t: Ty, test: (TyKind) -> bool): bool {
+        if test(self.kind(t)) { return true }
+        self.parts(t).any(part => self.contains(part, test))
     }
 
     export subst(edit self, t: Ty, map: Subst): Ty {

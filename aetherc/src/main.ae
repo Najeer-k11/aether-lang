@@ -1,8 +1,9 @@
 // The AETHER compiler, written in AETHER. It is on its way: so far it reads
-// source text and finds what the names in declarations mean. `compiler/` has
-// the complete one, which is written in Rust.
+// source text, finds what all names mean and checks the types. `compiler/`
+// has the complete one, which is written in Rust.
 import std.{env, fs}
 import aetherc.{analysis, ast_text, lower, names_text, parser, report}
+import aetherc.analysis.Analysis
 import aetherc.names.Names
 import aetherc.parser.Parsed
 
@@ -15,6 +16,7 @@ extern "c" {
 const Usage: str = """
     usage: aetherc <command> <file.ae | package directory>...
 
+      types    show the type of every variable, and all type errors
       names    print all declarations and what their names mean; with `--all`,
                those of the library too
       tree     print the syntax tree of a file; with `--interface`, the bodies of
@@ -27,7 +29,7 @@ main() {
     more_stack()
     var words = Vec[String].new()
     for a in env.args().skip(1) { words.push(String.from(a)) }
-    if words.len < 2 or not ["names", "tree", "tokens", "ast"].any(c => words[0] == c) {
+    if words.len < 2 or not ["types", "names", "tree", "tokens", "ast"].any(c => words[0] == c) {
         eprint(Usage)
         return stop(2)
     }
@@ -36,6 +38,8 @@ main() {
     for path in words[1..<words.len] {
         if path == "--interface" or path == "--all" { option = true } else if command == "names" {
             errors += show_names(path, option)
+        } else if command == "types" {
+            errors += show_types(path)
         } else { errors += show_syntax(path, command, option) }
     }
     if errors > 0 {
@@ -65,11 +69,41 @@ show_names(path: str, all: bool): usize {
         let text = names_text.show(a.program, a.modules, all)
         print(text[0..<text.len - 1])
     }
+    show_mistakes(a)
+}
+
+show_mistakes(a: Analysis): usize {
     for m in a.mistakes {
         let s = a.sources[m.file]
         eprint(report.show(s.file.path, s.parsed.src, m.what))
     }
     a.mistakes.len
+}
+
+show_types(path: str): usize {
+    let read = analysis.load(path) catch { e -> {
+        eprint("error: {path}: {e}")
+        return 1
+    } }
+    let a = analysis.with_types(move read)
+    var text = String.new()
+    // They are in the order of the source, so lines can be counted on the way.
+    var (last, line, at) = (usize.MAX, 1usize, 0usize)
+    for l in a.locals {
+        let Some(file) = a.file_of(l.module) else { continue }
+        if file != last {
+            last = file
+            line = 1
+            at = 0
+        }
+        let s = a.sources[file]
+        let to = usize(l.span.start)
+        line += s.parsed.src.bytes()[at..<to].count(b => b == b'\n')
+        at = to
+        text.write_fmt("{s.file.path}:{line}: {a.program.text(l.name)}: {a.program.show(l.ty)}\n")
+    }
+    if not text.is_empty() { print(text[0..<text.len - 1]) }
+    show_mistakes(a)
 }
 
 show_syntax(path: str, command: str, interface: bool): usize {

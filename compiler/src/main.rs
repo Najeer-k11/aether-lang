@@ -16,7 +16,7 @@ usage: aetherc <command> <file.ae | package directory>...
   run      check a program, then run it
   build    compile a program, with the C compiler in $CC, clang or gcc;
            `--emit-c` writes the C code instead
-  types    show the inferred type of every variable
+  types    show the inferred type of every variable, and all type errors
   names    print all declarations and what their names mean; with `--all`,
            those of the library too
   mir      print the control-flow graph of every function
@@ -252,6 +252,8 @@ fn check(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
         let (analysis, graphs) = aetherc::mir(&borrowed);
         print!("{graphs}");
         analysis
+    } else if command == "types" {
+        aetherc::types(&borrowed)
     } else {
         aetherc::analyze(&borrowed)
     };

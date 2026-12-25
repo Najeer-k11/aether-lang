@@ -1,0 +1,117 @@
+// What the type checker finds out about each expression. The next steps use
+// this instead of working out names and types once more.
+import aetherc.ast.{Convention, ExprId, List, Span}
+import aetherc.exhaust.Pat
+import aetherc.names.Sym
+import aetherc.types.{AbilityId, ConstId, FnId, NoTy, ParamId, Subst, Ty}
+
+// A step from a value to a part of it
+export type Part =
+    | FieldPart(u32)             // of a record or tuple
+    | LenPart                    // the length of a sequence, which is apart from its elements
+    | VariantPart(u32, u32)      // a field of a variant
+    | MemberPart(u32)            // the error itself, which is this one of several
+    | ElementPart(Place)
+    | Behind(Pointer)
+Part can Eq, Ord, Hash, Debug, Trivial
+
+export type Place =
+    | AtLocal(u32)               // the value of this variable when the program runs
+    | FromEnd(u32)               // 1 is the last element
+    | AllBut(u32, u32)           // without so many at the start and at the end
+    | AtNumber(u64)
+    | AtVar(u32)                 // a variable of the graph that never changes
+Place can Eq, Ord, Hash, Debug, Trivial
+
+export type Pointer =
+    | Owned                      // `Own[T]`: what is in it belongs to the value
+    | Seen                       // `^T`, `str`, `[T]`: only for reading
+    | Raw                        // `*T`: nothing is known about it
+    | Static                     // a `static var`, which only `trust` can use
+Pointer can Eq, Ord, Hash, Debug, Trivial
+
+export type Callee =
+    | CallsFn(FnId)
+    | CallsValue                 // a closure or another function value
+    | Builds                     // a record or variant
+    | Converts                   // `u8(x)`, `Meters(x)`
+Callee can Eq, Debug, Trivial
+
+// `declared` is the type with its type parameters.
+export type ParamFact { export convention: Convention, export ty: Ty, export declared: Ty } can Trivial
+
+export type CallFact {
+    export callee: Callee
+    export params: List          // Facts.params; the value before the `.` comes first
+    export on_value: bool        // `x.f()`
+    export args: List            // Facts.slots
+    export types: List           // Facts.type_args
+    export variant: u32?         // the one that is built
+    export optional: bool        // `x?.f()`
+} can Trivial
+
+// What a name or path stands for that isn't a variable
+export type Global =
+    | ConstUse(ConstId, List)    // Facts.type_args
+    | ParamUse(ParamId)          // a value that is known when compiling
+    | VariantUse(u32)
+    | FnUse(FnId, List)          // Facts.type_args
+    | LimitUse(bool)             // `u8.MAX` or `u8.MIN`
+    | AbilityConstUse(AbilityId, Sym, Ty) // `T.ZERO`, for this type
+Global can Trivial
+
+// A name in a pattern: which part of the value it stands for
+export type Binding {
+    export path: List            // Facts.path
+    export ty: Ty
+    export in_drop: bool         // it is inside of something that cleans up after itself
+} can Trivial
+
+// `a | b` in a pattern: where it is, and what can be there
+export type Choice { export path: List, export ty: Ty, export pats: List } can Trivial // Facts.path, Facts.pat_list
+
+// The method `each` that a `for` loop uses
+export type EachFact { export f: FnId, export types: List } can Trivial
+
+// Everything about the bodies in one module
+export type Facts {
+    export types: Vec[Ty]        // for each expression
+    export globals: Vec[bool]    // whether it is a constant, function or variant, and no variable
+    export statics: Vec[bool]    // whether it is in memory that is always there
+    export functions: Map[ExprId, FnId] // functions that are used as values
+    export calls: Map[ExprId, CallFact]
+    export bindings: Map[Span, Binding]
+    export each: Map[ExprId, EachFact]  // for what a loop goes through
+    export resolved: Map[ExprId, Global]
+    export pats: Map[Span, Pat]
+    export choices: Map[Span, Choice]
+
+    export params: Vec[ParamFact]
+    export slots: Vec[u32?]      // for each argument, the parameter that it belongs to
+    export type_args: Vec[(ParamId, Ty)]
+    export path: Vec[Part]
+    export pat_list: Vec[Pat]
+}
+
+Facts has {
+    export new(exprs: usize): Facts = Facts(
+        Vec[Ty].filled(NoTy, len: exprs), Vec[bool].filled(false, len: exprs), Vec[bool].filled(false, len: exprs),
+        Map[ExprId, FnId].new(), Map[ExprId, CallFact].new(), Map[Span, Binding].new(), Map[ExprId, EachFact].new(),
+        Map[ExprId, Global].new(), Map[Span, Pat].new(), Map[Span, Choice].new(), Vec[ParamFact].new(), Vec.new(),
+        Vec[(ParamId, Ty)].new(), Vec[Part].new(), Vec[Pat].new()
+    )
+
+    // In a fixed order, so that equal arguments are equal lists
+    export add_type_args(edit self, map: Subst): List {
+        var list = Vec[(ParamId, Ty)].new()
+        for i in 0..<map.pairs.len {
+            let (p, _) = map.pairs[i]
+            // A later one replaces those before it.
+            if not list.any(x => x.0 == p) and map.get(p) is Some(t) { list.push((p, t)) }
+        }
+        list.sort_by((a, b) => a.0.cmp(b.0))
+        let from = u32(self.type_args.len)
+        self.type_args.extend_from(list)
+        List(from, u32(list.len))
+    }
+}

@@ -1,0 +1,515 @@
+// Checks patterns, and the arms of `when` and `catch`. The names in them
+// become variables.
+import core.mem
+import aetherc.ast.{Arm, ExprId, List, Name, PatArg, Pattern, PatternId, Span}
+import aetherc.check.{Checker, Local, Want, plural}
+import aetherc.exhaust.{Pat, WildPat}
+import aetherc.facts.{Binding, Choice, Part}
+import aetherc.names.Sym
+import aetherc.program.{Best, say}
+import aetherc.types.{NoTy, Subst, Ty, TypeId, pair_up}
+
+// What has fields: `this tuple` or a name
+type Owner = ThisTuple | Called(Sym) can Trivial
+
+Checker has {
+    // Looks through pointers, which patterns don't see.
+    export pointee(edit self, t: Ty): Ty {
+        var t = self.p.shallow(t)
+        repeat {
+            let to: Ty? = when self.p.kind(t) {
+                RegionPtr(to) -> Some(to)
+                RawPtr(_, to) if self.trusted() -> Some(to)
+                _ -> self.p.first_of(t, OwnType)
+            }
+            let Some(to) = to else { break }
+            t = self.p.shallow(to)
+        }
+        t
+    }
+
+    // The same inside of a pattern, where the way is remembered
+    enter(edit self, t: Ty): Ty {
+        var t = self.p.shallow(t)
+        repeat {
+            when self.p.kind(t) {
+                RegionPtr(to) -> {
+                    self.work.path.push(Behind(Seen))
+                    t = to
+                }
+                RawPtr(_, to) if self.trusted() -> {
+                    self.work.path.push(Behind(Raw))
+                    t = to
+                }
+                _ -> {
+                    let Some(to) = self.p.first_of(t, OwnType) else { break }
+                    self.work.path.push(Behind(Owned))
+                    t = to
+                }
+            }
+            t = self.p.shallow(t)
+        }
+        t
+    }
+
+    pattern_kept(self, p: PatternId): Pattern = self.ast().patterns[usize(p)]
+
+    // Keeps the way to the current part.
+    keep_path(edit self): List {
+        let m = self.module().at()
+        let from = u32(self.facts[m].path.len)
+        self.facts[m].path.extend_from(self.work.path)
+        List(from, u32(self.work.path.len))
+    }
+
+    bind_name(edit self, name: Name, ty: Ty, is_mutable: bool) {
+        let path = self.keep_path()
+        self.facts[self.module().at()].bindings.insert(name.span, Binding(path, ty, self.work.in_drop))
+        self.work.bindings.push(name.span)
+        if self.work.bound.contains(name.text) { self.error(name.span, "`{self.text(name.text)}` is bound twice in this pattern") }
+        self.work.bound.push(name.text)
+        self.add_local(name.text, Some(name.span), ty, is_mutable, FixVar)
+    }
+
+    // Compares a pattern with a type. Its names are added to this scope.
+    export pattern(edit self, p: PatternId, ty: Ty, is_mutable: bool): Pat {
+        var (bound, path) = (Vec[Sym].new(), Vec[Part].new())
+        mem.swap(edit bound, edit self.work.bound)
+        mem.swap(edit path, edit self.work.path)
+        let pat = self.inner_pattern(p, ty, is_mutable)
+        self.work.bound = move bound
+        self.work.path = move path
+        self.facts[self.module().at()].pats.insert(self.pattern_kept(p).span, pat)
+        pat
+    }
+
+    inner_pattern(edit self, p: PatternId, ty: Ty, is_mutable: bool): Pat {
+        let depth = self.work.path.len
+        let pat = self.pattern_here(p, ty, is_mutable)
+        self.work.path.truncate(depth)
+        pat
+    }
+
+    pattern_at(edit self, step: Part, p: PatternId, ty: Ty, is_mutable: bool): Pat {
+        self.work.path.push(step)
+        let pat = self.inner_pattern(p, ty, is_mutable)
+        self.work.path.pop()
+        pat
+    }
+
+    pattern_here(edit self, id: PatternId, ty: Ty, is_mutable: bool): Pat {
+        let p = self.pattern_kept(id)
+        when p.kind {
+            BadPattern | Wildcard -> WildPat
+            Bind(name, changes) -> {
+                self.bind_name(name, ty, is_mutable or changes)
+                WildPat
+            }
+            As(inner, name) -> {
+                self.bind_name(name, ty, is_mutable)
+                self.inner_pattern(inner, ty, is_mutable)
+            }
+            Literal(e) -> self.literal_pattern(e, ty)
+            Between(a, b, inclusive) -> {
+                let a = self.literal_pattern(a, ty)
+                let b = self.literal_pattern(b, ty)
+                if self.p.pats.kind(a) is Range(lo, _) and self.p.pats.kind(b) is Range(hi, _) {
+                    let hi = if inclusive { hi } else { hi - 1 }
+                    if lo > hi { self.error(p.span, say("this range is empty")) }
+                    return self.p.pats.make(Range(lo, hi))
+                }
+                self.error(p.span, say("only integers and characters can be matched with a range"))
+                WildPat
+            }
+            Either(options) -> self.either(p.span, options, ty, is_mutable)
+            Parts(args) -> self.tuple_pattern(p.span, args, ty, is_mutable)
+            Items(args) -> self.slice_pattern(p.span, args, ty, is_mutable)
+            Case(path, args) -> self.path_pattern(p.span, path, args, ty, is_mutable)
+        }
+    }
+
+    either(edit self, span: Span, options: List, ty: Ty, is_mutable: bool): Pat {
+        let before = self.work.bound.len
+        let options = Vec[u32].from(self.ast().ids[options.indices()])
+        var pats = Vec[Pat].new()
+        pats.push(self.inner_pattern(options[0], ty, is_mutable))
+        let first = Vec[Sym].from(self.work.bound[before..<self.work.bound.len])
+        for o in options[1..<options.len] {
+            var names = Vec[Sym].new()
+            mem.swap(edit names, edit self.work.bound)
+            self.open_scope()
+            pats.push(self.inner_pattern(o, ty, is_mutable))
+            let from = self.work.scopes[self.work.scopes.len - 1]
+            let made = Vec[Local].from(self.work.locals[from..<self.work.locals.len])
+            self.close_scope()
+            mem.swap(edit names, edit self.work.bound)
+            let at = self.pattern_kept(o).span
+            if names.len != first.len or not first.all(n => names.contains(n)) {
+                self.error(at, say("every alternative of a pattern must bind the same names"))
+                continue
+            }
+            for l in made {
+                let Some(other) = self.local(l.name) else { continue }
+                if self.p.unify(other.ty, l.ty) { continue }
+                let (a, b) = (self.p.shown(other.ty), self.p.shown(l.ty))
+                self.error(at, "`{self.text(l.name)}` is `{a}` in one alternative and `{b}` in another")
+            }
+        }
+        let path = self.keep_path()
+        let m = self.module().at()
+        let from = u32(self.facts[m].pat_list.len)
+        self.facts[m].pat_list.extend_from(pats)
+        self.facts[m].choices.insert(span, Choice(path, ty, List(from, u32(pats.len))))
+        self.work.choices.push(span)
+        let l = self.p.pats.list(pats)
+        self.p.pats.make(Either(l))
+    }
+
+    tuple_pattern(edit self, span: Span, args: List, ty: Ty, is_mutable: bool): Pat {
+        let t = self.enter(ty)
+        var parts = Vec[Ty].new()
+        when self.p.kind(t) {
+            Tuple(l) -> parts.extend_from(self.p.types_in(l))
+            Infer(_) if not self.has_rest(args) -> {
+                for _ in 0..<args.count { parts.push(self.p.fresh(Anything, span)) }
+                let l = self.p.types.lists.add(parts)
+                let tuple = self.p.types.make(Tuple(l))
+                self.p.unify(t, tuple)
+            }
+            Unknown -> { return self.failed_pattern(args) }
+            _ -> {
+                let shown = self.p.shown(t)
+                self.error(span, "a tuple pattern can't match `{shown}`")
+                return self.failed_pattern(args)
+            }
+        }
+        var fields = Vec[(Sym, Ty)].new()
+        for (i, t) in parts.enumerate() {
+            let number: String = "{i}"
+            fields.push((self.p.names.add(number), t))
+        }
+        let pats = self.field_patterns(args, fields, None, span, ThisTuple, is_mutable)
+        let l = self.p.pats.list(pats)
+        self.p.pats.make(Case(0, l))
+    }
+
+    has_rest(self, args: List): bool = self.ast().pat_args[args.indices()].any(a => if a is Rest(_, _) { true } else { false })
+
+    slice_pattern(edit self, span: Span, args: List, ty: Ty, is_mutable: bool): Pat {
+        let t = self.enter(ty)
+        let Some(elem) = self.p.element(t) else {
+            if t != NoTy {
+                let shown = self.p.shown(t)
+                self.error(span, "a `[...]` pattern can't match `{shown}`")
+            }
+            return self.failed_pattern(args)
+        }
+        if self.p.kind(t) is Slice(_) { self.work.path.push(Behind(Seen)) }
+        var start = args.count
+        for (i, k) in args.indices().enumerate() {
+            if start == args.count and self.ast().pat_args[k] is Rest(_, _) { start = u32(i) }
+        }
+        var (before, after, open) = (Vec[Pat].new(), Vec[Pat].new(), false)
+        for i in 0..<args.count {
+            let left = args.count - i
+            when self.ast().pat_args[usize(args.from + i)] {
+                Rest(name, at) -> {
+                    if open { self.error(at, say("`..` can appear only once here")) }
+                    open = true
+                    after.clear()
+                    if name is Some(n) {
+                        let rest = self.p.types.make(Slice(elem))
+                        self.work.path.push(ElementPart(AllBut(start, left - 1)))
+                        self.bind_name(n, rest, is_mutable)
+                        self.work.path.pop()
+                    }
+                }
+                One(_, q) -> {
+                    let place: Part = if open { ElementPart(FromEnd(left)) } else { ElementPart(AtNumber(u64(before.len))) }
+                    let pat = self.pattern_at(place, q, elem, is_mutable)
+                    if open { after.push(pat) } else { before.push(pat) }
+                }
+            }
+        }
+        let before = self.p.pats.list(before)
+        let after = if open { Some(self.p.pats.list(after)) } else { None }
+        self.p.pats.make(Items(before, after))
+    }
+
+    // Still adds the names, so that they don't lead to more errors.
+    failed_pattern(edit self, args: List): Pat {
+        for i in args.indices() {
+            when self.ast().pat_args[i] {
+                One(_, q) -> { self.inner_pattern(q, NoTy, false) }
+                Rest(Some(n), _) -> self.bind_name(n, NoTy, false)
+                Rest(None, _) -> {}
+            }
+        }
+        WildPat
+    }
+
+    literal_pattern(edit self, e: ExprId, ty: Ty): Pat {
+        let t = self.pointee(ty)
+        let found = self.check(e, Like(t))
+        let at = self.expr_at(e)
+        if not self.p.unify(found, t) and not self.p.converts(t, found, true) and not self.p.converts(found, t, true) {
+            let (a, b) = (self.p.shown(t), self.p.shown(found))
+            self.error(at.span, "a value of type `{a}` can't be compared with `{b}`")
+            return WildPat
+        }
+        if at.kind is Int(n, _) and self.ast().ints[usize(n)] > u128(i128.MAX) and self.p.shape_of(t) is Int(i) and i.is_huge() {
+            self.error_help(at.span, say("numbers above `i128.MAX` can't be matched yet"), say("compare with `==` instead"))
+        }
+        self.literal_value(e)
+    }
+
+    one_value(edit self, v: i128): Pat = self.p.pats.make(Range(v, v))
+
+    exactly(edit self, text: str): Pat {
+        let s = self.p.names.add(text)
+        self.p.pats.make(Exact(s))
+    }
+
+    literal_value(edit self, e: ExprId): Pat = when self.expr_at(e).kind {
+        Int(n, _) -> self.one_value(i128(self.ast().ints[usize(n)].min(u128(i128.MAX))))
+        Char(c) -> self.one_value(i128(u32(c)))
+        Byte(b) -> self.one_value(i128(b))
+        Bool(b) -> self.one_value(if b { 1 } else { 0 })
+        Str(s) | Float(s, _) -> self.p.pats.make(Exact(s))
+        ByteStr(s) -> {
+            var pats = Vec[Pat].new()
+            let text = String.from(self.text(s))
+            for c in text.chars() { pats.push(self.one_value(i128(u32(c)))) }
+            let l = self.p.pats.list(pats)
+            self.p.pats.make(Items(l, None))
+        }
+        Unary(Neg, a) -> {
+            let pat = self.literal_value(a)
+            when self.p.pats.kind(pat) {
+                Range(v, _) -> self.one_value(-v)
+                Exact(f) -> {
+                    let text: String = "-{self.text(f)}"
+                    self.exactly(text)
+                }
+                _ -> pat
+            }
+        }
+        _ -> self.exactly("null")
+    }
+
+    path_pattern(edit self, span: Span, path: List, args: List?, ty: Ty, is_mutable: bool): Pat {
+        let t = self.enter(ty)
+        let name = self.ast().names[usize(path.from + path.count - 1)]
+        let members = self.p.error_members(t)
+        let in_set = if self.p.kind(t) is ErrorSet(_) { true } else { false }
+        let written = args else List(0, 0)
+
+        // Which type does the pattern name? With something before the last
+        // name, it is looked up.
+        var wanted: TypeId? = None
+        if path.count > 1 {
+            wanted = self.type_at(List(path.from, path.count - 1))
+            if wanted.is_none() { return self.failed_pattern(written) }
+        }
+        let depth = self.work.path.len
+        for (i, m) in members.enumerate() {
+            self.work.path.truncate(depth)
+            let m = self.enter(m)
+            let Adt(id, targs) = self.p.kind(m) else { continue }
+            if wanted is Some(w) and w != id { continue }
+            let info = self.p.adts[id.at()]
+            var (case, list, is_record) = (0u32, List(0, 0), false)
+            when self.p.shape(id) {
+                Variants(l) -> {
+                    let Some(v) = self.variant_at(l, name.text) else { continue }
+                    case = v
+                    list = self.p.variants[usize(l.from + v)].fields
+                }
+                Record(l) if info.name == name.text -> {
+                    list = l
+                    is_record = true
+                }
+                _ -> { continue }
+            }
+            let map = pair_up(self.p.params_in(info.env.params), self.p.types_in(targs))
+            let fields = self.named_fields(list, map)
+            if in_set { self.work.path.push(MemberPart(u32(i))) }
+            var inner = Vec[Pat].new()
+            if args is Some(args) {
+                let outer = self.work.in_drop
+                if self.p.has_ability(m, "Drop") { self.work.in_drop = true }
+                inner = self.field_patterns(args, fields, if is_record { None } else { Some(case) }, span, Called(name.text), is_mutable)
+                self.work.in_drop = outer
+            } else {
+                if fields.len > 0 {
+                    let text = self.text(name.text)
+                    let help: String = "write `{text}(..)` to ignore them"
+                    self.error_help(span, "`{text}` has fields", move help)
+                }
+                for _ in fields { inner.push(WildPat) }
+            }
+            self.work.path.truncate(depth)
+            let l = self.p.pats.list(inner)
+            let pat = self.p.pats.make(Case(case, l))
+            if not in_set { return pat }
+            let l = self.p.pats.list([pat])
+            return self.p.pats.make(Case(u32(i), l))
+        }
+
+        if args.is_none() and path.count == 1 and self.p.lookup(self.module(), name.text) is Some(ConstDef(c)) {
+            let found = self.const_type(c)
+            self.convert(span, found, t, true)
+            let value = self.p.named_value(self.p.i.env, name.text, 0)
+            if self.p.kind(value) is ConstInt(v) { return self.one_value(v) }
+            let text: String = "const {self.text(name.text)}"
+            return self.exactly(text)
+        }
+        if t != NoTy { self.no_variant(t, name, members) }
+        self.failed_pattern(written)
+    }
+
+    no_variant(edit self, t: Ty, name: Name, members: [Ty]) {
+        let shown = self.p.shown(t)
+        var known = Vec[Sym].new()
+        for m in members {
+            if self.p.shape_of(m) is Adt(id, _) and self.p.shape(id) is Variants(l) {
+                for v in self.p.variants[l.indices()] { known.push(v.name) }
+            }
+        }
+        let help = self.suggest(name.text, known)
+        self.error_help(name.span, "`{shown}` has no variant `{self.text(name.text)}`", move help)
+    }
+
+    // A help text with the name that is most like another one, or nothing
+    export suggest(self, name: Sym, known: [Sym]): String {
+        var best = Best.new(self.text(name))
+        for k in known { best.try_with(self.text(k)) }
+        best.help()
+    }
+
+    export variant_at(self, variants: List, name: Sym): u32? {
+        for (i, v) in self.p.variants[variants.indices()].enumerate() { if v.name == name { return Some(u32(i)) } }
+        None
+    }
+
+    named_fields(edit self, l: List, map: Subst): Vec[(Sym, Ty)] {
+        var found = Vec[(Sym, Ty)].new()
+        for i in l.indices() {
+            let f = self.p.fields[i]
+            found.push((f.name, self.p.types.subst(f.ty, map)))
+        }
+        found
+    }
+
+    // The type that a path such as `Shape` or `net.Error` names
+    type_at(edit self, path: List): TypeId? {
+        let m = self.module()
+        var def = self.p.lookup(m, self.ast().names[usize(path.from)].text)
+        for i in path.indices().skip(1) {
+            let Some(d) = def else { break }
+            def = self.p.member(m, d, self.ast().names[i].text)
+        }
+        if def is Some(TypeDef(id)) {
+            let Alias(t) = self.p.shape(id) else { return Some(id) }
+            return if self.p.shape_of(t) is Adt(id, _) { Some(id) } else { None }
+        }
+        let last = self.ast().names[usize(path.from + path.count - 1)]
+        self.error(last.span, "`{self.text(last.text)}` isn't a type")
+        None
+    }
+
+    field_patterns(
+        edit self, args: List, fields: [(Sym, Ty)], variant: u32?, span: Span, owner: Owner, is_mutable: bool
+    ): Vec[Pat] {
+        var given = Vec[Pat?].new()
+        for _ in fields { given.push(None) }
+        var (next, count, has_rest, extra) = (0usize, 0usize, false, false)
+        for k in args.indices() {
+            when self.ast().pat_args[k] {
+                Rest(name, _) -> {
+                    has_rest = true
+                    if name is Some(n) { self.error(n.span, say("`..name` is only possible in a `[...]` pattern")) }
+                }
+                One(label, q) -> {
+                    count += 1
+                    var i = next
+                    if label is Some(l) {
+                        i = fields.len
+                        for (n, f) in fields.enumerate() { if i == fields.len and f.0 == l.text { i = n } }
+                        if i == fields.len {
+                            self.error(l.span, "{self.owner_text(owner)} has no field `{self.text(l.text)}`")
+                            self.inner_pattern(q, NoTy, is_mutable)
+                            continue
+                        }
+                    } else { next += 1 }
+                    if i >= fields.len {
+                        extra = true
+                        self.inner_pattern(q, NoTy, is_mutable)
+                    } else if given[i].is_some() {
+                        self.error(self.pattern_kept(q).span, "the field `{self.text(fields[i].0)}` is matched twice")
+                    } else {
+                        let step: Part = if variant is Some(v) { VariantPart(v, u32(i)) } else { FieldPart(u32(i)) }
+                        given[i] = Some(self.pattern_at(step, q, fields[i].1, is_mutable))
+                    }
+                }
+            }
+        }
+        if extra or given.any(g => g.is_none()) and not has_rest {
+            let message: String = "{self.owner_text(owner)} has {plural(fields.len, "field")}, but this pattern has {count}"
+            self.error_help(span, move message, if extra { String.new() } else { say("add `..` to ignore the others") })
+        }
+        var pats = Vec[Pat].new()
+        for g in given { pats.push(g else WildPat) }
+        pats
+    }
+
+    owner_text(self, o: Owner): String = when o { ThisTuple -> say("this tuple"), Called(name) -> "`{self.text(name)}`" }
+
+    // The arms of a `when` or `catch`. Returns the type of all of them
+    // together with what was there before.
+    export arms(edit self, arms: List, ty: Ty, span: Span, want: Want, what: str, joined: Ty?): Ty? {
+        let ty = self.p.full(ty)
+        var joined = joined
+        var rows = Vec[Pat].new()
+        let errors = self.p.errors.len
+        for i in arms.indices() {
+            let arm = self.ast().arms[i]
+            self.open_scope()
+            var pat = WildPat
+            if arm.pattern is Some(p) {
+                let arm_ty = self.left_over(p, ty, rows)
+                pat = self.pattern(p, arm_ty, false)
+            }
+            if self.p.errors.len == errors and not self.p.reachable(ty, rows, pat) {
+                let at = if arm.pattern is Some(p) { self.pattern_kept(p).span } else { arm.span }
+                self.error(at, say("this case can never be reached, because earlier ones cover it"))
+            }
+            if arm.guard is Some(g) { self.condition(g) }
+            let t = self.check(arm.body, want)
+            joined = self.join(joined, t, self.span(arm.body), want)
+            if arm.guard.is_none() { rows.push(pat) }
+            self.close_scope()
+        }
+        // Broken patterns would only lead to confusing examples.
+        if self.p.errors.len == errors and self.p.missing(ty, rows) is Some(example) {
+            let help: String = "add an arm `{example} -> ...`, or `else -> ...` for everything else"
+            self.error_help(span, "this `{what}` doesn't cover every case: `{example}` is missing", move help)
+        }
+        joined
+    }
+
+    // In the last arm of a `catch`, a name stands only for the errors that
+    // are left.
+    left_over(edit self, p: PatternId, ty: Ty, rows: [Pat]): Ty {
+        let is_name = if self.pattern_kept(p).kind is Bind(_, _) { true } else { false }
+        let ErrorSet(l) = self.p.kind(ty) else { return ty }
+        if not is_name { return ty }
+        var left = Vec[Ty].new()
+        for i in 0..<l.count {
+            let inner = self.p.pats.list([WildPat])
+            let pat = self.p.pats.make(Case(i, inner))
+            if self.p.reachable(ty, rows, pat) { left.push(self.p.types_in(l)[usize(i)]) }
+        }
+        self.p.types.error_set(left)
+    }
+}

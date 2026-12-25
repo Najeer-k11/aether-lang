@@ -2357,9 +2357,17 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
     }
 
+    /// `x.subscript(i)` isn't a way to write `x[i]`.
+    fn not_by_name(&mut self, f: FnId, span: Span) {
+        if self.i.p.func(f).decl.subscript {
+            self.error_help(span, "a `subscript` can't be called by its name", "write `x[...]`");
+        }
+    }
+
     /// A function used as a value.
     fn function_value(&mut self, f: FnId, mut map: Map, explicit: &[Ty], e: &Expr) -> Ty {
         let sig = self.i.p.func(f).sig.clone();
+        self.not_by_name(f, e.span);
         if sig.uses_trust {
             // Whoever calls it later doesn't know that it is unsafe.
             self.needs_trust(e.span, &format!("using `{}` as a value", sig.name));
@@ -2749,6 +2757,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         want: Want,
     ) -> Ty {
         let sig = self.i.p.func(f).sig.clone();
+        self.not_by_name(f, e.span);
         let (ret, errors) = self.result_of(f);
         self.generic_arguments(&sig, &mut map, explicit, e.span);
         if sig.uses_trust {

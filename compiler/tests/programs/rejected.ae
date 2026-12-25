@@ -1012,3 +1012,164 @@ f() uses trust, io { }
 // error 5: unknown name `Nope`
 // error 5: `Display` takes 0 type arguments, found 1
 // error 5: `W` already has the ability `Eq`
+
+//// subscripts_by_name
+type Bag { items: Vec[i64] }
+Bag has { subscript(i: usize): i64 { yield self.items[i] } }
+main() {
+    let b = Bag(Vec.from([4, 5]))
+    print(b[1])
+    print(b.subscript(1)) // ✗
+    let m = Map[i64, i64].new()
+    let f = Map[i64, i64].subscript // ✗
+}
+// error 6: a `subscript` can't be called by its name [write `x[...]`]
+// error 8: a `subscript` can't be called by its name [write `x[...]`]
+
+//// rare_patterns
+type Pair { a: i64, b: i64 }
+type Cell = | Num(n: i64) | Name(s: String) | Both(n: i64, s: String)
+either(c: Cell) {
+    when c { Num(x) | Name(x) -> print(1), _ -> print(2) }
+    when c { Num(x) | Both(x, _) -> print(x), Both(..rest) -> print(3), _ -> print(2) }
+    when c { Num -> print(1), _ -> print(2) }
+}
+lists(xs: [i64], n: i64) {
+    when n { [a, b] -> print(a), _ -> print(1) }
+    when xs { [a, .., b, .., c] -> print(a), _ -> print(1) }
+    when xs { [first, ..rest] -> print(first), [] -> print(0) }
+}
+fields(p: Pair) {
+    let Pair(a: x, a: y) = p
+    let Pair(a: x, c: y) = p
+    let Pair(a, ..rest) = p
+}
+loops(xs: [i64?]) {
+    for Some(x) in xs { print(x) }
+    let f = (Some(x): i64?) => x
+    let g: (i64) -> i64 = edit x => x
+}
+// error 4: `x` is `i64` in one alternative and `String` in another
+// error 5: `..name` is only possible in a `[...]` pattern
+// error 6: `Num` has fields [write `Num(..)` to ignore them]
+// error 9: a `[...]` pattern can't match `i64`
+// error 10: `..` can appear only once here
+// error 14: `Pair` has 2 fields, but this pattern has 2 [add `..` to ignore the others]
+// error 14: the field `a` is matched twice
+// error 15: `Pair` has 2 fields, but this pattern has 2 [add `..` to ignore the others]
+// error 15: `Pair` has no field `c`
+// error 16: `..name` is only possible in a `[...]` pattern
+// error 19: this pattern doesn't match every value, for example `None` [use a plain name here and match inside the loop]
+// error 20: this pattern doesn't match every value, for example `None` [use a plain name and match inside the closure]
+// error 21: expected `(i64) -> i64`, found `(edit i64) -> i64`
+// error 21: this closure isn't given a value that it may change or keep
+
+//// rare_values
+type Money { amount: i64 }
+Money has { more(edit self) { self.amount += 1 }, zero(): Money = Money(0) }
+name(first: str, by last: str, age: i64 = 3): str = first
+some_time(): i64? = None
+texts(n: i64) {
+    const LIMIT: i64 = 3
+    LIMIT = 4
+    let s: str = "{n}"
+    let t = String.from("{n}")
+    let u: i64 = "{n}"
+    for c in "abc" { print(c) }
+    for c in t { print(c) }
+}
+options(m: Money?, n: Money) {
+    let a = try some_time()
+    let b = n?.amount
+    let c = m?.amount
+    n?.more()
+    m.zero()
+    m.more()
+    let d = m.amount
+}
+arguments(m: Money) {
+    name("a", last: "b")
+    name("a", first: "c", by: "b")
+    name("a", "b")
+    name(..m)
+    Money(amount: 1, amount: 2)
+    Money(1, 2)
+}
+indexes(xs: [i64], m: Map[i64, i64]) {
+    print(xs[1, 2])
+    print(xs[])
+    print(m[1, 2])
+    print(xs[i64?])
+    print(xs["a"])
+}
+info[T](x: T) { print(T.info) }
+// error 7: `LIMIT` can't be changed [constants never change]
+// error 10: expected `i64`, found `Format`
+// error 11: `for` can't go through a value of type `str` [choose what to visit: `.chars()`, `.bytes()` or `.lines()`]
+// error 12: `for` can't go through a value of type `String` [choose what to visit: `.chars()`, `.bytes()` or `.lines()`]
+// error 15: `try` passes on errors, but this is an optional value [use `else { return None }`]
+// error 16: `?.` needs an optional value on its left
+// error 18: `?.` needs an optional value on its left
+// error 19: `Money?` has no method `zero`
+// error 20: `Money?` has no method `more` [the value may be `None`; use `?.more(...)` or take it out first]
+// error 21: `Money?` has no field `amount` [the value may be `None`; use `?.amount` or take the `Money` out first]
+// error 24: `name` also needs a value for `by`
+// error 24: `name` has no parameter `last` [callers write `by:`]
+// error 25: `first` is given twice
+// error 26: this argument needs its label [write `by: ...`]
+// error 27: `name` also needs a value for `first`, `by`
+// error 27: `..` is only possible when building a record
+// error 28: the field `amount` is given twice
+// error 29: `Money` has only 1 field
+// error 32: exactly one index is needed here
+// error 33: exactly one index is needed here
+// error 34: this needs 1 index, found 2
+// error 35: expected an index, found a type
+// error 36: an index must be a `usize`, found `str` [convert it with `usize(...)`]
+// error 38: compile-time reflection (`T.info`) isn't supported yet
+
+//// rare_pointers
+type Node { value: i64, list: Vec[i64] }
+Node has { more(edit self) { self.value += 1 }, get(self): i64 = self.value }
+pointers(p: *Node, q: *var Node, r: ^Node, list: *[i64]) {
+    print(p.value)
+    print(q.get())
+    print(list[0])
+    trust "it is only a test" {
+        p.value = 1
+        q.value = 1
+        p.more()
+        q.more()
+    }
+    r.value = 2
+    r.more()
+    let n: Node = r
+}
+// error 4: reading through a raw pointer is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+// error 5: reading through a raw pointer is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+// error 6: reading through a raw pointer is only allowed inside `trust` [write `trust "why this is safe" { ... }`]
+// error 8: data behind a `*T` pointer can't be changed [use `*var T`]
+// error 10: `more` changes its value, but this pointer is read-only
+// error 13: data behind a `^` pointer can't be changed [put a `RegionCell` in the part that has to change]
+// error 14: `more` changes its value, but this pointer is read-only
+// error 15: expected `Node`, found `^Node` [a `^` pointer is read-only; use `copy` to get a value of your own]
+
+//// rare_blocks
+ability Shape { const SIDES: i32; map[U](self, f: (Self) -> U): U }
+type Square { side: f64 }
+Square can Shape { const SIDES: i64 = 4; map(self, f: (Square) -> i64): i64 = f(self) }
+type Seen { items: [i64], text: str, pair: (i64, [u8]) }
+extern "c" { put(x: i32 in 0..=9, xs: [i32; 4], c: char, t: (i32, i32)); take(p: *var u8): [u8; 2] }
+type Raw = distinct i32 in 0..=9
+extern "c" { more(x: Raw) }
+// error 3: `Shape` needs `SIDES` to be `i32`, found `i64`
+// error 3: `map` needs 1 type parameters here
+// error 4: a field can't hold a view (`[i64]`) [store a `Vec`, or declare a `view type`, which can't outlive what it looks at]
+// error 4: a field can't hold a view (`str`) [store a `String`, or declare a `view type`, which can't outlive what it looks at]
+// error 4: a field can't hold a view (`[u8]`) [store a `Vec`, or declare a `view type`, which can't outlive what it looks at]
+// error 5: the C function `put` can't use the type `i32 in 0..=9` [nothing makes sure that C keeps to this range]
+// error 5: the C function `put` can't use the type `[i32; 4]` [C can't pass a list like this; use a slice or put it into a record]
+// error 5: the C function `put` can't use the type `char` [C's `char` is `u8`]
+// error 5: the C function `put` can't use the type `(i32, i32)`
+// error 5: the C function `take` can't use the type `[u8; 2]` [C can't pass a list like this; use a slice or put it into a record]
+// error 7: the C function `more` can't use the type `i32 in 0..=9` [nothing makes sure that C keeps to this range]

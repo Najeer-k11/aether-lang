@@ -64,6 +64,17 @@ pub fn mir(sources: &[(String, &str)]) -> (Analysis, String) {
     })
 }
 
+/// Checks everything but ownership, for looking at the types of a program.
+pub fn types(sources: &[(String, &str)]) -> Analysis {
+    with_stack(|| {
+        let (parsed, errors) = parse_all(sources);
+        if !errors.is_empty() {
+            return Analysis { errors, well_typed: false, locals: Vec::new() };
+        }
+        typed(sources, &parsed).0
+    })
+}
+
 /// Finds what all names in declarations mean, and returns it as text. With
 /// `all`, the library is in it as well.
 pub fn names(sources: &[(String, &str)], all: bool) -> (Vec<(usize, Diagnostic)>, String) {
@@ -218,15 +229,20 @@ fn analyze_here(sources: &[(String, &str)], code: Option<&mut ownership::Code>) 
     if !errors.is_empty() {
         return (Analysis { errors, well_typed: false, locals: Vec::new() }, None);
     }
-    let (mut program, ids) = load(sources, &parsed);
-    let locals = check::check(&mut program, &ids);
+    let (mut analysis, mut program, ids) = typed(sources, &parsed);
     // Ownership only makes sense for a program whose types are right.
-    let well_typed = program.errors.is_empty();
-    if well_typed {
+    if analysis.well_typed {
         ownership::check(&mut program, &ids, code);
+        analysis.errors = errors_by_file(&program, &ids);
     }
-    let errors = errors_by_file(&program, &ids);
+    (analysis, Some(program))
+}
+
+fn typed(sources: &[(String, &str)], parsed: &[Parse]) -> (Analysis, program::Program, Vec<types::ModId>) {
+    let (mut program, ids) = load(sources, parsed);
+    let locals = check::check(&mut program, &ids);
     let file = |m: types::ModId| ids.iter().position(|i| *i == m);
     let locals = locals.into_iter().filter_map(|l| Some((file(l.module)?, l))).collect();
-    (Analysis { errors, well_typed, locals }, Some(program))
+    let analysis = Analysis { errors: errors_by_file(&program, &ids), well_typed: program.errors.is_empty(), locals };
+    (analysis, program, ids)
 }

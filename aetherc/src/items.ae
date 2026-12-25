@@ -1,0 +1,449 @@
+// Checks declarations: how types are laid out, whether blocks give what an
+// ability asks for, and what C can understand.
+import aetherc.ast
+import aetherc.ast.{Convention, FnDecl, List, Span, TypeRef}
+import aetherc.exhaust.commas
+import aetherc.names.Sym
+import aetherc.program.{Env, FnInfo, Program, say}
+import aetherc.types.{AbilityId, Bound, FnId, ImplId, ModId, NeverTy, NoTy, Subst, Ty, TyKind, TypeId, UnitTy, pair_up}
+
+letter(b: u8): bool = b >= b'a' and b <= b'z' or b >= b'A' and b <= b'Z'
+digit(b: u8): bool = b >= b'0' and b <= b'9'
+
+convention_word(c: Convention): str = when c { Read -> "", Edit -> "edit ", Move -> "move ", Out -> "out " }
+
+Program has {
+    // Starts to work something out, in this place
+    export begin(edit self, env: Env) {
+        self.i.env = env
+        self.i.vars.clear()
+        self.i.log.clear()
+        self.i.depth = 0
+    }
+
+    export check_items(edit self, modules: [ModId]) {
+        for i in 0..<self.adts.len { if modules.contains(self.adts[i].env.module) { self.check_type(TypeId(u32(i))) } }
+        for i in 0..<self.impls.len { if modules.contains(self.impls[i].env.module) { self.check_impl(ImplId(u32(i))) } }
+        for i in 0..<self.fns.len { if modules.contains(self.fns[i].env.module) { self.check_foreign(FnId(u32(i))) } }
+    }
+
+    // ---- C ----
+
+    // A function in `extern "c"` can only use what C knows as well.
+    check_foreign(edit self, f: FnId) {
+        let info = self.fns[f.at()]
+        let d = self.fn_decl(f)
+        let m = info.env.module
+        let Some(foreign) = d.foreign else { return }
+        if self.text(foreign.abi) != "c" {
+            self.error(m, foreign.span, "there is no ABI named `{self.text(foreign.abi)}`", say("write `extern \"c\"`"))
+            return
+        }
+        if foreign.library is Some(l) {
+            let text = self.text(l.text)
+            let good = text.bytes().all(b => letter(b) or digit(b) or "_+-.".bytes().contains(b))
+            if text.is_empty() or text.starts_with('-') or not good {
+                self.error(m, l.span, "`{text}` isn't the name of a library", say("write only its name: `\"SDL3\"` for `libSDL3.so`"))
+                return
+            }
+        }
+        if foreign.symbol is Some(s) {
+            let text = self.text(s.text)
+            let good = text.bytes().all(b => letter(b) or digit(b) or b == b'_')
+            if text.is_empty() or digit(text.bytes()[0]) or not good {
+                self.error(m, s.span, "`{text}` can't be the name of a C function")
+                return
+            }
+        }
+        let has_body = if d.body is NoBody { false } else { true }
+        if has_body {
+            self.error(m, d.name.span, say("functions that C can call aren't available yet"), say("remove `extern \"c\"`"))
+            return
+        }
+        let can_fail = if d.errors is NoErrors { false } else { true }
+        if d.generics.count > 0 or can_fail or info.self_convention.is_some() {
+            let what = if d.generics.count > 0 { "type parameters" } else if info.self_convention.is_some() { "`self`" } else { "errors" }
+            self.error(m, d.name.span, "C has no {what}, so `{self.text(d.name.text)}` can't have them")
+            return
+        }
+        self.check_foreign_types(info, d)
+    }
+
+    check_foreign_types(edit self, info: FnInfo, d: FnDecl) {
+        let m = info.env.module
+        for (i, k) in info.params.indices().enumerate() {
+            let p = self.param_sigs[k]
+            let written = self.ast(m).params[usize(d.params.from) + i]
+            let changes = p.convention == Edit or p.convention == Out
+            if written.default is Some(e) {
+                let span = self.ast(m).exprs[usize(e)].span
+                self.error(m, span, "a parameter of the C function `{self.text(d.name.text)}` can't have a default value")
+            }
+            if p.convention == Move {
+                let help: String = "write `{self.text(p.name)}` without `move`"
+                self.error(m, written.name.span, say("a C function can't take over a value"), move help)
+                continue
+            }
+            // Text gets a zero at its end, and a slice is a pointer to its
+            // first element.
+            let ty: Ty = when self.kind(p.ty) {
+                Str if not changes -> { continue }
+                Slice(e) -> e
+                _ -> p.ty
+            }
+            let span = if written.ty is Some(t) { self.ast(m).types[usize(t)].span } else { written.name.span }
+            self.not_in_c(m, span, ty, d.name.text)
+        }
+        if info.ret is Some(t) and d.ret is Some(written) and t != UnitTy and t != NeverTy {
+            self.not_in_c(m, self.ast(m).types[usize(written)].span, t, d.name.text)
+        }
+    }
+
+    // Reports a type that C doesn't know.
+    not_in_c(edit self, m: ModId, span: Span, t: Ty, name: Sym) {
+        let Some((t, help)) = self.foreign_part(t, 0) else { return }
+        self.error(m, span, "the C function `{self.text(name)}` can't use the type `{self.show(t)}`", say(help))
+    }
+
+    // The part of a type that C doesn't know, with a help text
+    foreign_part(edit self, t: Ty, depth: u32): (Ty, str)? {
+        let help: str = when self.kind(t) {
+            Unknown | Bool | RawPtr(_, _) | Float(32 | 64) -> { return None }
+            Int(i) if i.bits == 0 or i.bits == 8 or i.bits == 16 or i.bits == 32 or i.bits == 64 -> { return None }
+            Int(_) | Float(_) -> "C has integers of 8, 16, 32 and 64 bits, `f32` and `f64`"
+            Char -> "C's `char` is `u8`"
+            Str | Slice(_) -> "use a pointer such as `*u8`; `ptr.text` turns C text into a `String`"
+            Function(_, _) -> "functions that C can call aren't available yet"
+            Refined(_, _, _) -> "nothing makes sure that C keeps to this range"
+            Array(e, _) if depth > 0 -> { return self.foreign_part(e, depth + 1) }
+            Array(_, _) -> "C can't pass a list like this; use a slice or put it into a record"
+            Adt(id, args) -> {
+                let info = self.adts[id.at()]
+                if info.known == OptionType { return Some((t, "a raw pointer can be `null`, so it needs no `?`")) }
+                if self.is_interface(info.env.module) {
+                    return Some((t, "C doesn't know the types of AETHER's library; `str` and slices can be passed to C"))
+                }
+                when self.shape(id) {
+                    Distinct(t) -> { return self.foreign_part(t, depth) }
+                    Record(_) if not self.type_decl(id).like_c -> "write `@repr(C)` before the type to lay it out as C does"
+                    Record(l) if l.count == 0 -> ""
+                    Record(_) if depth > 20 -> { return None }
+                    Record(_) -> {
+                        let map = pair_up(self.params_in(info.env.params), self.types_in(args))
+                        for f in self.field_types(id) {
+                            let f = self.types.subst(f, map)
+                            if self.foreign_part(f, depth + 1) is Some(found) { return Some(found) }
+                        }
+                        return None
+                    }
+                    Variants(_) -> "use an integer such as `i32` for a C `enum`"
+                    _ -> ""
+                }
+            }
+            _ -> ""
+        }
+        Some((t, help))
+    }
+
+    // `Sorted[T]` needs `T` to have the abilities that `Sorted` asks for.
+    export check_arguments(edit self, modules: [ModId]) {
+        for n in 0..<self.applied.len {
+            let a = self.applied[n]
+            let params = self.adts[a.id.at()].env.params
+            if not modules.contains(a.env.module) or params.count != a.args.count { continue }
+            let map = pair_up(self.params_in(params), self.types_in(a.args))
+            for i in params.indices() {
+                let p = self.param_ids[i]
+                for k in self.params[p.at()].bounds.indices() {
+                    let b = self.bounds[k]
+                    let args = self.subst_list(b.args, map)
+                    self.begin(a.env)
+                    let given = map.get(p) else NoTy
+                    if self.implements(given, b.id, args) { continue }
+                    let (name, asked) = (self.adts[a.id.at()].name, self.abilities[b.id.at()].name)
+                    self.error(
+                        a.env.module, a.span,
+                        "`{self.text(name)}` needs a type with the ability `{self.text(asked)}`, but `{self.show(given)}` doesn't have it"
+                    )
+                }
+            }
+        }
+        self.applied.clear()
+    }
+
+    // ---- Types ----
+
+    // The types of all fields, as they are written
+    written_types(self, id: TypeId): Vec[TypeRef] {
+        let a = self.ast(self.adts[id.at()].env.module)
+        var found = Vec[TypeRef].new()
+        when self.type_decl(id).def {
+            Record(l) -> for f in a.fields[l.indices()] { found.push(f.ty) }
+            TupleDef(l) -> found.extend_from(a.ids[l.indices()])
+            Variants(l) -> for v in a.variants[l.indices()] { for f in a.variant_fields[v.fields.indices()] { found.push(f.ty) } }
+            Distinct(t) -> found.push(t)
+            _ -> {}
+        }
+        found
+    }
+
+    check_type(edit self, id: TypeId) {
+        let d = self.type_decl(id)
+        let m = self.adts[id.at()].env.module
+        let written = self.written_types(id)
+        let types = self.field_types(id)
+        if not d.is_view {
+            for i in 0..<types.len.min(written.len) {
+                if self.stored_view(types[i], 0) is Some(seen) {
+                    let owned = when self.kind(seen) { Str -> "store a `String`", Slice(_) -> "store a `Vec`", _ -> "store an owned value" }
+                    let span = self.ast(m).types[usize(written[i])].span
+                    let help: String = "{owned}, or declare a `view type`, which can't outlive what it looks at"
+                    self.error(m, span, "a field can't hold a view (`{self.show(seen)}`)", move help)
+                }
+                if self.not_escaping(m, written[i]) is Some(span) {
+                    self.error(m, span, say("a stored closure must be `escaping`"), say("write `escaping` before the function type"))
+                }
+            }
+        }
+        var seen = Vec[TypeId].new()
+        if self.contains_itself(id, id, edit seen) {
+            self.error(
+                m, d.name.span, "`{self.text(d.name.text)}` contains itself, so it would be infinitely large",
+                say("put the inner value behind `Own[...]`, `^` or a `Vec[...]`")
+            )
+        }
+    }
+
+    // A function type that is stored as a part of this one, but isn't marked
+    not_escaping(self, m: ModId, t: TypeRef): Span? {
+        let t = self.ast(m).types[usize(t)]
+        when t.kind {
+            Function(_, _, _, escaping) -> if escaping { None } else { Some(t.span) }
+            Path(_, l) | Tuple(l) -> self.none_escaping(m, l)
+            Fallible(of, l) -> {
+                if self.not_escaping(m, of) is Some(span) { return Some(span) }
+                self.none_escaping(m, l)
+            }
+            Optional(of) | Slice(of) | Array(of, _) | RegionPtr(of) -> self.not_escaping(m, of)
+            _ -> None
+        }
+    }
+
+    none_escaping(self, m: ModId, l: List): Span? {
+        for t in self.ast(m).ids[l.indices()] { if self.not_escaping(m, t) is Some(span) { return Some(span) } }
+        None
+    }
+
+    // A view inside a type that isn't behind a `^`. Closures are checked by
+    // how they are written.
+    stored_view(self, t: Ty, depth: u32): Ty? {
+        if depth > 20 { return None }
+        let parts: List = when self.kind(t) {
+            Str | Slice(_) -> { return Some(t) }
+            Array(e, _) -> { return self.stored_view(e, depth + 1) }
+            Adt(id, _) if self.type_decl(id).is_view -> { return Some(t) }
+            Tuple(l) | Adt(_, l) -> l
+            _ -> { return None }
+        }
+        for t in self.types_in(parts) { if self.stored_view(t, depth + 1) is Some(found) { return Some(found) } }
+        None
+    }
+
+    contains_itself(edit self, target: TypeId, at: TypeId, edit seen: Vec[TypeId]): bool {
+        if seen.contains(at) { return false }
+        seen.push(at)
+        for t in self.field_types(at) { if self.is_within(target, t, edit seen) { return true } }
+        false
+    }
+
+    is_within(edit self, target: TypeId, t: Ty, edit seen: Vec[TypeId]): bool {
+        when self.kind(t) {
+            Tuple(l) -> {
+                for i in 0..<usize(l.count) { if self.is_within(target, self.types_in(l)[i], edit seen) { return true } }
+                false
+            }
+            Array(e, _) -> self.is_within(target, e, edit seen)
+            Adt(id, args) -> {
+                if id == target or self.contains_itself(target, id, edit seen) { return true }
+                // `T?` has its value inside of itself.
+                self.adts[id.at()].known == OptionType and self.is_within(target, self.types_in(args)[0], edit seen)
+            }
+            _ -> false
+        }
+    }
+
+    // ---- Blocks ----
+
+    check_impl(edit self, id: ImplId) {
+        let env = self.impls[id.at()].env
+        let (ty, span) = (self.impls[id.at()].ty, self.impls[id.at()].span)
+        let Some(bound) = self.impls[id.at()].bound else { return }
+        if ty == NoTy { return }
+        let m = env.module
+        let asked = bound.id
+        let shown = self.show(ty)
+        let name = self.abilities[asked.at()].name
+
+        // What the ability itself needs
+        let map = pair_up(self.params_in(self.abilities[asked.at()].params), self.types_in(bound.args))
+        for i in self.abilities[asked.at()].supers.indices() {
+            let b = self.bounds[i]
+            let args = self.subst_list(b.args, map)
+            self.begin(env)
+            if self.implements(ty, b.id, args) { continue }
+            let needed = self.text(self.abilities[b.id.at()].name)
+            let message: String = "`{shown} can {self.text(name)}` also needs `{shown} can {needed}`"
+            let help: String = "add `{needed}` to the list after `can`"
+            self.error(m, span, move message, move help)
+        }
+
+        // The same ability twice
+        for k in 0..<self.impls_of[asked].len {
+            let other = self.impls_of[asked][k]
+            if other >= id { break }
+            let (theirs, params) = (self.impls[other.at()].ty, self.impls[other.at()].env.params)
+            self.begin(env)
+            let a = self.instantiate(params, Span(0, 0))
+            let b = self.instantiate(env.params, Span(0, 0))
+            let theirs = self.types.subst(theirs, a)
+            let ours = self.types.subst(ty, b)
+            if self.unify(theirs, ours) and self.bounds_hold(params, a) and self.bounds_hold(env.params, b) {
+                self.error(m, span, "`{shown}` already has the ability `{self.text(name)}`")
+                break
+            }
+        }
+
+        if self.impls[id.at()].derived { self.check_derive(id, bound) } else { self.check_members(id, bound, map) }
+    }
+
+    // Whether a block has everything, and nothing else
+    check_members(edit self, id: ImplId, bound: Bound, map: Subst) {
+        let info = (self.impls[id.at()].env, self.impls[id.at()].ty, self.impls[id.at()].span)
+        let (env, ty, span) = info
+        let (m, a) = (env.module, bound.id.at())
+        let name = self.abilities[a].name
+        var missing = Vec[String].new()
+
+        var required = Vec[(Sym, FnId)].from(self.abilities[a].fns.items)
+        required.sort_by((x, y) => self.text(x.0).cmp(self.text(y.0)))
+        for (n, f) in required {
+            if self.impls[id.at()].fns.get(n) is Some(own) { self.compare(id, own, f, bound) } else if self.fn_decl(f).body is NoBody {
+                missing.push("`{self.text(n)}`")
+            }
+        }
+        let l = self.ability_decl(bound.id).members.types
+        for t in self.ast(self.abilities[a].env.module).member_types[l.indices()] {
+            if self.impls[id.at()].types.get(t.name.text).is_none() { missing.push("`type {self.text(t.name.text)}`") }
+        }
+        var consts = Vec[(Sym, Ty)].from(self.abilities[a].consts.items)
+        consts.sort_by((x, y) => self.text(x.0).cmp(self.text(y.0)))
+        for (c, expected) in consts {
+            let Some(own) = self.impls[id.at()].consts.get(c) else {
+                missing.push("`const {self.text(c)}`")
+                continue
+            }
+            var map = copy map
+            map.set(self.abilities[a].self_param, ty)
+            let expected = self.types.subst(expected, map)
+            let Some(found) = self.consts[own.at()].ty else { continue }
+            self.begin(env)
+            if self.unify(found, expected) { continue }
+            let at = self.const_decl(own).name.span
+            self.error(m, at, "`{self.text(name)}` needs `{self.text(c)}` to be `{self.show(expected)}`, found `{self.show(found)}`")
+        }
+        if not missing.is_empty() { self.error(m, span, "`{self.show(ty)} can {self.text(name)}` is missing {commas(missing)}") }
+        for k in 0..<self.impls[id.at()].fns.items.len {
+            let (n, f) = self.impls[id.at()].fns.items[k]
+            if required.any(r => r.0 == n) { continue }
+            let help: String = "put it in `{self.show(ty)} has {{ ... }}`"
+            self.error(m, self.fn_decl(f).name.span, "the ability `{self.text(name)}` has no function `{self.text(n)}`", move help)
+        }
+    }
+
+    // `T can A` without a body: for abilities that the compiler can work out
+    // itself, and for those that need nothing
+    check_derive(edit self, id: ImplId, bound: Bound) {
+        let (env, ty, span) = (self.impls[id.at()].env, self.impls[id.at()].ty, self.impls[id.at()].span)
+        let a = bound.id.at()
+        let (name, core) = (self.abilities[a].name, self.abilities[a].core)
+        let known = when core { Eq | Ord | Hash | Debug | Copy | Trivial | Default -> true, _ -> false }
+        if not known {
+            let no_body = self.abilities[a].fns.items.any(f => if self.fn_decl(f.1).body is NoBody { true } else { false })
+            if no_body or not self.abilities[a].consts.items.is_empty() or self.ability_decl(bound.id).members.types.count > 0 {
+                let help: String = "write `{self.show(ty)} can {self.text(name)} {{ ... }}`"
+                self.error(env.module, span, "`{self.text(name)}` can't be derived", move help)
+            }
+            return
+        }
+        let Adt(adt, args) = self.kind(ty) else { return }
+        let map = pair_up(self.params_in(self.adts[adt.at()].env.params), self.types_in(args))
+        for f in self.field_types(adt) {
+            let f = self.types.subst(f, map)
+            self.begin(env)
+            if self.implements(f, bound.id, ast.Empty) { continue }
+            self.error(
+                env.module, span, "`{self.show(ty)}` can't derive `{self.text(name)}`, because `{self.show(f)}` doesn't have it"
+            )
+            return
+        }
+    }
+
+    // A method must be as the ability asks for.
+    compare(edit self, id: ImplId, own: FnId, required: FnId, bound: Bound) {
+        let (a, b) = (self.fns[own.at()], self.fns[required.at()])
+        let asked = bound.id.at()
+        var map = pair_up(self.params_in(self.abilities[asked].params), self.types_in(bound.args))
+        map.set(self.abilities[asked].self_param, self.impls[id.at()].ty)
+        let (mine, theirs) = (a.generics.count - a.outer, b.generics.count - b.outer)
+        for i in 0..<mine.min(theirs) {
+            let p = self.param_ids[usize(a.generics.from + a.outer + i)]
+            map.set(self.param_ids[usize(b.generics.from + b.outer + i)], self.types.make(Param(p)))
+        }
+        let problem = self.difference(a, b, map)
+        if not problem.is_empty() { self.error(a.env.module, self.fn_decl(own).name.span, copy problem) }
+        // `fmt(self, edit w: Formatter) = ...` gets its result type from the
+        // ability.
+        if a.ret.is_none() and b.ret is Some(ret) { self.fns[own.at()].ret = Some(self.types.subst(ret, map)) }
+    }
+
+    // What is wrong with a method `a`, if `b` is asked for
+    difference(edit self, a: FnInfo, b: FnInfo, map: Subst): String {
+        let name = a.name
+        let (mine, theirs) = (a.generics.count - a.outer, b.generics.count - b.outer)
+        if mine != theirs { return "`{self.text(name)}` needs {theirs} type parameters here" }
+        if a.self_convention != b.self_convention {
+            let needed = when b.self_convention { None -> "no `self`", Some(Read) -> "`self`", Some(Edit) -> "`edit self`", _ -> "`move self`" }
+            return "`{self.text(name)}` must take {needed} here"
+        }
+        if a.params.count != b.params.count {
+            return "`{self.text(name)}` must take {b.params.count} parameters here, found {a.params.count}"
+        }
+        for i in 0..<usize(a.params.count) {
+            let x = self.param_sigs[usize(a.params.from) + i]
+            let y = self.param_sigs[usize(b.params.from) + i]
+            let expected = self.types.subst(y.ty, map)
+            self.begin(a.env)
+            if x.convention == y.convention and self.unify(x.ty, expected) { continue }
+            let (e, f) = (self.shown(expected), self.shown(x.ty))
+            let (c, d) = (convention_word(y.convention), convention_word(x.convention))
+            return "the parameter `{self.text(x.name)}` must be `{c}{e}` here, found `{d}{f}`"
+        }
+        if b.ret is Some(theirs) and a.ret is Some(mine) {
+            let expected = self.types.subst(theirs, map)
+            self.begin(a.env)
+            if not self.unify(mine, expected) {
+                let (e, f) = (self.shown(expected), self.shown(mine))
+                return "`{self.text(name)}` must return `{e}` here, found `{f}`"
+            }
+        }
+        if b.errors is Some(theirs) and a.errors is Some(mine) {
+            let expected = self.types.subst(theirs, map)
+            self.begin(a.env)
+            if not self.errors_fit(mine, expected) {
+                let (e, f) = (self.shown(expected), self.shown(mine))
+                return "`{self.text(name)}` must fail with `{e}` here, found `{f}`"
+            }
+        }
+        String.new()
+    }
+}

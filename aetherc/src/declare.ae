@@ -4,7 +4,8 @@ import aetherc.ast
 import aetherc.ast.{Convention, List, Name, Span}
 import aetherc.names.Sym
 import aetherc.program.{Env, FieldInfo, FnInfo, Module, Owner, ParamInfo, ParamKind, ParamSig, Program, Shape, Table}
-import aetherc.program.{AbilityInfo, ConstInfo, Def, ImplInfo, TypeInfo, VariantInfo, add_to, say}
+import aetherc.program.{AbilityInfo, ConstInfo, Def, ImplInfo, TypeInfo, VariantInfo, add_to, core_ability, known_type, say}
+import aetherc.program.{Core, Known}
 import aetherc.resolve.arguments
 import aetherc.types.{AbilityId, Bound, ConstId, FnId, ImplId, ModId, NeverTy, NoTy, ParamId, Ty, TyKind, TypeId, UnitTy}
 
@@ -56,7 +57,8 @@ Program has {
                 TypeItem(decl) -> {
                     let d = self.ast(m).type_decls[usize(decl)]
                     let id = TypeId(u32(self.adts.len))
-                    self.adts.push(TypeInfo(d.name.text, decl, env, Pending))
+                    let known: Known = if self.is_interface(m) { known_type(self.text(d.name.text)) } else { OrdinaryType }
+                    self.adts.push(TypeInfo(d.name.text, decl, env, Pending, known))
                     self.define(m, d.name, TypeDef(id), d.exported)
                     if d.def is Variants(l) { self.declare_variants(m, id, l) }
                 }
@@ -64,8 +66,9 @@ Program has {
                     let d = self.ast(m).abilities[usize(decl)]
                     let id = AbilityId(u32(self.abilities.len))
                     let self_param = self.new_param(self.names.add("Self"), TypeParam)
+                    let core: Core = if m == self.library("core.prelude") { core_ability(self.text(d.name.text)) } else { OrdinaryAbility }
                     self.abilities.push(AbilityInfo(
-                        d.name.text, decl, env, self_param, ast.Empty, ast.Empty, Table[FnId].new(), Table[Ty].new()
+                        d.name.text, decl, env, self_param, ast.Empty, ast.Empty, Table[FnId].new(), Table[Ty].new(), core
                     ))
                     self.define(m, d.name, AbilityDef(id), d.exported)
                 }

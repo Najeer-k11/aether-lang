@@ -2,6 +2,7 @@
 // `declare.ae` and `resolve.ae` find it out.
 import aetherc.{ast, lower}
 import aetherc.ast.{Ast, Convention, List, Span}
+import aetherc.exhaust.Pats
 import aetherc.names.{Names, Sym}
 import aetherc.syntax.{Diagnostic, Note, Tree}
 import aetherc.types.{AbilityId, Bound, ConstId, FnId, ImplId, ModId, ParamId, Ty, TypeId, Types}
@@ -51,7 +52,34 @@ export type Shape =
 Shape can Debug, Trivial
 
 // `decl` is a place in a list of the module's `Ast`, here and below.
-export type TypeInfo { export name: Sym, export decl: u32, export env: Env, export shape: Shape } can Trivial
+export type TypeInfo { export name: Sym, export decl: u32, export env: Env, export shape: Shape, export known: Known } can Trivial
+
+// Types of the library that the compiler treats in a special way
+export type Known =
+    | OrdinaryType | OptionType | VecType | OwnType | StringType | FixedStringType | FormatType | RangeType | GeneratorType
+    | StreamType
+Known can Eq, Debug, Trivial
+
+export known_type(name: str): Known = when name {
+    "Option" -> OptionType, "Vec" -> VecType, "Own" -> OwnType, "String" -> StringType, "FixedString" -> FixedStringType
+    "Format" -> FormatType, "Range" -> RangeType, "Generator" -> GeneratorType, "Stream" -> StreamType, _ -> OrdinaryType
+}
+
+// Abilities of the prelude that the compiler knows. It decides itself which
+// built-in types have them.
+export type Core =
+    | OrdinaryAbility
+    | Eq | Ord | Hash | Debug | Display | Copy | Trivial | Default | Parse | Zero | Drop
+    | Add | Sub | Mul | Div | Rem | Neg | BitAnd | BitOr | BitXor
+    | Number | Integer | Float
+Core can Eq, Debug, Trivial
+
+export core_ability(name: str): Core = when name {
+    "Eq" -> Eq, "Ord" -> Ord, "Hash" -> Hash, "Debug" -> Debug, "Display" -> Display, "Copy" -> Copy, "Trivial" -> Trivial
+    "Default" -> Default, "Parse" -> Parse, "Zero" -> Zero, "Drop" -> Drop, "Add" -> Add, "Sub" -> Sub, "Mul" -> Mul
+    "Div" -> Div, "Rem" -> Rem, "Neg" -> Neg, "BitAnd" -> BitAnd, "BitOr" -> BitOr, "BitXor" -> BitXor
+    "Number" -> Number, "Integer" -> Integer, "Float" -> Float, _ -> OrdinaryAbility
+}
 
 export type ParamSig {
     export convention: Convention
@@ -123,9 +151,25 @@ export type AbilityInfo {
     export supers: List          // Program.bounds
     export fns: Table[FnId]
     export consts: Table[Ty]
+    export core: Core
 }
 
 export type ConstInfo { export decl: u32, export env: Env, export ty: Ty? } can Trivial // not until it is known
+
+// A type that isn't known yet. It can come from a number such as `2` or
+// `2.5`, and then it has to be one for numbers.
+export type VarKind = Anything | Whole | Broken can Eq, Debug, Trivial
+export type Var { export kind: VarKind, export to: Ty?, export span: Span } can Trivial
+
+// What is worked out while one body or declaration is checked
+export type Infer {
+    export env: Env
+    export vars: Vec[Var]
+    export log: Vec[(u32, Var)]  // what the variables were before, to go back
+    export depth: u32
+}
+
+Infer has { export new(env: Env): Infer = Infer(env, Vec[Var].new(), Vec[(u32, Var)].new(), 0) }
 
 // A written type whose arguments must have the abilities that the type asks
 // for. This can only be checked when everything is known.
@@ -134,6 +178,8 @@ export type Applied { export env: Env, export id: TypeId, export args: List, exp
 export type Program {
     export names: Names
     export types: Types
+    export i: Infer
+    export pats: Pats
     export modules: Vec[Module]
     export module_ids: Map[Sym, ModId]
     export prelude: Map[Sym, Def]
@@ -161,9 +207,6 @@ export type Program {
     export param_sigs: Vec[ParamSig]
 }
 
-// The library's path and name of something the compiler has to know
-export const Prelude: str = "core.prelude"
-
 // Adds to a list that a map has for a key.
 export add_to[K: Hash + Eq + Trivial, V](edit map: Map[K, Vec[V]], key: K, move value: V) {
     if not map.contains(key) { map.insert(key, Vec[V].new()) }
@@ -175,7 +218,7 @@ export say(text: str): String = String.from(text)
 
 Program has {
     export new(): Program = Program(
-        Names.new(), Types.new(), Vec[Module].new(), Map[Sym, ModId].new(), Map[Sym, Def].new(), Vec[TypeInfo].new(),
+        Names.new(), Types.new(), Infer.new(Env(ModId(0), ast.Empty, None, None, None)), Pats.new(), Vec[Module].new(), Map[Sym, ModId].new(), Map[Sym, Def].new(), Vec[TypeInfo].new(),
         Vec[AbilityInfo].new(), Vec[FnInfo].new(), Vec[ImplInfo].new(), Vec[ConstInfo].new(), Vec[ParamInfo].new(),
         Map[Sym, Vec[(ImplId, FnId)]].new(), Map[Sym, Vec[(ImplId, ConstId)]].new(), Map[Sym, Vec[(AbilityId, FnId)]].new(),
         Map[AbilityId, Vec[ImplId]].new(), Vec[Applied].new(), Vec[(ModId, Diagnostic)].new(), Vec[ParamId].new(),
@@ -247,6 +290,12 @@ Program has {
         panic("`{module}` has no type `{name}`")
     }
 
+    // An ability that the compiler has to know
+    export lang_ability(self, name: str): AbilityId {
+        if self.names.find(name) is Some(s) and self.prelude.get(s) is Some(AbilityDef(a)) { return a }
+        panic("the prelude has no ability `{name}`")
+    }
+
     submodule(self, prefix: str, name: str): Def? {
         let path: String = if prefix.is_empty() { "{name}" } else { "{prefix}.{name}" }
         let known = self.names.find(path)
@@ -280,7 +329,7 @@ Program has {
 
     // A help text with a name that is almost the same, or nothing
     export suggest_name(self, m: ModId, name: Sym): String {
-        var best = Best(self.text(name), 0, "")
+        var best = Best.new(self.text(name))
         for n in self.modules[m.at()].names.keys() { best.try_with(self.text(n)) }
         for n in self.modules[m.at()].imports.keys() { best.try_with(self.text(n)) }
         for n in self.prelude.keys() { best.try_with(self.text(n)) }
@@ -404,11 +453,10 @@ Program has {
     show_adt(self, id: TypeId, args: List, edit to: String) {
         let info = self.adts[id.at()]
         let name = self.text(info.name)
-        let from_library = self.is_interface(info.env.module)
-        if from_library and name == "Option" {
+        if info.known == OptionType {
             let inner = self.show(self.types_in(args)[0])
             if inner.contains("->") { to.write_fmt("({inner})?") } else { to.write_fmt("{inner}?") }
-        } else if from_library and name == "Error" {
+        } else if self.is_interface(info.env.module) and name == "Error" {
             // `Error` alone doesn't say which one it is.
             to.write_fmt("{last_part(self.text(self.modules[info.env.module.at()].path))}.Error")
         } else {
@@ -428,10 +476,11 @@ last_part(path: str): str from path {
 export view type Best { name: str, distance: usize, found: str }
 
 Best has {
+    export new(name: str): Best from name = Best(name, 0, "")
+
     export try_with(edit self, known: str) {
-        let limit: usize = if self.name.len <= 4 { 1 } else { 2 }
+        if not is_near(self.name, known) { return }
         let d = distance(self.name, known)
-        if d > limit or d >= known.len { return }
         if self.found.is_empty() or d < self.distance or d == self.distance and known < self.found {
             self.distance = d
             self.found = known
@@ -439,6 +488,12 @@ Best has {
     }
 
     export help(self): String = if self.found.is_empty() { String.new() } else { "did you mean `{self.found}`?" }
+}
+
+// Whether a name could be meant by another one
+export is_near(name: str, known: str): bool {
+    let d = distance(name, known)
+    d <= (if name.len <= 4 { 1 } else { 2 }) and d < known.len
 }
 
 // How many letters have to change to get from one name to the other

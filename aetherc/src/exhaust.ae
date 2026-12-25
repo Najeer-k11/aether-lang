@@ -1,0 +1,318 @@
+// Finds values that no pattern covers, and patterns that can never match.
+//
+// Patterns are compared column by column: the first column is split into the
+// cases that the patterns tell apart, and then the rest is looked at for
+// each of them.
+import aetherc.ast.List
+import aetherc.names.Sym
+import aetherc.program.{Program, say}
+import aetherc.types.{NoTy, Ty, TyKind, pair_up}
+
+// A pattern, as a place in `Program.pats`
+export type Pat { export n: u32 } can Eq, Debug, Trivial
+
+export type PatKind =
+    | Wild
+    | Case(u32, List)            // a variant, one of several errors, or the only shape of a type
+    | Range(i128, i128)          // whole numbers, letters and truth values
+    | Exact(Sym)                 // what can only be the same or not
+    | Items(List, List?)         // elements before `..` and, if there is one, after it
+    | Either(List)
+PatKind can Trivial
+
+// The lists are in `Pats.lists`.
+export type Pats { kinds: Vec[PatKind], lists: Vec[Pat] }
+
+export const WildPat: Pat = Pat(0)
+
+Pats has {
+    export new(): Pats = Pats(Vec[PatKind].from([Wild]), Vec[Pat].new())
+
+    export make(edit self, kind: PatKind): Pat {
+        self.kinds.push(kind)
+        Pat(u32(self.kinds.len - 1))
+    }
+
+    export list(edit self, items: [Pat]): List {
+        let from = u32(self.lists.len)
+        self.lists.extend_from(items)
+        List(from, u32(items.len))
+    }
+
+    export kind(self, p: Pat): PatKind = self.kinds[usize(p.n)]
+    export items(self, l: List): [Pat] from self = self.lists[l.indices()]
+
+    flatten(self, p: Pat, edit to: Vec[Pat]) {
+        if self.kind(p) is Either(l) { for p in self.items(l) { self.flatten(p, edit to) } } else { to.push(p) }
+    }
+
+    is_wild(self, p: Pat): bool = if self.kind(p) is Wild { true } else { false }
+}
+
+// The values that a type has
+type Space =
+    | Cases(Vec[Shown])
+    | Numbers(i128, i128)
+    | Huge                       // `u128`: more than patterns can name
+    | Elements(Ty, usize?)
+    | Open                       // too many to list
+
+type Shown { name: String, parts: Vec[Ty] }
+
+// One case of the first column
+type Head =
+    | OneCase(u32, String, Vec[Ty])
+    | Between(i128, i128)
+    | Same(Sym)
+    | Length(usize, Ty)
+    | Other                      // any value that isn't mentioned
+
+// It gives up on enormous matches instead of taking forever.
+const Fuel: u32 = 200_000
+
+Head has {
+    parts(self): usize = when self { OneCase(_, _, tys) -> tys.len, Length(n, _) -> n, _ -> 0 }
+}
+
+one_case(move name: String, move parts: Vec[Ty]): Space {
+    var cases = Vec[Shown].new()
+    cases.push(Shown(move name, move parts))
+    Cases(move cases)
+}
+
+rows_of(pats: [Pat]): Vec[Vec[Pat]] {
+    var rows = Vec[Vec[Pat]].new()
+    for p in pats { rows.push(Vec[Pat].from([p])) }
+    rows
+}
+
+Program has {
+    // An example of a value that no row matches
+    export missing(edit self, ty: Ty, rows: [Pat]): String? {
+        var fuel = Fuel
+        let Some(found) = self.useful(rows_of(rows), [WildPat], [ty], edit fuel) else { return None }
+        Some(copy found[0])
+    }
+
+    // Whether a pattern matches something that the rows before it don't
+    export reachable(edit self, ty: Ty, rows: [Pat], p: Pat): bool {
+        var fuel = Fuel
+        self.useful(rows_of(rows), [p], [ty], edit fuel).is_some() or fuel == 0
+    }
+
+    space(edit self, ty: Ty): Space = when self.kind(ty) {
+        Bool -> Numbers(0, 1)
+        Char -> Numbers(0, 0x10FFFF)
+        Int(i) if i.is_huge() -> Huge
+        Int(i) -> Numbers(i.min(), i.max())
+        Refined(_, lo, hi) -> Numbers(lo, hi)
+        RegionPtr(t) | RawPtr(_, t) -> self.space(t)
+        Tuple(l) -> one_case(String.new(), Vec[Ty].from(self.types_in(l)))
+        Slice(t) -> Elements(t, None)
+        Array(t, n) -> Elements(t, if self.kind(n) is ConstInt(n) and n >= 0 and n <= i128(usize.MAX) { Some(usize(n)) } else { None })
+        ErrorSet(l) -> {
+            var cases = Vec[Shown].new()
+            for t in self.types_in(l) { cases.push(Shown(String.new(), Vec[Ty].from([t]))) }
+            Cases(move cases)
+        }
+        Adt(id, args) -> {
+            let info = self.adts[id.at()]
+            if info.known == OwnType { return self.space(self.types_in(args)[0]) }
+            if info.known == VecType { return Elements(self.types_in(args)[0], None) }
+            let map = pair_up(self.params_in(info.env.params), self.types_in(args))
+            when self.shape(id) {
+                Variants(l) -> {
+                    var cases = Vec[Shown].new()
+                    for i in l.indices() {
+                        let v = self.variants[i]
+                        var parts = Vec[Ty].new()
+                        for k in v.fields.indices() { parts.push(self.types.subst(self.fields[k].ty, map)) }
+                        cases.push(Shown(String.from(self.text(v.name)), move parts))
+                    }
+                    Cases(move cases)
+                }
+                Record(l) -> {
+                    var parts = Vec[Ty].new()
+                    for k in l.indices() { parts.push(self.types.subst(self.fields[k].ty, map)) }
+                    one_case(String.from(self.text(info.name)), move parts)
+                }
+                _ -> Open
+            }
+        }
+        _ -> Open
+    }
+
+    // Splits numbers so that each pattern matches a part fully or not at all.
+    split(self, lo: i128, hi: i128, firsts: [Pat], edit to: Vec[Head]) {
+        var starts = Vec[i128].from([lo])
+        for f in firsts {
+            if self.pats.kind(f) is Range(a, b) {
+                starts.push(a)
+                starts.push(b.saturating_add(1))
+            }
+        }
+        starts.sort()
+        var last: i128? = None
+        for s in starts {
+            if s < lo or s > hi or last == Some(s) { continue }
+            if last is Some(from) { to.push(Between(from, s - 1)) }
+            last = Some(s)
+        }
+        if last is Some(from) { to.push(Between(from, hi)) }
+    }
+
+    // The cases of the first column. The patterns in it include the one that
+    // is asked about.
+    heads(self, move space: Space, firsts: [Pat]): Vec[Head] {
+        var found = Vec[Head].new()
+        when space {
+            Cases(cases) -> for (i, c) in cases.enumerate() { found.push(OneCase(u32(i), copy c.name, copy c.parts)) }
+            Numbers(lo, hi) -> self.split(lo, hi, firsts, edit found)
+            Huge -> {
+                self.split(0, i128.MAX, firsts, edit found)
+                found.push(Other)
+            }
+            Elements(of, Some(n)) -> found.push(Length(n, of))
+            Elements(of, None) -> {
+                // All lengths after the longest pattern are alike.
+                var longest = 0usize
+                for f in firsts {
+                    if self.pats.kind(f) is Items(a, b) {
+                        let after = if b is Some(l) { l.count } else { 0 }
+                        longest = longest.max(usize(a.count + after))
+                    }
+                }
+                for n in 0..=longest + 1 { found.push(Length(n, of)) }
+            }
+            Open -> {
+                var seen = Vec[Sym].new()
+                for f in firsts { if self.pats.kind(f) is Exact(s) and not seen.contains(s) { seen.push(s) } }
+                for s in seen { found.push(Same(s)) }
+                found.push(Other)
+            }
+        }
+        found
+    }
+
+    // What is left to match inside of a case. Says whether the pattern
+    // allows it at all.
+    enter(self, p: Pat, head: Head, edit to: Vec[Pat]): bool {
+        when (self.pats.kind(p), head) {
+            (Wild, _) -> for _ in 0..<head.parts() { to.push(WildPat) }
+            (Case(i, l), OneCase(j, _, _)) if i == j -> to.extend_from(self.pats.items(l))
+            (Range(a, b), Between(x, y)) if a <= x and y <= b -> {}
+            (Exact(a), Same(b)) if a == b -> {}
+            (Items(l, None), Length(n, _)) if usize(l.count) == n -> to.extend_from(self.pats.items(l))
+            (Items(l, Some(after)), Length(n, _)) if usize(l.count + after.count) <= n -> {
+                to.extend_from(self.pats.items(l))
+                for _ in 0..<n - usize(l.count + after.count) { to.push(WildPat) }
+                to.extend_from(self.pats.items(after))
+            }
+            _ -> { return false }
+        }
+        true
+    }
+
+    show_value(self, ty: Ty, v: i128): String = when self.kind(ty) {
+        Bool -> String.from(if v == 1 { "true" } else { "false" })
+        Char -> if v >= 0 and v < 0xD800 or v > 0xDFFF and v <= 0x10FFFF { "{char(u32(v)):?}" } else { "'\\u{{{v:x}}}'" }
+        _ -> "{v}"
+    }
+
+    describe(self, ty: Ty, head: Head, inner: [String]): String = when head {
+        OneCase(_, name, parts) -> {
+            let is_tuple = if self.kind(ty) is Tuple(_) { true } else { false }
+            if name.is_empty() and not is_tuple { return if inner.is_empty() { String.new() } else { copy inner[0] } }
+            if parts.is_empty() and not name.is_empty() { return copy name }
+            "{name}({commas(inner)})"
+        }
+        Between(a, b) -> {
+            if self.kind(ty) is Infer(_) { return say("_") }
+            if a == b { self.show_value(ty, a) } else { "{self.show_value(ty, a)}..={self.show_value(ty, b)}" }
+        }
+        Same(s) -> "{self.text(s):?}"
+        Length(_, _) -> "[{commas(inner)}]"
+        Other -> say("_")
+    }
+
+    // An example that the query matches and none of the rows: a text for
+    // each column
+    useful(edit self, rows: [Vec[Pat]], query: [Pat], tys: [Ty], edit fuel: u32): Vec[String]? {
+        if query.is_empty() { return if rows.is_empty() { Some(Vec[String].new()) } else { None } }
+        if fuel == 0 { return None }
+        fuel -= 1
+
+        var expanded = Vec[Vec[Pat]].new()
+        for row in rows {
+            var firsts = Vec[Pat].new()
+            self.pats.flatten(row[0], edit firsts)
+            for f in firsts {
+                var line = Vec[Pat].from([f])
+                line.extend_from(row[1..<row.len])
+                expanded.push(move line)
+            }
+        }
+        var queries = Vec[Pat].new()
+        self.pats.flatten(query[0], edit queries)
+        let rest = query[1..<query.len]
+
+        for q in queries {
+            // Nothing looks at this column, so it doesn't have to be split.
+            if self.pats.is_wild(q) and expanded.all(r => self.pats.is_wild(r[0])) {
+                var left = Vec[Vec[Pat]].new()
+                for r in expanded { left.push(Vec[Pat].from(r[1..<r.len])) }
+                if self.useful(left, rest, tys[1..<tys.len], edit fuel) is Some(found) {
+                    var all = Vec[String].new()
+                    all.push(say("_"))
+                    for text in found { all.push(copy text) }
+                    return Some(move all)
+                }
+                continue
+            }
+            var firsts = Vec[Pat].new()
+            for r in expanded { firsts.push(r[0]) }
+            firsts.push(q)
+            var space = self.space(tys[0])
+            // A number whose type isn't known yet, as after `let n = 7`
+            if space is Open and firsts.any(f => if self.pats.kind(f) is Range(_, _) { true } else { false }) {
+                space = Numbers(i128.MIN, i128.MAX)
+            }
+            for head in self.heads(move space, firsts) {
+                var inner = Vec[Pat].new()
+                if not self.enter(q, head, edit inner) { continue }
+                inner.extend_from(rest)
+                var left = Vec[Vec[Pat]].new()
+                for r in expanded {
+                    var line = Vec[Pat].new()
+                    if self.enter(r[0], head, edit line) {
+                        line.extend_from(r[1..<r.len])
+                        left.push(move line)
+                    }
+                }
+                var types = Vec[Ty].new()
+                when head {
+                    OneCase(_, _, parts) -> types.extend_from(parts)
+                    Length(n, of) -> for _ in 0..<n { types.push(of) }
+                    _ -> {}
+                }
+                types.extend_from(tys[1..<tys.len])
+                if self.useful(left, inner, types, edit fuel) is Some(found) {
+                    var all = Vec[String].new()
+                    all.push(self.describe(tys[0], head, found[0..<head.parts()]))
+                    for text in found[head.parts()..<found.len] { all.push(copy text) }
+                    return Some(move all)
+                }
+            }
+        }
+        None
+    }
+}
+
+export commas(texts: [String]): String {
+    var all = String.new()
+    for (i, t) in texts.enumerate() {
+        if i > 0 { all.push_str(", ") }
+        all.push_str(t)
+    }
+    all
+}

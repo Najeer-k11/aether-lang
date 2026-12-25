@@ -552,3 +552,21 @@ built_loop() { var keep: str = ""
 // error 76: `s` is moved again in the next round of the loop [write `copy`, or give it a new value in each round]
 // error 78: this returns a view of this value, which ends with the function [return a value of its own, for example with `copy`]
 // error 80: this value ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+
+//// subscripts_without_yield
+type Bag { items: Vec[i64] }
+Bag has {
+    subscript(i: usize): i64 { // ✗
+        if i < 2 { yield self.items[i] }
+    }
+}
+type Sack { items: Vec[i64] }
+Sack has { subscript(i: usize): i64 { print(i) } } // ✗
+type Box { items: Vec[i64] }
+Box has {
+    subscript(i: usize): i64 {
+        if i < 2 { yield self.items[i] } else if i == 9 { panic("no") } else { yield self.items[0] }
+    }
+}
+// error 3: not every way through this `subscript` comes to a `yield` [`yield` the place that `x[...]` stands for, or call `panic` if there is none]
+// error 8: not every way through this `subscript` comes to a `yield` [`yield` the place that `x[...]` stands for, or call `panic` if there is none]
