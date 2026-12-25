@@ -66,6 +66,25 @@ colors: "\u{1b}]11;rgb:8080/8080/8080\u{7}\u{1b}]4;1;rgb:ffff/0000/8080\u{1b}\\"
 keys: "\u{1b}[?0u\u{1b}[?1u\u{1b}[?0u"
 a title /home/me Some("hi there")
 resized true true
+scripts: cursor 5 5
+  Привет, ми\
+  р! é ß → \
+  漢字かな \
+  한국어 हिन्\
+  दी नमस्ते ال\
+  عربية
+same true true true
+scripts: cursor 4 1
+  👍🏽👩‍💻🇮🇳🇩🇪❤️\
+  👨‍👩‍👧éx̣́
+same true true true
+scripts: cursor 9 0 late
+   я 漢ж漢漢
+same true true true
+scripts: cursor 6 0
+  👩‍💻🏽‍ж🇮 🇳
+  💻
+same true true true
 find "two": 0:4-0:7 4:0-4:3
 find "Two": 0:4-0:7
 find "ds wrap": 1:8-2:5

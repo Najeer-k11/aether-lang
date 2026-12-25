@@ -6,7 +6,7 @@
 import core.mem
 import terminal.grid
 import terminal.grid.{Cell, Row, Grid, History}
-import terminal.width.width_of
+import terminal.width.{width_of, kind_of}
 import terminal.{files, pictures, decode}
 import terminal.pictures.{Picture, Placement, Order, from_base64}
 
@@ -59,6 +59,7 @@ export type Screen {
     export palette: Vec[u32]        // 256 colors, the text, the background and the cursor
     usual: Vec[u32]
     export clusters: Vec[String], cluster_numbers: Map[String, u32]
+    joints: Vec[Joint]              // the clusters that were made last
     export extras: Vec[Extra], extra_numbers: Map[Extra, u32]
     export links: Vec[String], link_numbers: Map[String, usize]
 
@@ -98,6 +99,62 @@ fill_in(edit cells: [Cell], text: [u8], pen: Cell) {
     }
 }
 
+// What a character and a sign that was added to it became
+type Joint { old: u32, sign: u32, made: u32 } can Copy
+const Joints: usize = 4096
+
+// The character that starts at a place, and how many bytes it has; 0 if it isn't
+// complete, is broken, or controls something
+letter_at(data: [u8], i: usize): (u32, usize) {
+    let b = u32(data[i])
+    if b < 0x80 { return if b >= 32 and b < 127 { (b, 1) } else { (0, 0) } }
+    let left = data.len - i
+    let more = (k: usize) => u32(data[i + k]) ^ 0x80     // less than 64 if it is right
+    if b >= 0xC2 and b < 0xE0 and left > 1 {
+        let c = more(1)
+        if c < 64 { return ((b & 0x1F) << 6 | c, 2) }
+    } else if b >= 0xE0 and b < 0xF0 and left > 2 {
+        let (c, d) = (more(1), more(2))
+        let all = (b & 0x0F) << 12 | c << 6 | d
+        if c | d < 64 and all >= 0x800 and all & 0xF800 != 0xD800 { return (all, 3) }
+    } else if b >= 0xF0 and b < 0xF5 and left > 3 {
+        let (c, d, e) = (more(1), more(2), more(3))
+        let all = (b & 7) << 18 | c << 12 | d << 6 | e
+        if c | d | e < 64 and all >= 0x10000 and all <= 0x10FFFF { return (all, 4) }
+    }
+    (0, 0)
+}
+
+// Writes characters that take one or two cells, until there is no room or
+// something else comes. Returns how many bytes and cells that were, and the
+// last character.
+fill_letters(edit cells: [Cell], data: [u8], pen: Cell): (usize, usize, u32) {
+    var cell = pen
+    var (i, x, last, behind) = (0usize, 0usize, 0u32, 0u32)
+    while i < data.len and x < cells.len {
+        let (c, bytes) = letter_at(data, i)
+        if bytes == 0 { break }
+        let kind = kind_of(c)
+        cell.char = c
+        behind = if kind == 1 or kind == 2 { cells[x].paper } else { behind }
+        if kind == 1 {
+            cell.look = pen.look
+            cells[x] = cell
+            x += 1
+        } else if kind == 2 and x + 1 < cells.len {
+            cell.look = pen.look | grid.Wide
+            cells[x] = cell
+            cells[x + 1] = Cell(0, pen.ink, pen.paper, pen.look | grid.Tail)
+            x += 2
+        } else { break }
+        last = c
+        i += bytes
+    }
+    // Half of a wide character can't stay.
+    if x > 0 and x < cells.len and cells[x].look & grid.Tail != 0 { cells[x] = Cell(0, 0, behind, 0) }
+    (i, x, last)
+}
+
 type Made = Good(Picture) | Bad(String)
 
 clear_in(edit row: Row, gone: [u32]) {
@@ -115,7 +172,7 @@ Screen has {
             Ground, [0; 32], [false; 32], 0, 0, 0, Vec[u8].new(), 0, 0, 0, 0,
             Vec[u8].new(), String.new(), false, Vec[String].new(), false, None, String.new(),
             Vec[u32].from(palette), Vec[u32].from(palette),
-            Vec[String].new(), Map[String, u32].new(), Vec[Extra].from([Extra(0, 0)]), Map[Extra, u32].new(),
+            Vec[String].new(), Map[String, u32].new(), Vec[Joint].filled(Joint(0, 0, 0), len: Joints), Vec[Extra].from([Extra(0, 0)]), Map[Extra, u32].new(),
             Vec[String].from([String.new()]), Map[String, usize].new(),
             false, 8.0, 16.0, Map[u32, Picture].new(), Map[u32, Placement].new(), 0, 0, None, Vec[u8].new()
         )
@@ -224,6 +281,36 @@ Screen has {
         }
     }
 
+    // Letters of all scripts. Returns how many bytes that were, which is 0 if
+    // the next character needs more care.
+    put_letters(edit self, data: [u8]): usize {
+        if not self.wraps { return 0 }
+        let (first, bytes) = letter_at(data, 0)
+        if bytes == 0 { return 0 }
+        let kind = kind_of(first)
+        // Signs that join the character before
+        if kind == 0 or kind > 2 or first >= 0x2190 and self.belongs(first) {
+            self.put(first)
+            return bytes
+        }
+        if self.grid.late { self.wrap() }
+        let (r, x) = (self.grid.at(self.grid.y), self.grid.x)
+        // A wide character for which there is no room
+        if kind == 2 and x + 1 >= self.wide {
+            self.put(first)
+            return bytes
+        }
+        self.open(r, x, self.wide)
+        let (used, cells, last) = fill_letters(edit self.grid.rows[r].cells[x..<self.wide], data, self.pen)
+        self.last = last
+        self.grid.x = x + cells
+        if self.grid.x >= self.wide {
+            self.grid.x = self.wide - 1
+            self.grid.late = true
+        }
+        used
+    }
+
     put(edit self, char: u32) {
         let n = width_of(char)
         if n == 0 or self.belongs(char) {
@@ -287,6 +374,13 @@ Screen has {
     join(edit self, char: u32) {
         let Some((r, x)) = self.before() else { return }
         let old = self.grid.rows[r].cells[x]
+        let place = usize(old.char.wrapping_mul(0x9E3779B1) ^ char.wrapping_mul(0x85EBCA6B)) % Joints
+        let known = self.joints[place]
+        if known.old == old.char and known.sign == char {
+            self.grid.rows[r].cells[x].char = known.made
+            self.widen_flag(char, r, x, old)
+            return
+        }
         var text = String.new()
         if old.char >= grid.Cluster { text = copy self.clusters[usize(old.char - grid.Cluster)] } else { text.push(char_of(old.char)) }
         if text.len > 60 { return }
@@ -298,8 +392,13 @@ Screen has {
             self.cluster_numbers.insert(move text, n)
             n
         }
+        self.joints[place] = Joint(old.char, char, number)
         self.grid.rows[r].cells[x].char = number
-        // Two letters are one flag, which takes two cells.
+        self.widen_flag(char, r, x, old)
+    }
+
+    // Two letters are one flag, which takes two cells.
+    widen_flag(edit self, char: u32, r: usize, x: usize, old: Cell) {
         let flag = char >= 0x1F1E6 and char <= 0x1F1FF
         if flag and old.look & grid.Wide == 0 and not self.grid.late and x + 1 < self.wide {
             self.grid.rows[r].cells[x].look |= grid.Wide
@@ -436,6 +535,13 @@ Screen has {
                         while i < data.len and data[i] >= 32 and data[i] < 127 { i += 1 }
                         self.put_plain(data[start..<i])
                         continue
+                    }
+                    if b >= 0xC2 and self.need == 0 and not self.inserts {
+                        let used = self.put_letters(data[i..<data.len])
+                        if used > 0 {
+                            i += used
+                            continue
+                        }
                     }
                     self.take_byte(b)
                 }

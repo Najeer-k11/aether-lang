@@ -66,7 +66,7 @@ cargo build --release
 
 ![The terminal, showing a picture made of letters](docs/terminal.png)
 
-[`apps/terminal`](apps/terminal/) is written in AETHER, about 5,000 lines on top of the language's own UI library. It has tabs, search, ligatures and pictures, and is drawn by the graphics card. [Compared with kitty](benchmarks/terminals.md), it is a little faster at plain text and needs less memory; kitty is much faster at text in other scripts, and starts a little sooner.
+[`apps/terminal`](apps/terminal/) is written in AETHER, about 5,000 lines on top of the language's own UI library. It has tabs, search, ligatures and pictures, and is drawn by the graphics card. [Compared with kitty](benchmarks/terminals.md), it is faster at text, in all scripts, and needs less memory; kitty is faster at control codes and pictures, and starts a little sooner.
 
 ## How fast is it?
 

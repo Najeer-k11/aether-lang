@@ -101,8 +101,27 @@ main() {
     r.feed("!".bytes())
     print("resized {good} {all_text(r).ends_with("$ prompt!")}")
 
+    all_scripts()
     find_all()
     show_pictures()
+}
+
+// Letters are read in long runs if possible, and one by one if a program sends
+// them like that. Both have to give the same.
+all_scripts() {
+    let texts = [
+        "Привет, мир! é ß → 漢字かな 한국어 हिन्दी नमस्ते العربية",
+        "👍🏽👩\u{200D}💻🇮🇳🇩🇪❤\u{FE0F}👨\u{200D}👩\u{200D}👧e\u{301}x\u{301}\u{323}",
+        "漢字漢字\x1b[2Gя\x1b[5Gяя漢\x1b[1;4H漢\x1b[4hж漢\x1b[4l\x1b[?7lяяяяяяяяяяяя漢\x1b[?7h",
+        "👩\u{200D}\r\n💻\x1b[A💻🏽\u{200D}ж🇮\x1b[C🇳"
+    ]
+    for text in texts {
+        var (whole, single) = (new(10, 6), new(10, 6))
+        whole.feed(text.bytes())
+        for b in text.bytes() { single.feed([b]) }
+        show("scripts", whole)
+        print("same {all_text(whole) == all_text(single)} {whole.grid.x == single.grid.x} {whole.grid.y == single.grid.y}")
+    }
 }
 
 find_all() {
