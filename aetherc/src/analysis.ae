@@ -59,10 +59,15 @@ read_library(folder: str, module: str): Parsed ! NoLibrary {
 }
 
 // Reads a program and finds out what all its declarations mean.
-export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
+export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) = try load_with(path, "", String.new())
+
+// The same, but the file `unsaved` has the text `shown`, which isn't saved yet.
+export load_with(path: str, unsaved: str, move shown: String): Analysis ! (io.Error | NoName | NoLibrary) {
     var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new(), Vec[LocalInfo].new(), false, Vec[Facts].new(), None)
+    let other = if unsaved.is_empty() { None } else { library.whole(unsaved) }
     for f in try files(path) {
-        let text = try fs.read_text(f.path)
+        let same = not unsaved.is_empty() and (f.path == unsaved or (other.is_some() and library.whole(f.path) == other))
+        let text = if same { copy shown } else { try fs.read_text(f.path) }
         a.sources.push(Source(copy f, parser.parse(move text)))
     }
     for (i, s) in a.sources.enumerate() {

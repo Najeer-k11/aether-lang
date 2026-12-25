@@ -1,35 +1,26 @@
 // Turns the C code of a program into a program that can run.
 import std.env
+import aetherc.library
 import aetherc.native.Compiled
 import aetherc.program.say
 
+// `runtime.h` has the last two, for Linux and for Windows.
 extern "c" {
-    memory_file(name: str, how: u32): i32 = "memfd_create"
-    write_part(file: i32, from: [u8], size: usize): i64 = "write"
-    seek(file: i32, to: i64, from: i32): i64 = "lseek"
-    close_file(file: i32): i32 = "close"
     own_text(text: str): *var u8 = "strdup"
     free_text(text: *var u8) = "free"
-    find_symbol(library: *var u8, name: str): *var *var u8 = "dlsym"
-    wait_for(child: i32, edit status: i32, options: i32): i32 = "waitpid"
-    start_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_init"
-    stop_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_destroy"
-    then_copy(edit a: [u64], from: i32, to: i32): i32 = "posix_spawn_file_actions_adddup2"
-    spawn_program(
-        edit child: i32, program: str, actions: [u64], rules: *var u8, arguments: [*var u8], environment: *var u8
-    ): i32 = "posix_spawnp"
+    run_program(program: str, words: [*var u8], input: [u8], size: usize): i32 = "ae_sys_run"
+    start_program(program: str, words: [*var u8]): i32 = "ae_sys_start"
 }
 
 const Flags: [str; 5] = ["-std=gnu2x", "-O3", "-fwrapv", "-fno-strict-aliasing", "-w"]
 const Compilers: [str; 3] = ["clang", "gcc", "cc"]
-const NotFound: i32 = 2
+
+// What `runtime.h` says if a program can't be started, or isn't there
+const NotStarted: i32 = -1
+const NotFound: i32 = -2
 
 // How a C compiler ended
 type Outcome = Good | Bad | Missing | Trouble can Eq
-
-// A file that ends with the program
-type File { number: i32 }
-File can Drop { drop(move self) { trust "nothing else uses the file" { close_file(self.number) } } }
 
 // Runs the first C compiler that exists. What went wrong is returned.
 export compile(c: Compiled, to: str): String? {
@@ -41,15 +32,20 @@ export compile(c: Compiled, to: str): String? {
     for f in Flags { words.push(String.from(f)) }
     for w in ["-o", to, "-x", "c", "-", "-lm"] { words.push(String.from(w)) }
     for l in c.libraries { words.push("-l{l}") }
+    // On Windows, sockets are in a library of their own.
+    if library.windows() { words.push(String.from("-lws2_32")) }
     for name in tried {
         when run(name, words, c.code) {
             Good -> { return None }
             Missing -> {}
             Trouble -> { return Some("{name}: it can't be started") }
             Bad -> {
-                let why: String = if c.libraries.is_empty() { say("this is a mistake in aetherc") } else {
+                let why: String = if not c.libraries.is_empty() {
                     "check that these libraries are installed: {listed(c.libraries)}"
-                }
+                } else if library.windows() {
+                    // The clang of Visual Studio is found first there, but can't do it.
+                    say("it has to be gcc or clang of MinGW-w64: set CC to one of them")
+                } else { say("this is a mistake in aetherc") }
                 return Some("{name} couldn't build the generated code; {why}")
             }
         }
@@ -66,34 +62,37 @@ listed(names: [String]): String {
     to
 }
 
-// Runs a program that reads the text from its input, and waits for its end.
-run(program: str, words: [String], text: str): Outcome {
-    trust "every list is as long as the C function expects, and lives until it returns" {
-        let input = File(memory_file("code", 1))
-        if input.number < 0 { return Trouble }
-        let b = text.bytes()
-        var sent = 0usize
-        while sent < b.len {
-            let n = write_part(input.number, b[sent..<b.len], b.len - sent)
-            if n <= 0 { return Trouble }
-            sent += usize(n)
-        }
-        seek(input.number, 0, 0)
-        var actions = [0u64; 32]
-        start_actions(edit actions)
-        then_copy(edit actions, input.number, 0)
-        var list = Vec[*var u8].new()
+// The words of a program as C wants them: its name first, and a null last
+c_words(program: str, words: [String]): Vec[*var u8] {
+    var list = Vec[*var u8].new()
+    trust "each text is copied, and freed by the one who asked" {
         list.push(own_text(program))
         for w in words { list.push(own_text(w)) }
-        list.push(null)
-        let environment = find_symbol(null, "environ")
-        var child = 0
-        let result = if environment.is_null() { 1 } else { spawn_program(edit child, program, actions, null, list, environment.read()) }
-        for t in list { free_text(t) }
-        stop_actions(edit actions)
-        if result == NotFound { return Missing }
-        var status = 0
-        if result != 0 or wait_for(child, edit status, 0) != child { return Trouble }
-        if status == 0 { Good } else { Bad }
     }
+    list.push(null)
+    list
+}
+
+// Runs a program that reads the text from its input, and waits for its end.
+run(program: str, words: [String], text: str): Outcome {
+    let list = c_words(program, words)
+    let b = text.bytes()
+    let status = trust "the list ends with a null, and all of it lives until the C function returns" {
+        let status = run_program(program, list, b, b.len)
+        for t in list { free_text(t) }
+        status
+    }
+    if status == 0 { Good } else if status == NotFound { Missing } else if status == NotStarted { Trouble } else { Bad }
+}
+
+// Starts a program with some arguments, and waits for its end. Returns its
+// status, or nothing if it can't be started.
+export start(program: str, arguments: [String]): i32? {
+    let list = c_words(program, arguments)
+    let status = trust "the list ends with a null, and all of it lives until the C function returns" {
+        let status = start_program(program, list)
+        for t in list { free_text(t) }
+        status
+    }
+    if status < 0 { None } else { Some(status) }
 }

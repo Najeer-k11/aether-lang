@@ -2417,3 +2417,223 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     return ae_status;
 }
 #endif
+
+// ---- Other programs and directories ---------------------------------------
+
+// What a compiler asks of the system. A program reaches these through
+// `extern "c"`, by their names, so they are kept even if nothing here uses
+// them. Paths have `/` everywhere.
+#define AE_SYS __attribute__((used)) static
+
+#ifdef _WIN32
+// One line with all words, with quotes as programs there take them apart
+static char* ae_w32_quoted(char* to, const char* word) {
+    *to++ = '"';
+    for (const char* c = word;; c++) {
+        size_t slashes = 0;
+        for (; *c == '\\'; c++) slashes++;
+        if (*c == '"' || !*c) slashes = slashes * 2 + (*c == '"');
+        while (slashes--) *to++ = '\\';
+        if (!*c) break;
+        *to++ = *c;
+    }
+    *to++ = '"';
+    return to;
+}
+
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given) {
+    (void)program; // the first word
+    size_t room = 1;
+    for (char** w = words; *w; w++) room += strlen(*w) * 2 + 3;
+    char *line = malloc(room), *to = line;
+    if (!line) return -1;
+    for (char** w = words; *w; w++) {
+        if (w != words) *to++ = ' ';
+        to = ae_w32_quoted(to, *w);
+    }
+    *to = 0;
+    wchar_t* wide = ae_w32_wide(line);
+    free(line);
+    SECURITY_ATTRIBUTES passed_on = {sizeof passed_on, 0, true};
+    HANDLE from = GetStdHandle(STD_INPUT_HANDLE), into = 0;
+    if (given) {
+        if (!CreatePipe(&from, &into, &passed_on, 0)) return -1;
+        SetHandleInformation(into, HANDLE_FLAG_INHERIT, 0); // or the input would never end
+    }
+    ae_flush();
+    STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = from,
+                          .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE), .hStdError = GetStdHandle(STD_ERROR_HANDLE)};
+    PROCESS_INFORMATION child;
+    bool started = CreateProcessW(0, wide, 0, 0, true, 0, 0, 0, &start, &child);
+    DWORD e = GetLastError();
+    free(wide);
+    if (given) CloseHandle(from);
+    if (!started) {
+        if (given) CloseHandle(into);
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? -2 : -1;
+    }
+    for (size_t sent = 0; given && sent < size;) {
+        DWORD n = 0, most = size - sent > (1u << 20) ? 1u << 20 : (DWORD)(size - sent);
+        if (!WriteFile(into, input + sent, most, &n, 0)) break; // it may stop reading early
+        sent += n;
+    }
+    if (given) CloseHandle(into);
+    DWORD status = 1;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &status);
+    CloseHandle(child.hProcess);
+    CloseHandle(child.hThread);
+    return status > 255 ? 255 : (int32_t)status; // a program that broke has a huge number there
+}
+
+typedef struct { HANDLE search; WIN32_FIND_DATAW found; bool first; char name[MAX_PATH * 4]; } ae_w32_folder;
+
+AE_SYS void* ae_sys_open_folder(const char* path) {
+    size_t n = strlen(path);
+    char* all = malloc(n + 3);
+    ae_w32_folder* f = calloc(1, sizeof *f);
+    if (!all || !f) return 0;
+    memcpy(all, path, n);
+    memcpy(all + n, "/*", 3);
+    wchar_t* wide = ae_w32_wide(all);
+    f->search = FindFirstFileW(wide, &f->found);
+    f->first = true;
+    free(all);
+    free(wide);
+    if (f->search != INVALID_HANDLE_VALUE) return f;
+    free(f);
+    return 0;
+}
+
+AE_SYS const char* ae_sys_next_entry(void* folder) {
+    ae_w32_folder* f = folder;
+    if (!f->first && !FindNextFileW(f->search, &f->found)) return 0;
+    f->first = false;
+    WideCharToMultiByte(CP_UTF8, 0, f->found.cFileName, -1, f->name, sizeof f->name, 0, 0);
+    return f->name;
+}
+
+AE_SYS int32_t ae_sys_close_folder(void* folder) {
+    ae_w32_folder* f = folder;
+    FindClose(f->search);
+    free(f);
+    return 0;
+}
+
+// A path of Windows as text, with `/`. Returns its length, or -1.
+static int64_t ae_w32_path(const wchar_t* wide, char* to, size_t room) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, to, (int)room, 0, 0);
+    if (n <= 0) return -1;
+    for (char* c = to; *c; c++) if (*c == '\\') *c = '/';
+    return n - 1;
+}
+
+AE_SYS int64_t ae_sys_program(char* to, size_t room) {
+    static wchar_t wide[32768];
+    DWORD n = GetModuleFileNameW(0, wide, 32768);
+    return n && n < 32768 ? ae_w32_path(wide, to, room) : -1;
+}
+
+AE_SYS const char* ae_sys_whole_path(const char* path, char* to) {
+    static wchar_t whole[32768];
+    wchar_t* wide = ae_w32_wide(path);
+    DWORD n = GetFullPathNameW(wide, 32768, whole, 0);
+    bool there = n && n < 32768 && GetFileAttributesW(whole) != INVALID_FILE_ATTRIBUTES;
+    free(wide);
+    return there && ae_w32_path(whole, to, 4096) >= 0 ? to : 0;
+}
+
+AE_SYS void ae_sys_more_stack(void) {} // the C compiler has a fixed stack there
+AE_SYS const char* ae_sys_suffix(void) { return ".exe"; }
+AE_SYS int32_t ae_sys_id(void) { return (int32_t)GetCurrentProcessId(); }
+#else
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern char** environ;
+
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given) {
+    posix_spawn_file_actions_t first;
+    int file = -1;
+    posix_spawn_file_actions_init(&first);
+    if (given) {
+        // A file in memory, so that nothing waits for anything
+        file = memfd_create("input", MFD_CLOEXEC);
+        for (size_t sent = 0; file >= 0 && sent < size;) {
+            ssize_t n = write(file, input + sent, size - sent);
+            if (n <= 0 && errno != EINTR) break;
+            if (n > 0) sent += (size_t)n;
+        }
+        if (file < 0 || lseek(file, 0, SEEK_CUR) != (off_t)size || lseek(file, 0, SEEK_SET)) {
+            if (file >= 0) close(file);
+            return -1;
+        }
+        posix_spawn_file_actions_adddup2(&first, file, 0);
+    }
+    ae_flush();
+    pid_t child;
+    int status, result = posix_spawnp(&child, program, &first, 0, words, environ);
+    posix_spawn_file_actions_destroy(&first);
+    if (file >= 0) close(file);
+    if (result) return result == ENOENT ? -2 : -1;
+    while (waitpid(child, &status, 0) != child) if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+AE_SYS void* ae_sys_open_folder(const char* path) { return opendir(path); }
+
+AE_SYS const char* ae_sys_next_entry(void* folder) {
+    struct dirent* entry = readdir(folder);
+    return entry ? entry->d_name : 0;
+}
+
+AE_SYS int32_t ae_sys_close_folder(void* folder) { return closedir(folder); }
+AE_SYS int64_t ae_sys_program(char* to, size_t room) { return readlink("/proc/self/exe", to, room); }
+AE_SYS const char* ae_sys_whole_path(const char* path, char* to) { return realpath(path, to); }
+
+// Code can be nested deeply, and a C compiler follows it by calling itself.
+AE_SYS void ae_sys_more_stack(void) {
+    struct rlimit now;
+    if (getrlimit(RLIMIT_STACK, &now)) return;
+    now.rlim_cur = now.rlim_max < ((rlim_t)1 << 30) ? now.rlim_max : (rlim_t)1 << 30;
+    setrlimit(RLIMIT_STACK, &now);
+}
+
+AE_SYS const char* ae_sys_suffix(void) { return ""; }
+AE_SYS int32_t ae_sys_id(void) { return (int32_t)getpid(); }
+#endif
+
+// Starts a program and waits for it. Its words begin with its name and end
+// with a null. `ae_sys_run` gives it `size` bytes to read; with `ae_sys_start`
+// it reads what this program would read. The result is its status, -1 if it
+// can't be started, or -2 if there is no such program.
+AE_SYS int32_t ae_sys_run(const char* program, char** words, const uint8_t* input, size_t size) {
+    return ae_sys_started(program, words, input, size, true);
+}
+
+AE_SYS int32_t ae_sys_start(const char* program, char** words) { return ae_sys_started(program, words, 0, 0, false); }
+
+// The whole input of this program as text with a zero at its end, which the
+// caller frees, or null if it can't be read.
+AE_SYS char* ae_sys_input(void) {
+    size_t len = 0, cap = 1 << 16;
+    char* all = malloc(cap);
+    while (all) {
+        ssize_t n = read(0, all + len, cap - len - 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) free(all);
+            if (n < 0) return 0;
+            break;
+        }
+        len += (size_t)n;
+        if (cap - len < 2) {
+            char* more = realloc(all, cap *= 2);
+            if (!more) free(all);
+            all = more;
+        }
+    }
+    if (all) all[len] = 0;
+    return all;
+}
