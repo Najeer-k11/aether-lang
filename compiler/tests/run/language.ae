@@ -881,3 +881,48 @@ main() {
 //> many
 //> one a
 //> other b
+//// tables are looked at in place, and copied when somebody keeps them
+const Table: [i32; 5] = [10, 20, 30, 40, 50]
+const Rows: [[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]]
+const Names: [str; 2] = ["a", "b"]
+type Holder { t: [i32; 5] }
+at(i: usize): i32 = Table[i]
+whole(): [i32; 5] = Table
+sum(xs: [i32]): i32 = xs.sum()
+pick(second: bool): [i32; 5] { if second { Table } else { [1, 2, 3, 4, 5] } }
+bump(edit xs: [i32; 5]) { xs[0] += 1 }
+main() {
+    var a = Table
+    a[0] = 99
+    bump(edit a)
+    let b = Table
+    var h = Holder(Table)
+    h.t[1] = 7
+    print("{a:?} {b:?} {h.t:?} {Table:?}")
+    print("{at(3)} {whole()[4]} {sum(Table)} {sum(Table[1..<3])} {Table.len} {pick(true)[0]} {pick(false)[0]}")
+    var rows = Rows
+    rows[0][0] = 9
+    let row = Rows[1]
+    var other = Rows[0]
+    other[2] = 8
+    print("{rows:?} {Rows:?} {row:?} {other:?} {Rows[1][2]}")
+    for t in Table { if t > 40 { print(t) } }
+    for edit t in a { t = 0 }
+    print("{Names[1]} {a == Table} {b == Table} {a:?}")
+    let pick_one = (i: usize) => Table[i]
+    print(pick_one(2))
+    let list = Vec.from(Table)
+    a = Table
+    a[4] = 1
+    print("{list:?} {a:?} {Table[4]}")
+    let (p, q) = (Table, 1)
+    print("{p:?} {q}")
+}
+//> [100, 20, 30, 40, 50] [10, 20, 30, 40, 50] [10, 7, 30, 40, 50] [10, 20, 30, 40, 50]
+//> 40 50 150 50 5 10 1
+//> [[9, 2, 3], [4, 5, 6]] [[1, 2, 3], [4, 5, 6]] [4, 5, 6] [1, 2, 8] 6
+//> 50
+//> b false true [0, 0, 0, 0, 0]
+//> 30
+//> [10, 20, 30, 40, 50] [10, 20, 30, 40, 1] 50
+//> [10, 20, 30, 40, 50] 1

@@ -733,6 +733,9 @@ impl<'a, 'p> Builder<'a, 'p> {
             }
             ExprKind::Index { base, args } => {
                 let b = self.inspect(base);
+                if self.is_table(base) {
+                    self.decl(b.local).view = Some(View::Shared);
+                }
                 self.element_place(b, e, base, args)
             }
             ExprKind::Unary(_, a) => {
@@ -1499,6 +1502,12 @@ impl<'a, 'p> Builder<'a, 'p> {
             self.f().empty.insert(t);
         }
         t
+    }
+
+    /// An array that never changes. It isn't copied to look at one element.
+    fn is_table(&self, e: &Expr) -> bool {
+        let Some(Global::Const(c, _)) = self.cx.facts.resolved.get(&e.id) else { return false };
+        self.is_global(e) && matches!(self.cx.i.kind(self.ty(e)), TyKind::Array(..)) && !self.cx.i.p.consts[c.0 as usize].decl.mutable
     }
 
     fn named_region(&mut self, name: &Name) -> Origin {
