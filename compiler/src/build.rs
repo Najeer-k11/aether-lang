@@ -111,6 +111,32 @@ impl<'p> Cx<'p> {
         })
     }
 
+    /// Whether a function can be stored somewhere in the value, or in what
+    /// it leads to.
+    fn can_store_function(&mut self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        match self.i.kind(t) {
+            TyKind::Fn(..) | TyKind::Param(_) | TyKind::Proj(..) | TyKind::Any(..) => true,
+            TyKind::Tuple(ts) | TyKind::ErrorSet(ts) => ts.iter().any(|t| self.can_store_function(*t, seen)),
+            TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::RegionPtr(e) | TyKind::RawPtr(_, e) => {
+                self.can_store_function(e, seen)
+            }
+            TyKind::Fallible(a, b) => self.can_store_function(a, seen) || self.can_store_function(b, seen),
+            TyKind::Adt(id, args) => match self.std_name(id).as_deref() {
+                Some("String" | "Vec" | "Map" | "Set" | "Pool" | "Own" | "Option" | "Range" | "RegionCell") => {
+                    args.iter().any(|t| self.can_store_function(*t, seen))
+                }
+                // A generator, for example, keeps the closures it works with.
+                Some(_) => true,
+                None => self.fields_of(t).into_iter().any(|t| self.can_store_function(t, seen)),
+            },
+            _ => false,
+        }
+    }
+
     fn fields_of(&mut self, t: Ty) -> Vec<Ty> {
         let TyKind::Adt(id, args) = self.i.kind(t) else { return Vec::new() };
         let map = self.i.p.adt(id).env.params.iter().copied().zip(args.iter().copied()).collect();
@@ -244,6 +270,19 @@ struct Closure {
     /// It stores a view of an argument in a captured variable.
     keeps_view: bool,
     span: Span,
+}
+
+impl Closure {
+    /// Whether its result or a parameter may lead to captured data after a call.
+    fn gives_away(&self) -> bool {
+        let params = self.summary.params;
+        let captured = |o: &Origin| match o {
+            Origin::Storage(i) | Origin::Content(i) => *i >= params,
+            Origin::Loan(_) | Origin::Region(_) => true,
+            Origin::Ambient | Origin::Heap => false,
+        };
+        self.summary.from.iter().any(captured) || self.summary.flows.iter().any(|(o, to)| *to < params && captured(o))
+    }
 }
 
 struct Frame {
@@ -2533,6 +2572,7 @@ impl<'a, 'p> Builder<'a, 'p> {
                 self.emit(StmtKind::Flow { from, origins: Vec::new(), to }, span);
             }
         }
+        let summary = self.without_closures(summary, &given, &fact.params);
         let copies = match fact.callee {
             Callee::Fn(f) => {
                 let info = self.cx.i.p.func(f);
@@ -2557,6 +2597,27 @@ impl<'a, 'p> Builder<'a, 'p> {
         }
         let info = self.call_info(&fact, ty);
         self.finish_call(ty, given, summary, copies, info, span)
+    }
+
+    /// A function that calls an unknown closure must expect that data of the
+    /// closure ends up in its `edit` parameters. Here the closure is known, and
+    /// perhaps it doesn't do that.
+    fn without_closures(&mut self, mut summary: Rc<Summary>, given: &[CallArg], params: &[ParamFact]) -> Rc<Summary> {
+        for (n, g) in given.iter().enumerate() {
+            let Some(c) = self.f().closures.get(&g.local) else { continue };
+            if c.gives_away() {
+                continue;
+            }
+            let from_it = |o: &Origin| matches!(o, Origin::Storage(i) | Origin::Content(i) if *i as usize == n);
+            for (k, p) in params.iter().enumerate() {
+                let gone = |(o, to): &(Origin, u32)| from_it(o) && *to as usize == k;
+                // Otherwise the closure itself may be what is stored.
+                if summary.flows.iter().any(gone) && !self.cx.can_store_function(p.ty, &mut Vec::new()) {
+                    Rc::make_mut(&mut summary).flows.retain(|flow| !gone(flow));
+                }
+            }
+        }
+        summary
     }
 
     fn finish_call(

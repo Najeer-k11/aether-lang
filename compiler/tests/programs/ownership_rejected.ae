@@ -570,3 +570,48 @@ Box has {
 }
 // error 3: not every way through this `subscript` comes to a `yield` [`yield` the place that `x[...]` stands for, or call `panic` if there is none]
 // error 8: not every way through this `subscript` comes to a `yield` [`yield` the place that `x[...]` stands for, or call `panic` if there is none]
+
+//// closures_that_keep_something
+view type Reader { text: str, pos: usize }
+view type Holder { text: str, f: (edit str) -> () }
+Reader has {
+    each(edit self, f: (edit Reader) -> ()) { f(edit self) }
+    outer(edit self, f: (edit Reader) -> ()) { self.each(f) }
+    fill(edit self, f: () -> str) { self.text = f() }
+}
+keep(edit h: Holder, f: (edit str) -> ()) { h.f = f }
+direct(edit r: Reader) { let short = String.from("x")
+    r.each { edit p => p.text = short } } // ✗
+passed_on() { let text = String.from("abc")
+    var r = Reader(text, 0)
+    { let short = String.from("x")
+        r.outer { edit p => p.text = short } } // ✗
+    print(r.text) }
+nested() { let text = String.from("abc")
+    var r = Reader(text, 0)
+    { let short = String.from("x")
+        r.each { edit p => p.each { edit q => q.text = short } } } // ✗
+    print(r.text) }
+returned() { let text = String.from("abc")
+    var r = Reader(text, 0)
+    { let short = String.from("x")
+        r.fill { short } } // ✗
+    print(r.text) }
+stored() { let text = String.from("abc")
+    var h = Holder(text, edit s => ())
+    { var n = 0
+        keep(edit h, edit s => { n += 1 }) } // ✗
+    var t: str = "a"
+    h.f(edit t) }
+changed() { let text = String.from("abc")
+    var r = Reader(text, 0)
+    var word = String.from("x")
+    r.each { edit p => p.text = word }
+    word.push('y') // ✗
+    print(r.text) }
+// error 10: `short` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 14: `short` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 19: `short` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 24: `short` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 29: `n` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
+// error 36: `word` is changed while a view of `word` is still in use [use the view before this, or `copy` what you still need]
