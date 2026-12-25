@@ -16,11 +16,13 @@ AETHERC = HERE.parent / "compiler/target/release/aetherc"
 # Everything is built for the same processor: any with x86-64.
 RUST = ["rustc", "--edition=2024", "-Copt-level=3", "-Clto=fat", "-Ccodegen-units=1", "-Ctarget-cpu=x86-64"]
 WORK = ["fib", "nbody", "spectral", "matmul", "sieve", "sort", "map", "words", "trees"]
-# `library_sort` isn't one of the nine: each language sorts in its own way there.
-ALL = ["hello", *WORK, "library_sort"]
+# These aren't among the nine. Each language sorts in its own way in
+# `library_sort`, and the others are larger and use much of the library.
+MORE = ["library_sort", "json", "text", "server"]
+ALL = ["hello", *WORK, *MORE]
 # How each one is built; Node compiles while it runs.
 BUILD = {
-    "C": ["clang", "-O3", "-march=x86-64", "-o", "{out}", "{src}.c", "-lm"],
+    "C": ["clang", "-O3", "-march=x86-64", "-o", "{out}", "{src}.c", "-lm", "-pthread"],
     "AETHER": [str(AETHERC), "build", "{src}.ae", "-o", "{out}"],
     "Rust": [*RUST, "-o", "{out}", "{src}.rs"],
     "Rust checked": [*RUST, "-Coverflow-checks=on", "-o", "{out}", "{src}.rs"],

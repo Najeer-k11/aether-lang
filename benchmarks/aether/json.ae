@@ -1,0 +1,209 @@
+// Writes a JSON text, parses it into a tree, and writes the tree again.
+type Value =
+    | Null
+    | Truth(bool)
+    | Number(f64)
+    | Text(String)
+    | List(Vec[Value])
+    | Object(Vec[Member])
+
+type Member { name: String, value: Value }
+
+type Bad = | Bad(usize) can Debug        // where the text isn't JSON
+
+view type Parser { text: str, at: usize }
+
+Parser has {
+    peek(self): u8 = if self.at < self.text.len { self.text.bytes()[self.at] } else { 0 }
+
+    spaces(edit self) {
+        while self.peek() == b' ' or self.peek() == b'\n' or self.peek() == b'\t' or self.peek() == b'\r' { self.at += 1 }
+    }
+
+    expect(edit self, b: u8) ! Bad {
+        self.spaces()
+        if self.peek() != b { fail Bad(self.at) }
+        self.at += 1
+    }
+
+    word(edit self, w: str) ! Bad {
+        if not self.text[self.at..<self.text.len].starts_with(w) { fail Bad(self.at) }
+        self.at += w.len
+    }
+
+    value(edit self): Value ! Bad {
+        self.spaces()
+        when self.peek() {
+            b'{' -> {
+                self.at += 1
+                var members = Vec[Member].new()
+                self.spaces()
+                if self.peek() == b'}' {
+                    self.at += 1
+                    return Object(move members)
+                }
+                repeat {
+                    self.spaces()
+                    let name = try self.string()
+                    try self.expect(b':')
+                    members.push(Member(move name, try self.value()))
+                    self.spaces()
+                    if self.peek() != b',' { break }
+                    self.at += 1
+                }
+                try self.expect(b'}')
+                Object(move members)
+            }
+            b'[' -> {
+                self.at += 1
+                var items = Vec[Value].new()
+                self.spaces()
+                if self.peek() == b']' {
+                    self.at += 1
+                    return List(move items)
+                }
+                repeat {
+                    items.push(try self.value())
+                    self.spaces()
+                    if self.peek() != b',' { break }
+                    self.at += 1
+                }
+                try self.expect(b']')
+                List(move items)
+            }
+            b'"' -> Text(try self.string())
+            b't' -> {
+                try self.word("true")
+                Truth(true)
+            }
+            b'f' -> {
+                try self.word("false")
+                Truth(false)
+            }
+            b'n' -> {
+                try self.word("null")
+                Null
+            }
+            _ -> {
+                let start = self.at
+                while self.at < self.text.len {
+                    let b = self.peek()
+                    if not (b >= b'0' and b <= b'9' or b == b'-' or b == b'+' or b == b'.' or b == b'e' or b == b'E') { break }
+                    self.at += 1
+                }
+                Number(parse[f64](self.text[start..<self.at]) catch { _ -> fail Bad(start) })
+            }
+        }
+    }
+
+    string(edit self): String ! Bad {
+        if self.peek() != b'"' { fail Bad(self.at) }
+        self.at += 1
+        var to = String.new()
+        var start = self.at
+        repeat {
+            let b = self.peek()
+            if self.at >= self.text.len { fail Bad(self.at) }
+            if b == b'"' { break }
+            if b == b'\\' {
+                to.push_str(self.text[start..<self.at])
+                self.at += 1
+                to.push(when self.peek() {
+                    b'n' -> '\n'
+                    b't' -> '\t'
+                    b'"' -> '"'
+                    b'\\' -> '\\'
+                    _ -> fail Bad(self.at)
+                })
+                self.at += 1
+                start = self.at
+            } else { self.at += 1 }
+        }
+        to.push_str(self.text[start..<self.at])
+        self.at += 1
+        to
+    }
+}
+
+write_text(edit to: String, text: str) {
+    to.push('"')
+    for c in text.chars() {
+        when c {
+            '\n' -> to.push_str("\\n")
+            '\t' -> to.push_str("\\t")
+            '"' -> to.push_str("\\\"")
+            '\\' -> to.push_str("\\\\")
+            _ -> to.push(c)
+        }
+    }
+    to.push('"')
+}
+
+write(edit to: String, v: Value) {
+    when v {
+        Null -> to.push_str("null")
+        Truth(b) -> to.push_str(if b { "true" } else { "false" })
+        Number(n) -> to.write_fmt("{n:.3}")
+        Text(s) -> write_text(edit to, s)
+        List(items) -> {
+            to.push('[')
+            for (i, x) in items.enumerate() {
+                if i > 0 { to.push(',') }
+                write(edit to, x)
+            }
+            to.push(']')
+        }
+        Object(members) -> {
+            to.push('{')
+            for (i, m) in members.enumerate() {
+                if i > 0 { to.push(',') }
+                write_text(edit to, m.name)
+                to.push(':')
+                write(edit to, m.value)
+            }
+            to.push('}')
+        }
+    }
+}
+
+sum(v: Value): f64 = when v {
+    Number(n) -> n
+    List(items) -> {
+        var total = 0.0
+        for x in items { total += sum(x) }
+        total
+    }
+    Object(members) -> {
+        var total = 0.0
+        for m in members { total += sum(m.value) }
+        total
+    }
+    _ -> 0.0
+}
+
+main() {
+    var text = String.new()
+    var x: i64 = 42
+    text.push('[')
+    for i in 0..<20_000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        if i > 0 { text.push_str(",\n") }
+        text.write_fmt("{{\"id\": {i}, \"name\": \"user {x % 1000}\", \"score\": {x % 100000}.{x / 7 % 10}, \"tags\": [\"a\\tb\", \"say \\\"hi\\\"\", \"äöü\"], ")
+        text.write_fmt("\"active\": {if x % 2 == 0 { "true" } else { "false" }}, \"parent\": null, \"place\": {{\"x\": {x % 360}, \"y\": -{x % 90}.5}}}}")
+    }
+    text.push(']')
+    var total = 0.0
+    var length: usize = 0
+    for _ in 0..<12 {
+        var p = Parser(text, 0)
+        let v = p.value() catch { Bad(at) -> {
+            print("not JSON at {at}")
+            return
+        } }
+        total += sum(v)
+        var again = String.new()
+        write(edit again, v)
+        length += again.len
+    }
+    print("{text.len} {total:.1} {length}")
+}
