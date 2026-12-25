@@ -866,3 +866,18 @@ main() {
 //> b a
 //> [3, 2, 1] 3 b 9
 //> 55
+//// cases for a number whose type isn't written anywhere
+main() {
+    let n = 7
+    print(when n { 0 -> "none", 1..=5 -> "a few", else -> "many" })
+    for pair in [(1, 'a'), (2, 'b')] {
+        when pair {
+            (1, c) -> print("one {c}")
+            (2, 'x') -> print("never")
+            (_, c) -> print("other {c}")
+        }
+    }
+}
+//> many
+//> one a
+//> other b

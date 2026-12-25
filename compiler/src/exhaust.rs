@@ -182,6 +182,7 @@ fn describe(p: &Program, ty: Ty, head: &Head, inner: Vec<String>) -> String {
         }
         Head::Case(_, name, tys) if tys.is_empty() && !name.is_empty() => name.clone(),
         Head::Case(_, name, _) => format!("{name}({})", inner.join(", ")),
+        Head::Range(..) if matches!(p.types.kind(ty), TyKind::Infer(_)) => "_".into(),
         Head::Range(a, b) => {
             let show = |v: i128| match p.types.kind(ty) {
                 TyKind::Bool => (v == 1).to_string(),
@@ -232,7 +233,12 @@ fn useful(p: &mut Program, rows: &[Vec<Pat>], query: &[Pat], tys: &[Ty], fuel: &
             continue;
         }
         let firsts: Vec<Pat> = expanded.iter().map(|r| r[0].clone()).collect();
-        for head in heads(space(p, tys[0]), &firsts, &q) {
+        let space = match space(p, tys[0]) {
+            // An integer whose type isn't known yet, as after `let n = 7`
+            Space::Open if firsts.iter().chain([&q]).any(|f| matches!(f, Pat::Range(..))) => Space::Range(i128::MIN, i128::MAX),
+            s => s,
+        };
+        for head in heads(space, &firsts, &q) {
             let Some(mut inner) = enter(&q, &head) else { continue };
             inner.extend_from_slice(rest);
             let rows: Vec<Vec<Pat>> = expanded
