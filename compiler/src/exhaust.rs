@@ -25,6 +25,8 @@ pub enum Pat {
 enum Space {
     Cases(Vec<(String, Vec<Ty>)>),
     Range(i128, i128),
+    /// `u128`: what fits in an `i128`, and more that patterns can't name
+    Huge,
     Slice(Ty, Option<usize>),
     /// Too many values to list
     Open,
@@ -60,6 +62,7 @@ fn space(p: &mut Program, ty: Ty) -> Space {
     match p.types.kind(ty).clone() {
         TyKind::Bool => Space::Range(0, 1),
         TyKind::Char => Space::Range(0, 0x10FFFF),
+        TyKind::Int(i) if i.is_huge() => Space::Huge,
         TyKind::Int(i) => Space::Range(i.min(), i.max()),
         TyKind::Refined(_, lo, hi) => Space::Range(lo, hi),
         TyKind::RegionPtr(t) | TyKind::RawPtr(_, t) => space(p, t),
@@ -127,6 +130,11 @@ fn heads(space: Space, firsts: &[Pat], query: &Pat) -> Vec<Head> {
             starts.dedup();
             let ends: Vec<i128> = starts[1..].iter().map(|s| s - 1).chain([hi]).collect();
             starts.into_iter().zip(ends).map(|(a, b)| Head::Range(a, b)).collect()
+        }
+        Space::Huge => {
+            let mut all = heads(Space::Range(0, i128::MAX), firsts, query);
+            all.push(Head::Other);
+            all
         }
         Space::Slice(elem, Some(len)) => vec![Head::Len(len, elem)],
         Space::Slice(elem, None) => {

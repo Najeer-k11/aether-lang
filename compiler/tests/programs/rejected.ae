@@ -857,3 +857,11 @@ main() {
 }
 // error 2: `usize` has no method `sqrt` [write the number with a point, as in `2.0`]
 // error 3: it isn't clear which `pow` this is [write the type of the number, as in `f64(2)`]
+
+//// huge_half
+half(b: u128): str = when b { 0..=170141183460469231731687303715884105727 -> "low" }
+// error 1: this `when` doesn't cover every case: `_` is missing [add an arm `_ -> ...`, or `else -> ...` for everything else]
+
+//// huge_pattern
+top(b: u128): bool = when b { 340282366920938463463374607431768211455 -> true, _ -> false }
+// error 1: numbers above `i128.MAX` can't be matched yet [compare with `==` instead]

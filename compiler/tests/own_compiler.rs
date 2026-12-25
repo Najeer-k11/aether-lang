@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 #[allow(dead_code)]
 mod shared;
-use shared::{Rng, number};
+use shared::{Rng, change, number, tokens};
 
 const HERE: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -116,6 +116,24 @@ fn damaged(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
+/// Programs with a few other words, so that many of them are still right
+fn changed(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ number("FUZZ_SEED", 0));
+    let mut files = Vec::new();
+    let texts: Vec<String> = sources.iter().map(|p| fs::read_to_string(p).unwrap()).collect();
+    let short: Vec<&String> = texts.iter().filter(|t| t.len() < 20_000).collect();
+    for i in 0..number("FUZZ_ROUNDS", 3_000) / 5 {
+        let mut words = tokens(short[rng.below(short.len())]);
+        for _ in 0..rng.below(4) {
+            change(&mut words, &mut rng);
+        }
+        let file = place.join(format!("changed-{i}.ae"));
+        fs::write(&file, words.into_iter().map(|(_, text)| text).collect::<String>()).unwrap();
+        files.push(file);
+    }
+    files
+}
+
 /// Very deep, very long and very short files
 fn hard(place: &Path) -> Vec<PathBuf> {
     let mut texts: Vec<String> = Vec::new();
@@ -155,6 +173,13 @@ fn reads_like_the_other_one() {
     compare(&own, "tree", &hard(&place));
     compare(&own, "tree", &damaged(&place, &files));
 
+    let changed = changed(&place, &files);
+    let rust = Path::new(env!("CARGO_BIN_EXE_aetherc"));
+    let whole = say(rust, "ast", &changed).0.lines().filter(|l| l.ends_with(" expressions")).count();
+    assert!(whole * 4 > changed.len(), "only {whole} of {} programs can be read", changed.len());
+    compare(&own, "ast", &files);
+    compare(&own, "ast", &changed);
+
     // The library, where functions may have no bodies
     for file in below("std") {
         let src = fs::read_to_string(&file).unwrap();
@@ -162,6 +187,12 @@ fn reads_like_the_other_one() {
         let (tree, errors, _) = say(&own, "tree", &["--interface".into(), file.clone()]);
         assert_eq!((parsed.errors.len(), errors.as_str()), (0, ""), "{}", file.display());
         assert!(parsed.tree.dump(&src, false) == tree, "{}", file.display());
+
+        let module = aetherc::lower::lower(&src, &parsed.tree);
+        let imports = module.imports.iter().map(|i| format!("{i:?}\n"));
+        let items = module.items.iter().map(|i| format!("{i:?}\n"));
+        let wanted: String = imports.chain(items).chain([format!("{} expressions\n", module.expr_count)]).collect();
+        assert!(say(&own, "ast", &["--interface".into(), file.clone()]).0 == wanted, "{}", file.display());
     }
     fs::remove_dir_all(place).unwrap();
 }

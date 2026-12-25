@@ -2336,6 +2336,9 @@ impl Interp {
                 }
             }
             Global::Limit { max } => match *self.kind(ty) {
+                TyKind::Int(i) if *max && i.is_huge() => {
+                    return trap("integers above `i128.MAX` aren't available in the interpreter yet");
+                }
                 TyKind::Int(i) => Value::Int(if *max { i.max() } else { i.min() }),
                 TyKind::Float(32) => Value::Float(if *max { f32::MAX } else { f32::MIN } as f64),
                 _ => Value::Float(if *max { f64::MAX } else { f64::MIN }),

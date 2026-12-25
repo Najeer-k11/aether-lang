@@ -1484,6 +1484,7 @@ impl Gen<'_> {
                 }
             },
             Global::Limit { max } => match *self.kind(to) {
+                TyKind::Int(i) if *max && i.is_huge() => "(~(u128)0)".into(),
                 TyKind::Int(i) => format!("({c}){}", wide(if *max { i.max() } else { i.min() })),
                 TyKind::Float(32) => format!("({}0x1.fffffep127f)", if *max { "" } else { "-" }),
                 _ => format!("({}0x1.fffffffffffffp1023)", if *max { "" } else { "-" }),
@@ -2127,11 +2128,12 @@ impl Gen<'_> {
             Pat::Range(lo, hi) => {
                 let c = self.c(ty);
                 let limits = self.int(ty).map(|i| (i.min(), i.max()));
+                let huge = self.int(ty).is_some_and(|i| i.is_huge());
                 match (lo == hi, limits) {
                     (true, _) => format!("{e} == ({c}){}", wide(*lo)),
-                    (_, Some((min, max))) if *lo <= min && *hi >= max => "true".into(),
+                    (_, Some((min, max))) if *lo <= min && *hi >= max && !huge => "true".into(),
                     (_, Some((min, _))) if *lo <= min => format!("{e} <= ({c}){}", wide(*hi)),
-                    (_, Some((_, max))) if *hi >= max => format!("{e} >= ({c}){}", wide(*lo)),
+                    (_, Some((_, max))) if *hi >= max && !huge => format!("{e} >= ({c}){}", wide(*lo)),
                     _ => format!("({e} >= ({c}){} && {e} <= ({c}){})", wide(*lo), wide(*hi)),
                 }
             }

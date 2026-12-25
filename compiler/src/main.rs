@@ -19,7 +19,8 @@ usage: aetherc <command> <file.ae | package directory>...
   types    show the inferred type of every variable
   mir      print the control-flow graph of every function
   tree     print the syntax tree of a file
-  tokens   print the tokens of a file";
+  tokens   print the tokens of a file
+  ast      print what is left of the tree for the next steps";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,7 +42,7 @@ fn main() -> ExitCode {
     for path in paths {
         let result = match command.as_str() {
             "check" | "types" | "mir" => check(Path::new(path), command),
-            "tree" | "tokens" => show_syntax(Path::new(path), command == "tree"),
+            "tree" | "tokens" | "ast" => show_syntax(Path::new(path), command),
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -337,11 +338,18 @@ fn package(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-fn show_syntax(path: &Path, tree: bool) -> std::io::Result<(usize, usize)> {
+fn show_syntax(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
     let src = std::fs::read_to_string(path)?;
     let parsed = aetherc::parse(&src);
-    if tree {
+    if command == "tree" {
         print!("{}", parsed.tree.dump(&src, false));
+    } else if command == "ast" {
+        if parsed.errors.is_empty() {
+            let module = aetherc::lower::lower(&src, &parsed.tree);
+            module.imports.iter().for_each(|i| println!("{i:?}"));
+            module.items.iter().for_each(|i| println!("{i:?}"));
+            println!("{} expressions", module.expr_count);
+        }
     } else {
         for t in &parsed.tree.tokens {
             println!("{:>6}  {:?} {:?}", t.start, t.kind, &src[t.start as usize..t.end as usize]);

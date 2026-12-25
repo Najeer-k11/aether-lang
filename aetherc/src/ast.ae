@@ -1,0 +1,317 @@
+// What the program says, without spaces, comments and brackets.
+//
+// All parts of a module are in lists, and they mention each other by their
+// numbers. So they can be copied freely, and nothing has to be shared.
+import aetherc.names.Sym
+
+export type Span { export start: u32, export end: u32 } can Eq, Hash, Debug, Trivial
+export type Name { export text: Sym, export span: Span } can Debug, Trivial
+
+// Some neighbours in one of the lists of `Ast`. The comment after it says in
+// which one.
+export type List { export from: u32, export count: u32 } can Debug, Trivial
+
+List has { export indices(self): Range[usize] = usize(self.from)..<usize(self.from + self.count) }
+
+export type ExprId = u32
+export type TypeRef = u32
+export type PatternId = u32
+
+// How a value is passed
+export type Convention = Read | Edit | Move | Out can Eq, Ord, Hash, Debug, Trivial
+
+export type Import {
+    export alias: Name?
+    export path: List            // names
+    export chosen: List?         // paths: `import a.{b, c.d}`
+    export c_header: bool
+    export span: Span
+} can Trivial
+
+// The numbers are places in the lists `fns`, `type_decls` and so on.
+export type Item = FnItem(u32) | TypeItem(u32) | AbilityItem(u32) | HasItem(u32) | CanItem(u32) | ConstItem(u32) can Trivial
+
+export type FnDecl {
+    export name: Name
+    export exported: bool
+    export attributes: List      // names
+    export generics: List        // generics
+    export params: List          // params
+    export ret: TypeRef?
+    export from: List?           // paths: what a view that is returned depends on
+    export errors: ErrorSpec
+    export uses_trust: bool
+    export body: Body
+    export is_subscript: bool
+    export foreign: Foreign?     // it is declared in `extern "c"`
+} can Trivial
+
+// `extern "c" from "SDL3"`
+export type Foreign {
+    export abi: Sym
+    export library: Name?
+    export symbol: Name?         // its name in C, if that is another one: `init() = "SDL_Init"`
+    export span: Span
+} can Trivial
+
+export type ErrorSpec = NoErrors | Inferred | Types(List) can Trivial          // ids of types
+export type Body = NoBody | Braced(Code) | Short(ExprId) can Trivial
+
+export type Generic {
+    export name: Name
+    export value: TypeRef?       // `comptime N: usize`
+    export bounds: List          // ids of types
+} can Trivial
+
+export type Param {
+    export convention: Convention
+    export label: Name?
+    export name: Name
+    export ty: TypeRef?          // not for `self`
+    export default: ExprId?
+} can Trivial
+
+export type TypeDecl {
+    export name: Name
+    export exported: bool
+    export is_view: bool
+    export generics: List        // generics
+    export tag: TypeRef?
+    export def: TypeDef
+    export abilities: List       // ids of types
+    export like_c: bool          // `@repr(C)`, or it is declared in `extern "c"`
+} can Trivial
+
+export type TypeDef =
+    | Record(List)               // fields
+    | TupleDef(List)             // ids of types
+    | Variants(List)             // variants
+    | Alias(TypeRef)
+    | Distinct(TypeRef)
+    | Opaque                     // only in the interfaces of a library
+TypeDef can Trivial
+
+export type Field { export name: Name, export exported: bool, export ty: TypeRef, export default: ExprId? } can Trivial
+export type Variant { export name: Name, export fields: List } can Trivial     // variant_fields
+export type VariantField { export name: Name?, export ty: TypeRef } can Trivial
+
+export type AbilityDecl {
+    export name: Name
+    export exported: bool
+    export generics: List        // generics
+    export supers: List          // ids of types
+    export members: Members
+} can Trivial
+
+export type Members {
+    export fns: List             // ids of fns
+    export consts: List          // ids of consts
+    export types: List           // member_types
+} can Trivial
+
+export type MemberType { export name: Name, export ty: TypeRef? } can Trivial
+
+// `T has { }` or `T can A, B { }`
+export type ImplBlock {
+    export generics: List        // generics
+    export ty: TypeRef
+    export abilities: List       // ids of types
+    export members: Members?     // not for `T can A` alone
+    export span: Span
+} can Trivial
+
+export type ConstDecl {
+    export name: Name
+    export exported: bool
+    export ty: TypeRef?
+    export value: ExprId?
+    export is_static: bool
+    export is_mutable: bool
+} can Trivial
+
+export type TypeExpr { export kind: TypeKind, export span: Span } can Trivial
+
+export type TypeKind =
+    | Path(List, List)           // names, ids of types
+    | Optional(TypeRef)
+    | Slice(TypeRef)
+    | Array(TypeRef, ExprId)
+    | Tuple(List)                // ids of types
+    | Function(params: List, ret: TypeRef, errors: List, escaping: bool) // fn_params, ids of types
+    | RegionPtr(TypeRef)
+    | RawPtr(is_mutable: bool, to: TypeRef)
+    | Any(TypeRef)
+    | SomeOf(TypeRef)
+    | Overflow(saturating: bool, of: TypeRef)
+    | Limited(TypeRef, ExprId)   // `i32 in 0..=9`
+    | Fallible(TypeRef, List)    // `T ! E` as a type argument; ids of types
+    | Value(ExprId)              // a value known when compiling, as in `Ring[u8, 256]`
+    | BadType
+TypeKind can Trivial
+
+export type FnParam { export convention: Convention, export ty: TypeRef } can Trivial
+
+export type Code { export stmts: List, export span: Span } can Trivial // stmts
+
+export type Stmt =
+    | LetStmt(is_mutable: bool, pattern: PatternId, ty: TypeRef?, init: ExprId, otherwise: Code?, span: Span)
+    | ConstStmt(u32)
+    | ExprStmt(ExprId)
+Stmt can Trivial
+
+export type Expr { export kind: ExprKind, export span: Span } can Trivial
+
+export type ExprKind =
+    | Int(u32, Sym?)             // its place in `ints`, and the type after it
+    | Float(Sym, Sym?)
+    | Char(char)
+    | Byte(u8)
+    | Bool(bool)
+    | Null
+    | Str(Sym)
+    | ByteStr(Sym)
+    | Interpolated(List)         // parts
+    | Named(Sym)
+    | FieldOf(base: ExprId, name: Name, optional: bool)
+    | Call(callee: ExprId, args: List) // args
+    | Index(base: ExprId, args: List)  // index_args; or type arguments, which is only known later
+    | Unary(UnaryOp, ExprId)
+    | Binary(BinaryOp, ExprId, ExprId)
+    | Range(start: ExprId?, end: ExprId?, inclusive: bool)
+    | Copy(ExprId)
+    | Move(ExprId)
+    | At(ExprId, List)           // names
+    | Is(ExprId, PatternId)
+    | Try(ExprId)
+    | Fail(ExprId)
+    | Else(ExprId, ExprId)
+    | Catch(ExprId, Handler)
+    | Pipe(ExprId, ExprId)
+    | If(cond: ExprId, then: Code, otherwise: ExprId?)
+    | When(value: ExprId, arms: List) // arms
+    | For(label: Name?, changes: bool, pattern: PatternId, iter: ExprId, body: Code, mode: LoopMode)
+    | While(label: Name?, cond: ExprId, body: Code)
+    | Repeat(label: Name?, body: Code)
+    | Break(Name?, ExprId?)
+    | Continue(Name?)
+    | Return(ExprId?)
+    | Yield(ExprId?)
+    | Scope(Code)
+    | Spawn(ExprId)
+    | Select(List)               // select_arms
+    | Trust(Code)
+    | Region(name: Name, backing: ExprId?, body: Code)
+    | Comptime(ExprId)
+    | Lambda(params: List, body: ExprId) // lambda_params
+    | TupleOf(List)              // ids of exprs
+    | ArrayOf(List)              // ids of exprs
+    | ArrayRepeat(ExprId, ExprId)
+    | Block(Code)
+    | Assign(op: BinaryOp?, place: ExprId, value: ExprId)
+    | BadExpr
+ExprKind can Trivial
+
+export type LoopMode = Plain | Parallel | Simd can Eq, Debug, Trivial
+export type StrPart = Text(Sym) | Shown(ExprId, Sym) can Trivial               // a value and its format
+export type IndexArg = ByExpr(ExprId) | ByType(TypeRef) can Trivial
+export type Handler = ByArms(List) | ByCode(Code) can Trivial                  // arms
+
+export type Arg {
+    export label: Name?
+    export convention: Convention
+    export spread: bool          // `..base` when something is built
+    export trailing: bool        // the block after the arguments
+    export value: ExprId
+} can Trivial
+
+export type Arm {
+    export pattern: PatternId?   // not for `else ->`
+    export guard: ExprId?
+    export body: ExprId
+    export span: Span
+} can Trivial
+
+export type SelectArm { export pattern: PatternId, export source: ExprId, export body: ExprId } can Trivial
+export type LambdaParam { export convention: Convention, export pattern: PatternId, export ty: TypeRef? } can Trivial
+
+// `^x` allocates in the current region.
+export type UnaryOp = Neg | BitNot | Not | Alloc | Deref can Eq, Debug, Trivial
+
+export type BinaryOp =
+    | Add | Sub | Mul | Div | Rem
+    | Shl | Shr | BitAnd | BitOr | BitXor
+    | Eq | Ne | Lt | Le | Gt | Ge
+    | And | Or
+BinaryOp can Eq, Ord, Hash, Debug, Trivial
+
+BinaryOp has {
+    export symbol(self): str = when self {
+        Add -> "+", Sub -> "-", Mul -> "*", Div -> "/", Rem -> "%"
+        Shl -> "<<", Shr -> ">>", BitAnd -> "&", BitOr -> "|", BitXor -> "^"
+        Eq -> "==", Ne -> "!=", Lt -> "<", Le -> "<=", Gt -> ">", Ge -> ">="
+        And -> "and", Or -> "or"
+    }
+
+    export is_comparison(self): bool = when self { Eq | Ne | Lt | Le | Gt | Ge -> true, _ -> false }
+}
+
+export type Pattern { export kind: PatternKind, export span: Span } can Trivial
+
+export type PatternKind =
+    | Wildcard
+    | Bind(name: Name, changes: bool)
+    | Literal(ExprId)            // a number, letter, truth value or text, maybe with a `-`
+    | Between(ExprId, ExprId, bool) // and whether the end is included
+    | Case(path: List, args: List?) // names, pat_args: a variant, record or constant
+    | Parts(List)                // pat_args of a tuple
+    | Items(List)                // pat_args of a slice
+    | Either(List)               // ids of patterns
+    | As(PatternId, Name)
+    | BadPattern
+PatternKind can Trivial
+
+export type PatArg = One(Name?, PatternId) | Rest(Name?, Span) can Trivial     // `..` or `..name`
+
+export type Ast {
+    export imports: Vec[Import]
+    export items: Vec[Item]
+
+    export fns: Vec[FnDecl]
+    export type_decls: Vec[TypeDecl]
+    export abilities: Vec[AbilityDecl]
+    export impls: Vec[ImplBlock]
+    export consts: Vec[ConstDecl]
+
+    export exprs: Vec[Expr]
+    export types: Vec[TypeExpr]
+    export patterns: Vec[Pattern]
+
+    export names: Vec[Name]
+    export ids: Vec[u32]         // of expressions, types, patterns, functions and constants
+    export paths: Vec[List]      // names
+    export ints: Vec[u128]
+    export generics: Vec[Generic]
+    export params: Vec[Param]
+    export fields: Vec[Field]
+    export variants: Vec[Variant]
+    export variant_fields: Vec[VariantField]
+    export member_types: Vec[MemberType]
+    export fn_params: Vec[FnParam]
+    export stmts: Vec[Stmt]
+    export parts: Vec[StrPart]
+    export index_args: Vec[IndexArg]
+    export args: Vec[Arg]
+    export arms: Vec[Arm]
+    export select_arms: Vec[SelectArm]
+    export lambda_params: Vec[LambdaParam]
+    export pat_args: Vec[PatArg]
+} can Default
+
+// Adds neighbours to a list.
+export append[T: Copy](edit to: Vec[T], items: [T]): List {
+    let from = u32(to.len)
+    to.extend_from(items)
+    List(from, u32(items.len))
+}
+
+export const Empty: List = List(0, 0)

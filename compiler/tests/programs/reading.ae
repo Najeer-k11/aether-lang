@@ -1,0 +1,53 @@
+// Literals and declarations that programs rarely have. They only have to be read.
+const A = [0, 1u8, 0x_ff, 0xFFu8, 0xffi32, 0b1010_1u16, 0o17, 1_000i64, 1e5, 1e+5f32, 2.5_0f64, 3f32, 340282366920938463463374607431768211455, 340282366920938463463374607431768211456, 0xffffffffffffffffffffffffffffffffff]
+const B = ["", "a\n\r\t\0\\\"\'b", "\x41\xff\u{1F600}\u{e9}", "{{x}}", "{{{1}}}", "}}{{", "{{{{", "a{1}b{2:>4}c{x:?}", b"\xffab\n", b'\xff', b'a', b'\'', '\'', '\u{301}', 'é', r"a\n{x}", r#"a"b"#, r##"x"#y"##]
+const C = """
+    first
+      second {1}
+    third {2} and
+    last
+    """
+const D = """one
+  two
+ three"""
+const E1 = """
+	tab
+	  {1}
+"""
+const F = """
+    {1}
+    """
+const G = """"""
+const H = """
+"""
+const I = """
+
+    a
+
+    é
+   """
+const J = """ {1}
+     {2}   
+     """
+const K = """
+    a \
+    b
+      
+"""
+@repr(C) type P { x: i32 = 3, export y: f64 } can Copy, Eq
+@inline @a.b.c(1) f[T: A + B, comptime N: usize](by a: T, edit b: T = 3, move c: [T; N]): T? from a, b.c ! (E1 | E2) uses trust, io where T: C, T: D + E = a
+g() ! _ forbids alloc { par(chunk: 3) for x in xs { }; a: for edit y in 0..=9 { break a 5 }; par join(a, b); l: while x is Some(3 | 4) { continue l } }
+h(f: escaping(edit i32, move T) -> (i32, str) ! E, x: wrap u8, y: sat i32, z: i32 in 0..=9, w: *var u8, v: ^T?, u: any D, t: some D, s: T at r) { }
+k() { let (a, _, ..rest) = x; let Some(q) = y else { return }; when z { -1 -> 2, 1..=5 if c -> 3, [a, ..] -> 4, a.B(x: 1, ..) -> 5, "s" as t -> 6, (1, 2) | (3, 4) -> 7, else -> 8 }; xs.map(_.name.len()); xs.map(_.a[_.b]); f(..b, x: 1, edit y) { (a, b) => a }; g { 1 }; x += 1; x <<= 2; a |> b; x catch { A -> 1, else -> 2 }; x catch { 3 }; region r = b { ^x at r }; region q { }; comptime 3; select { a = f() -> 1 }; ..<3; 3..; -x; ~x; not x; *x; ^x }
+extern "c" from "lib" { type T; init(x: i32) = "SDL_init"; export g(): i32 }
+extern "c" h2(): i32 { 3 }
+import c "stdio.h"
+import a.b.{c, d.e}
+import q = a.b
+static var S: i32 = 3
+view type V[T] { a: str }
+type Q = distinct i32
+type W: u8 = A | B(x: i32, str)
+type Z(i32, f64)
+trust ability Y[T]: A + B { const C: i32; type I: A; type J = i32; f(self); subscript(i: usize): T { x } }
+[T] Vec[T] has where T: Eq { subscript(i: usize): T { x }; const Z: i32 = 3; type I = T }

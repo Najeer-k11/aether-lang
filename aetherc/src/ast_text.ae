@@ -1,0 +1,822 @@
+// Prints an `Ast` in the same way as the compiler in Rust prints its own, so
+// that the two can be compared.
+import aetherc.ast
+import aetherc.ast.{Ast, Code, ExprId, List, PatternId, Span, TypeRef}
+import aetherc.names.{Names, Sym}
+
+type Show { text: String, a: Ast, n: Names }
+
+// One line for each import and each item, then the number of expressions
+export show(move a: Ast, move n: Names): String {
+    var s = Show(String.new(), move a, move n)
+    for i in s.a.imports.indices() {
+        s.import_decl(s.a.imports[i])
+        s.put("\n")
+    }
+    for i in s.a.items.indices() {
+        s.item(s.a.items[i])
+        s.put("\n")
+    }
+    let count = s.a.exprs.len
+    s.text.write_fmt("{count} expressions")
+    let Show(text, _, _) = move s
+    text
+}
+
+Show has {
+    put(edit self, text: str) { self.text.push_str(text) }
+    yes(edit self, name: str, b: bool) { self.text.write_fmt("{name}{b}") }
+    word(edit self, s: Sym) { self.text.write_fmt("{self.n.text(s):?}") }
+    span(edit self, s: Span) { self.text.write_fmt("Span {{ start: {s.start}, end: {s.end} }}") }
+
+    list(edit self, l: List, each: (edit Show, usize) -> ()) {
+        self.put("[")
+        for i in l.indices() {
+            if i > usize(l.from) { self.put(", ") }
+            each(edit self, i)
+        }
+        self.put("]")
+    }
+
+    // `Some(...)` or `None`
+    maybe[T](edit self, value: T?, inner: (edit Show, T) -> ()) {
+        if value is Some(v) {
+            self.put("Some(")
+            inner(edit self, v)
+            self.put(")")
+        } else { self.put("None") }
+    }
+
+    name(edit self, n: ast.Name) {
+        self.put("Name {{ text: ")
+        self.word(n.text)
+        self.put(", span: ")
+        self.span(n.span)
+        self.put(" }}")
+    }
+
+    maybe_name(edit self, n: ast.Name?) { self.maybe(n, (edit s, n) => s.name(n)) }
+    maybe_word(edit self, w: Sym?) { self.maybe(w, (edit s, w) => s.word(w)) }
+    maybe_type(edit self, t: TypeRef?) { self.maybe(t, (edit s, t) => s.ty(t)) }
+    maybe_expr(edit self, e: ExprId?) { self.maybe(e, (edit s, e) => s.expr(e)) }
+    maybe_code(edit self, c: Code?) { self.maybe(c, (edit s, c) => s.code(c)) }
+
+    names(edit self, l: List) { self.list(l, (edit s, i) => s.name(s.a.names[i])) }
+    paths(edit self, l: List) { self.list(l, (edit s, i) => s.names(s.a.paths[i])) }
+    types(edit self, l: List) { self.list(l, (edit s, i) => s.ty(s.a.ids[i])) }
+    exprs(edit self, l: List) { self.list(l, (edit s, i) => s.expr(s.a.ids[i])) }
+
+    import_decl(edit self, i: ast.Import) {
+        self.put("Import {{ alias: ")
+        self.maybe_name(i.alias)
+        self.put(", path: ")
+        self.names(i.path)
+        self.put(", list: ")
+        self.maybe(i.chosen, (edit s, l) => s.paths(l))
+        self.yes(", c_header: ", i.c_header)
+        self.put(", span: ")
+        self.span(i.span)
+        self.put(" }}")
+    }
+
+    item(edit self, i: ast.Item) {
+        when i {
+            FnItem(n) -> {
+                self.put("Fn(")
+                self.fn_decl(n)
+            }
+            TypeItem(n) -> {
+                self.put("Type(")
+                self.type_decl(self.a.type_decls[usize(n)])
+            }
+            AbilityItem(n) -> {
+                self.put("Ability(")
+                self.ability(self.a.abilities[usize(n)])
+            }
+            HasItem(n) -> {
+                self.put("Has(")
+                self.impl_block(self.a.impls[usize(n)])
+            }
+            CanItem(n) -> {
+                self.put("Can(")
+                self.impl_block(self.a.impls[usize(n)])
+            }
+            ConstItem(n) -> {
+                self.put("Const(")
+                self.const_decl(n)
+            }
+        }
+        self.put(")")
+    }
+
+    fn_decl(edit self, n: u32) {
+        let d = self.a.fns[usize(n)]
+        self.put("FnDecl {{ name: ")
+        self.name(d.name)
+        self.yes(", exported: ", d.exported)
+        self.put(", attributes: ")
+        self.names(d.attributes)
+        self.put(", generics: ")
+        self.generics(d.generics)
+        self.put(", params: ")
+        self.list(d.params) { (edit s, i) =>
+            let p = s.a.params[i]
+            s.text.write_fmt("Param {{ convention: {p.convention:?}, label: ")
+            s.maybe_name(p.label)
+            s.put(", name: ")
+            s.name(p.name)
+            s.put(", ty: ")
+            s.maybe_type(p.ty)
+            s.put(", default: ")
+            s.maybe_expr(p.default)
+            s.put(" }}")
+        }
+        self.put(", ret: ")
+        self.maybe_type(d.ret)
+        self.put(", from: ")
+        self.maybe(d.from, (edit s, l) => s.paths(l))
+        self.put(", errors: ")
+        when d.errors {
+            NoErrors -> self.put("None")
+            Inferred -> self.put("Inferred")
+            Types(l) -> {
+                self.put("Types(")
+                self.types(l)
+                self.put(")")
+            }
+        }
+        self.yes(", uses_trust: ", d.uses_trust)
+        self.put(", body: ")
+        when d.body {
+            NoBody -> self.put("None")
+            Braced(c) -> {
+                self.put("Some(Block(")
+                self.code(c)
+                self.put("))")
+            }
+            Short(e) -> {
+                self.put("Some(Expr(")
+                self.expr(e)
+                self.put("))")
+            }
+        }
+        self.yes(", subscript: ", d.is_subscript)
+        self.put(", foreign: ")
+        if d.foreign is Some(f) {
+            self.put("Some(Foreign {{ abi: ")
+            self.word(f.abi)
+            self.put(", library: ")
+            self.maybe_name(f.library)
+            self.put(", symbol: ")
+            self.maybe_name(f.symbol)
+            self.put(", span: ")
+            self.span(f.span)
+            self.put(" }})")
+        } else { self.put("None") }
+        self.put(" }}")
+    }
+
+    generics(edit self, l: List) {
+        self.list(l) { (edit s, i) =>
+            let g = s.a.generics[i]
+            s.put("Generic {{ name: ")
+            s.name(g.name)
+            s.put(", comptime: ")
+            s.maybe_type(g.value)
+            s.put(", bounds: ")
+            s.types(g.bounds)
+            s.put(" }}")
+        }
+    }
+
+    type_decl(edit self, d: ast.TypeDecl) {
+        self.put("TypeDecl {{ name: ")
+        self.name(d.name)
+        self.yes(", exported: ", d.exported)
+        self.yes(", view: ", d.is_view)
+        self.put(", generics: ")
+        self.generics(d.generics)
+        self.put(", tag: ")
+        self.maybe_type(d.tag)
+        self.put(", def: ")
+        when d.def {
+            Record(l) -> {
+                self.put("Record(")
+                self.list(l) { (edit s, i) =>
+                    let f = s.a.fields[i]
+                    s.put("Field {{ name: ")
+                    s.name(f.name)
+                    s.yes(", exported: ", f.exported)
+                    s.put(", ty: ")
+                    s.ty(f.ty)
+                    s.put(", default: ")
+                    s.maybe_expr(f.default)
+                    s.put(" }}")
+                }
+                self.put(")")
+            }
+            TupleDef(l) -> {
+                self.put("Tuple(")
+                self.types(l)
+                self.put(")")
+            }
+            Variants(l) -> {
+                self.put("Variants(")
+                self.list(l) { (edit s, i) =>
+                    let v = s.a.variants[i]
+                    s.put("Variant {{ name: ")
+                    s.name(v.name)
+                    s.put(", fields: ")
+                    s.list(v.fields) { (edit s, i) =>
+                        let f = s.a.variant_fields[i]
+                        s.put("(")
+                        s.maybe_name(f.name)
+                        s.put(", ")
+                        s.ty(f.ty)
+                        s.put(")")
+                    }
+                    s.put(" }}")
+                }
+                self.put(")")
+            }
+            Alias(t) -> {
+                self.put("Alias(")
+                self.ty(t)
+                self.put(")")
+            }
+            Distinct(t) -> {
+                self.put("Distinct(")
+                self.ty(t)
+                self.put(")")
+            }
+            Opaque -> self.put("Opaque")
+        }
+        self.put(", can: ")
+        self.types(d.abilities)
+        self.yes(", like_c: ", d.like_c)
+        self.put(" }}")
+    }
+
+    ability(edit self, d: ast.AbilityDecl) {
+        self.put("AbilityDecl {{ name: ")
+        self.name(d.name)
+        self.yes(", exported: ", d.exported)
+        self.put(", generics: ")
+        self.generics(d.generics)
+        self.put(", supers: ")
+        self.types(d.supers)
+        self.put(", members: ")
+        self.members(d.members)
+        self.put(" }}")
+    }
+
+    members(edit self, m: ast.Members) {
+        self.put("Members {{ fns: ")
+        self.list(m.fns, (edit s, i) => s.fn_decl(s.a.ids[i]))
+        self.put(", consts: ")
+        self.list(m.consts, (edit s, i) => s.const_decl(s.a.ids[i]))
+        self.put(", types: ")
+        self.list(m.types) { (edit s, i) =>
+            let t = s.a.member_types[i]
+            s.put("(")
+            s.name(t.name)
+            s.put(", ")
+            s.maybe_type(t.ty)
+            s.put(")")
+        }
+        self.put(" }}")
+    }
+
+    impl_block(edit self, b: ast.ImplBlock) {
+        self.put("ImplBlock {{ generics: ")
+        self.generics(b.generics)
+        self.put(", ty: ")
+        self.ty(b.ty)
+        self.put(", abilities: ")
+        self.types(b.abilities)
+        self.put(", members: ")
+        self.maybe(b.members, (edit s, m) => s.members(m))
+        self.put(", span: ")
+        self.span(b.span)
+        self.put(" }}")
+    }
+
+    const_decl(edit self, n: u32) {
+        let d = self.a.consts[usize(n)]
+        self.put("ConstDecl {{ name: ")
+        self.name(d.name)
+        self.yes(", exported: ", d.exported)
+        self.put(", ty: ")
+        self.maybe_type(d.ty)
+        self.put(", value: ")
+        self.maybe_expr(d.value)
+        self.yes(", is_static: ", d.is_static)
+        self.yes(", mutable: ", d.is_mutable)
+        self.put(" }}")
+    }
+
+    ty(edit self, t: TypeRef) {
+        let t = self.a.types[usize(t)]
+        self.put("TypeExpr {{ kind: ")
+        when t.kind {
+            Path(path, args) -> {
+                self.put("Path(")
+                self.names(path)
+                self.put(", ")
+                self.types(args)
+                self.put(")")
+            }
+            Optional(t) -> self.type_in("Optional", t)
+            Slice(t) -> self.type_in("Slice", t)
+            Array(t, n) -> self.type_and_value("Array", t, n)
+            Tuple(l) -> {
+                self.put("Tuple(")
+                self.types(l)
+                self.put(")")
+            }
+            Function(params, ret, errors, escaping) -> {
+                self.put("Fn {{ params: ")
+                self.list(params) { (edit s, i) =>
+                    let p = s.a.fn_params[i]
+                    s.text.write_fmt("({p.convention:?}, ")
+                    s.ty(p.ty)
+                    s.put(")")
+                }
+                self.put(", ret: ")
+                self.ty(ret)
+                self.put(", errors: ")
+                self.types(errors)
+                self.yes(", escaping: ", escaping)
+                self.put(" }}")
+            }
+            RegionPtr(t) -> self.type_in("RegionPtr", t)
+            RawPtr(is_mutable, to) -> {
+                self.yes("RawPtr {{ mutable: ", is_mutable)
+                self.put(", to: ")
+                self.ty(to)
+                self.put(" }}")
+            }
+            Any(t) -> self.type_in("Any", t)
+            SomeOf(t) -> self.type_in("SomeOf", t)
+            Overflow(saturating, of) -> {
+                self.yes("Overflow {{ saturating: ", saturating)
+                self.put(", of: ")
+                self.ty(of)
+                self.put(" }}")
+            }
+            Limited(t, range) -> self.type_and_value("Range", t, range)
+            Fallible(t, errors) -> {
+                self.put("Fallible(")
+                self.ty(t)
+                self.put(", ")
+                self.types(errors)
+                self.put(")")
+            }
+            Value(e) -> {
+                self.put("Value(")
+                self.expr(e)
+                self.put(")")
+            }
+            BadType -> self.put("Error")
+        }
+        self.put(", span: ")
+        self.span(t.span)
+        self.put(" }}")
+    }
+
+    type_in(edit self, kind: str, t: TypeRef) {
+        self.put(kind)
+        self.put("(")
+        self.ty(t)
+        self.put(")")
+    }
+
+    type_and_value(edit self, kind: str, t: TypeRef, e: ExprId) {
+        self.put(kind)
+        self.put("(")
+        self.ty(t)
+        self.put(", ")
+        self.expr(e)
+        self.put(")")
+    }
+
+    code(edit self, c: Code) {
+        self.put("Block {{ stmts: ")
+        self.list(c.stmts) { (edit s, i) =>
+            when s.a.stmts[i] {
+                LetStmt(is_mutable, pattern, ty, init, otherwise, span) -> {
+                    s.yes("Let(Let {{ mutable: ", is_mutable)
+                    s.put(", pattern: ")
+                    s.pattern(pattern)
+                    s.put(", ty: ")
+                    s.maybe_type(ty)
+                    s.put(", init: ")
+                    s.expr(init)
+                    s.put(", otherwise: ")
+                    s.maybe_code(otherwise)
+                    s.put(", span: ")
+                    s.span(span)
+                    s.put(" }})")
+                }
+                ConstStmt(n) -> {
+                    s.put("Const(")
+                    s.const_decl(n)
+                    s.put(")")
+                }
+                ExprStmt(e) -> {
+                    s.put("Expr(")
+                    s.expr(e)
+                    s.put(")")
+                }
+            }
+        }
+        self.put(", span: ")
+        self.span(c.span)
+        self.put(" }}")
+    }
+
+    expr(edit self, id: ExprId) {
+        let e = self.a.exprs[usize(id)]
+        self.text.write_fmt("Expr {{ id: ExprId({id}), kind: ")
+        self.kind(e.kind)
+        self.put(", span: ")
+        self.span(e.span)
+        self.put(" }}")
+    }
+
+    of(edit self, kind: str, e: ExprId) {
+        self.put(kind)
+        self.put("(")
+        self.expr(e)
+        self.put(")")
+    }
+
+    of_two(edit self, kind: str, a: ExprId, b: ExprId) {
+        self.put(kind)
+        self.expr(a)
+        self.put(", ")
+        self.expr(b)
+        self.put(")")
+    }
+
+    of_code(edit self, kind: str, c: Code) {
+        self.put(kind)
+        self.put("(")
+        self.code(c)
+        self.put(")")
+    }
+
+    of_exprs(edit self, kind: str, l: List) {
+        self.put(kind)
+        self.put("(")
+        self.exprs(l)
+        self.put(")")
+    }
+
+    kind(edit self, k: ast.ExprKind) {
+        when k {
+            Int(i, suffix) -> {
+                self.text.write_fmt("Int({self.a.ints[usize(i)]}, ")
+                self.maybe_word(suffix)
+                self.put(")")
+            }
+            Float(digits, suffix) -> {
+                self.put("Float(")
+                self.word(digits)
+                self.put(", ")
+                self.maybe_word(suffix)
+                self.put(")")
+            }
+            Char(c) -> self.text.write_fmt("Char({c:?})")
+            Byte(b) -> self.text.write_fmt("Byte({b})")
+            Bool(b) -> self.text.write_fmt("Bool({b})")
+            Null -> self.put("Null")
+            Str(s) -> {
+                self.put("Str(")
+                self.word(s)
+                self.put(")")
+            }
+            ByteStr(s) -> {
+                self.put("ByteStr(")
+                self.word(s)
+                self.put(")")
+            }
+            Interpolated(l) -> {
+                self.put("Interpolated(")
+                self.list(l) { (edit s, i) =>
+                    when s.a.parts[i] {
+                        Text(t) -> {
+                            s.put("Text(")
+                            s.word(t)
+                        }
+                        Shown(e, spec) -> {
+                            s.put("Value(")
+                            s.expr(e)
+                            s.put(", ")
+                            s.word(spec)
+                        }
+                    }
+                    s.put(")")
+                }
+                self.put(")")
+            }
+            Named(n) -> {
+                self.put("Name(")
+                self.word(n)
+                self.put(")")
+            }
+            FieldOf(base, name, optional) -> {
+                self.put("Field {{ base: ")
+                self.expr(base)
+                self.put(", name: ")
+                self.name(name)
+                self.yes(", optional: ", optional)
+                self.put(" }}")
+            }
+            Call(callee, args) -> {
+                self.put("Call {{ callee: ")
+                self.expr(callee)
+                self.put(", args: ")
+                self.list(args) { (edit s, i) =>
+                    let a = s.a.args[i]
+                    s.put("Arg {{ label: ")
+                    s.maybe_name(a.label)
+                    s.text.write_fmt(", convention: {a.convention:?}, spread: {a.spread}, trailing: {a.trailing}, value: ")
+                    s.expr(a.value)
+                    s.put(" }}")
+                }
+                self.put(" }}")
+            }
+            Index(base, args) -> {
+                self.put("Index {{ base: ")
+                self.expr(base)
+                self.put(", args: ")
+                self.list(args) { (edit s, i) =>
+                    when s.a.index_args[i] { ByExpr(e) -> s.of("Expr", e), ByType(t) -> s.type_in("Type", t) }
+                }
+                self.put(" }}")
+            }
+            Unary(op, e) -> {
+                self.text.write_fmt("Unary({op:?}, ")
+                self.expr(e)
+                self.put(")")
+            }
+            Binary(op, a, b) -> {
+                self.text.write_fmt("Binary({op:?}, ")
+                self.of_two("", a, b)
+            }
+            Range(start, end, inclusive) -> {
+                self.put("Range {{ start: ")
+                self.maybe_expr(start)
+                self.put(", end: ")
+                self.maybe_expr(end)
+                self.yes(", inclusive: ", inclusive)
+                self.put(" }}")
+            }
+            Copy(e) -> self.of("Copy", e)
+            Move(e) -> self.of("Move", e)
+            At(e, l) -> {
+                self.put("At(")
+                self.expr(e)
+                self.put(", ")
+                self.names(l)
+                self.put(")")
+            }
+            Is(e, p) -> {
+                self.put("Is(")
+                self.expr(e)
+                self.put(", ")
+                self.pattern(p)
+                self.put(")")
+            }
+            Try(e) -> self.of("Try", e)
+            Fail(e) -> self.of("Fail", e)
+            Else(a, b) -> self.of_two("Else(", a, b)
+            Catch(e, handler) -> {
+                self.put("Catch(")
+                self.expr(e)
+                self.put(", ")
+                when handler {
+                    ByArms(l) -> {
+                        self.put("Arms(")
+                        self.arms(l)
+                        self.put(")")
+                    }
+                    ByCode(c) -> self.of_code("Block", c)
+                }
+                self.put(")")
+            }
+            Pipe(a, b) -> self.of_two("Pipe(", a, b)
+            If(cond, then, otherwise) -> {
+                self.put("If {{ cond: ")
+                self.expr(cond)
+                self.put(", then: ")
+                self.code(then)
+                self.put(", otherwise: ")
+                self.maybe_expr(otherwise)
+                self.put(" }}")
+            }
+            When(value, arms) -> {
+                self.put("When {{ value: ")
+                self.expr(value)
+                self.put(", arms: ")
+                self.arms(arms)
+                self.put(" }}")
+            }
+            For(label, changes, pattern, iter, body, mode) -> {
+                self.put("For {{ label: ")
+                self.maybe_name(label)
+                self.yes(", edit: ", changes)
+                self.put(", pattern: ")
+                self.pattern(pattern)
+                self.put(", iter: ")
+                self.expr(iter)
+                self.put(", body: ")
+                self.code(body)
+                self.text.write_fmt(", mode: {mode:?} }}")
+            }
+            While(label, cond, body) -> {
+                self.put("While {{ label: ")
+                self.maybe_name(label)
+                self.put(", cond: ")
+                self.expr(cond)
+                self.put(", body: ")
+                self.code(body)
+                self.put(" }}")
+            }
+            Repeat(label, body) -> {
+                self.put("Repeat {{ label: ")
+                self.maybe_name(label)
+                self.put(", body: ")
+                self.code(body)
+                self.put(" }}")
+            }
+            Break(label, e) -> {
+                self.put("Break(")
+                self.maybe_name(label)
+                self.put(", ")
+                self.maybe_expr(e)
+                self.put(")")
+            }
+            Continue(label) -> {
+                self.put("Continue(")
+                self.maybe_name(label)
+                self.put(")")
+            }
+            Return(e) -> {
+                self.put("Return(")
+                self.maybe_expr(e)
+                self.put(")")
+            }
+            Yield(e) -> {
+                self.put("Yield(")
+                self.maybe_expr(e)
+                self.put(")")
+            }
+            Scope(c) -> self.of_code("Scope", c)
+            Spawn(e) -> self.of("Spawn", e)
+            Select(l) -> {
+                self.put("Select(")
+                self.list(l) { (edit s, i) =>
+                    let a = s.a.select_arms[i]
+                    s.put("SelectArm {{ pattern: ")
+                    s.pattern(a.pattern)
+                    s.put(", source: ")
+                    s.expr(a.source)
+                    s.put(", body: ")
+                    s.expr(a.body)
+                    s.put(" }}")
+                }
+                self.put(")")
+            }
+            Trust(c) -> self.of_code("Trust", c)
+            Region(name, backing, body) -> {
+                self.put("Region {{ name: ")
+                self.name(name)
+                self.put(", backing: ")
+                self.maybe_expr(backing)
+                self.put(", body: ")
+                self.code(body)
+                self.put(" }}")
+            }
+            Comptime(e) -> self.of("Comptime", e)
+            Lambda(params, body) -> {
+                self.put("Lambda {{ params: ")
+                self.list(params) { (edit s, i) =>
+                    let p = s.a.lambda_params[i]
+                    s.text.write_fmt("LambdaParam {{ convention: {p.convention:?}, pattern: ")
+                    s.pattern(p.pattern)
+                    s.put(", ty: ")
+                    s.maybe_type(p.ty)
+                    s.put(" }}")
+                }
+                self.put(", body: ")
+                self.expr(body)
+                self.put(" }}")
+            }
+            TupleOf(l) -> self.of_exprs("Tuple", l)
+            ArrayOf(l) -> self.of_exprs("Array", l)
+            ArrayRepeat(a, b) -> self.of_two("ArrayRepeat(", a, b)
+            Block(c) -> self.of_code("Block", c)
+            Assign(op, place, value) -> {
+                self.text.write_fmt("Assign {{ op: {op:?}, place: ")
+                self.expr(place)
+                self.put(", value: ")
+                self.expr(value)
+                self.put(" }}")
+            }
+            BadExpr -> self.put("Error")
+        }
+    }
+
+    arms(edit self, l: List) {
+        self.list(l) { (edit s, i) =>
+            let a = s.a.arms[i]
+            s.put("Arm {{ pattern: ")
+            s.maybe(a.pattern, (edit s, p) => s.pattern(p))
+            s.put(", guard: ")
+            s.maybe_expr(a.guard)
+            s.put(", body: ")
+            s.expr(a.body)
+            s.put(", span: ")
+            s.span(a.span)
+            s.put(" }}")
+        }
+    }
+
+    pattern(edit self, p: PatternId) {
+        let p = self.a.patterns[usize(p)]
+        self.put("Pattern {{ kind: ")
+        when p.kind {
+            Wildcard -> self.put("Wildcard")
+            Bind(name, changes) -> {
+                self.put("Bind {{ name: ")
+                self.name(name)
+                self.yes(", edit: ", changes)
+                self.put(" }}")
+            }
+            Literal(e) -> self.of("Literal", e)
+            Between(a, b, inclusive) -> {
+                self.put("Range(")
+                self.expr(a)
+                self.put(", ")
+                self.expr(b)
+                self.yes(", ", inclusive)
+                self.put(")")
+            }
+            Case(path, args) -> {
+                self.put("Path {{ path: ")
+                self.names(path)
+                self.put(", args: ")
+                self.maybe(args, (edit s, l) => s.pat_args(l))
+                self.put(" }}")
+            }
+            Parts(l) -> {
+                self.put("Tuple(")
+                self.pat_args(l)
+                self.put(")")
+            }
+            Items(l) -> {
+                self.put("Slice(")
+                self.pat_args(l)
+                self.put(")")
+            }
+            Either(l) -> {
+                self.put("Or(")
+                self.list(l, (edit s, i) => s.pattern(s.a.ids[i]))
+                self.put(")")
+            }
+            As(inner, name) -> {
+                self.put("As(")
+                self.pattern(inner)
+                self.put(", ")
+                self.name(name)
+                self.put(")")
+            }
+            BadPattern -> self.put("Error")
+        }
+        self.put(", span: ")
+        self.span(p.span)
+        self.put(" }}")
+    }
+
+    pat_args(edit self, l: List) {
+        self.list(l) { (edit s, i) =>
+            when s.a.pat_args[i] {
+                One(label, p) -> {
+                    s.put("Pattern(")
+                    s.maybe_name(label)
+                    s.put(", ")
+                    s.pattern(p)
+                }
+                Rest(name, span) -> {
+                    s.put("Rest(")
+                    s.maybe_name(name)
+                    s.put(", ")
+                    s.span(span)
+                }
+            }
+            s.put(")")
+        }
+    }
+}

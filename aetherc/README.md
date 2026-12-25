@@ -5,8 +5,9 @@ The compiler that builds AETHER programs today is in [`compiler/`](../compiler/)
 | Part | Files | State |
 |---|---|---|
 | Reading source text: tokens and the syntax tree | `syntax.ae`, `lexer.ae`, `parser.ae` | done |
+| What the program says, in lists that are easy to work with | `names.ae`, `ast.ae`, `lower.ae` | done |
 | Names, types and errors | | to do |
-| Ownership | | to do |
+| Ownership | | to do. Before that, the checker should look at what a closure really does when it is given a changeable `view type`: today it refuses some code that is safe |
 | Writing C code | | to do |
 | Building itself | | to do |
 
@@ -17,6 +18,7 @@ cd compiler && cargo build --release && cd ..
 compiler/target/release/aetherc build aetherc -o own-aetherc
 ./own-aetherc tree examples/01_hello.ae      # the syntax tree of a file
 ./own-aetherc tokens examples/01_hello.ae
+./own-aetherc ast examples/01_hello.ae       # what the next steps get
 ```
 
-`cargo test --release --test own_compiler` compares both compilers on all AETHER files of this repository, on 3,000 randomly damaged ones, and on very deep and very long code.
+`cargo test --release --test own_compiler` compares both compilers on all AETHER files of this repository, on 3,000 randomly damaged ones, on 600 with a few words exchanged, and on very deep and very long code.

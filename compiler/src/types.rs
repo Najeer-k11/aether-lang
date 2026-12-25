@@ -44,6 +44,11 @@ impl IntTy {
         }
     }
 
+    /// `u128` has values above what `max` can say.
+    pub fn is_huge(self) -> bool {
+        !self.signed && self.bits == 128
+    }
+
     /// Every value of `self` is a value of `to`, on every target.
     pub fn widens_to(self, to: IntTy) -> bool {
         if self.overflow != Overflow::Trap || to.overflow != Overflow::Trap || self.signed && !to.signed {

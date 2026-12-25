@@ -1,0 +1,80 @@
+// Every name and text of the program is kept once and then known by its
+// number, which is cheap to copy and to compare.
+
+export type Sym { export id: u32 } can Eq, Ord, Hash, Debug, Trivial
+
+export const Nameless: Sym = Sym(0)
+
+export type Names {
+    text: String        // all of them, one after another
+    ends: Vec[u32]
+    hashes: Vec[u32]
+    table: Vec[u32]     // numbers plus 1, at places that follow from the hash; 0 is free
+}
+
+hash(text: str): u32 {
+    var h = 0x811C9DC5u32
+    for b in text.bytes() { h = (h ^ u32(b)).wrapping_mul(0x01000193) }
+    h ^ (h >> 15)
+}
+
+Names has {
+    // The empty name is the first one.
+    export new(): Names {
+        var n = Names.empty()
+        n.add("")
+        n
+    }
+
+    // For a moment in which another one is in use
+    export empty(): Names = Names(String.new(), Vec[u32].new(), Vec[u32].new(), Vec[u32].filled(0, len: 16))
+
+    export count(self): usize = self.ends.len
+
+    export text(self, s: Sym): str from self {
+        let i = usize(s.id)
+        let start = if i == 0 { 0 } else { usize(self.ends[i - 1]) }
+        self.text[start..<usize(self.ends[i])]
+    }
+
+    // Where a name is in the table, or the free place where it belongs
+    place(self, text: str, h: u32): usize {
+        var i = usize(h) % self.table.len
+        while self.table[i] != 0 {
+            let id = self.table[i] - 1
+            if self.hashes[usize(id)] == h and self.text(Sym(id)) == text { break }
+            i = (i + 1) % self.table.len
+        }
+        i
+    }
+
+    // The number of a name that may not be known
+    export find(self, text: str): Sym? {
+        let found = self.table[self.place(text, hash(text))]
+        if found == 0 { None } else { Some(Sym(found - 1)) }
+    }
+
+    export add(edit self, text: str): Sym {
+        let h = hash(text)
+        let i = self.place(text, h)
+        if self.table[i] != 0 { return Sym(self.table[i] - 1) }
+        self.text.push_str(text)
+        self.ends.push(u32(self.text.len))
+        self.hashes.push(h)
+        let id = u32(self.ends.len)
+        self.table[i] = id
+        if self.ends.len * 2 > self.table.len { self.grow() }
+        Sym(id - 1)
+    }
+
+    grow(edit self) {
+        let size = self.table.len * 2
+        var table = Vec[u32].filled(0, len: size)
+        for (id, h) in self.hashes.enumerate() {
+            var i = usize(h) % size
+            while table[i] != 0 { i = (i + 1) % size }
+            table[i] = u32(id + 1)
+        }
+        self.table = move table
+    }
+}

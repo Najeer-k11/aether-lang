@@ -1,0 +1,1047 @@
+// Makes an `Ast` from a syntax tree without errors.
+import core.mem
+import aetherc.ast
+import aetherc.ast.{Ast, Code, Expr, ExprId, ExprKind, List, Name, Pattern, PatternId, PatternKind, Span, TypeExpr, TypeKind, TypeRef}
+import aetherc.names.{Names, Sym, Nameless}
+import aetherc.syntax.{Element, Kind, Token, Tree}
+
+export lower(src: str, move tree: Tree, edit names: Names): Ast {
+    let spans = find_spans(tree)
+    var l = Lower(String.from(src), move spans, move tree, Ast.default(), Names.empty())
+    mem.swap(edit l.names, edit names)
+    l.module()
+    mem.swap(edit l.names, edit names)
+    let Lower(_, _, _, a, _) = move l
+    a
+}
+
+// The children of a node come before it, so one pass is enough.
+find_spans(tree: Tree): Vec[Span] {
+    var spans = Vec[Span].with_capacity(tree.nodes.len)
+    for n in 0..<tree.nodes.len {
+        var (span, begun) = (Span(0, 0), false)
+        for c in tree.children(u32(n)) {
+            let s = when c {
+                Branch(b) -> spans[usize(b)]
+                Leaf(t) -> {
+                    let t = tree.tokens[usize(t)]
+                    if t.kind.is_trivia() { continue }
+                    Span(t.start, t.end)
+                }
+            }
+            span = if begun { Span(span.start, s.end) } else { s }
+            begun = true
+        }
+        spans.push(span)
+    }
+    spans
+}
+
+type Lower { src: String, spans: Vec[Span], tree: Tree, a: Ast, names: Names }
+
+is_type(k: Kind): bool = when k {
+    PathType | OptionalType | SliceType | ArrayType | TupleType | FnType | RegionPtrType | RawPtrType | AnyType
+        | SomeType | EscapingType | OverflowType | PlacedType | RangeType | FallibleType -> true
+    _ -> false
+}
+
+is_pattern(k: Kind): bool = when k {
+    WildcardPat | LiteralPat | RangePat | BindPat | PathPat | TuplePat | SlicePat | OrPat | AsPat -> true
+    _ -> false
+}
+
+is_expr(k: Kind): bool = not is_type(k) and not is_pattern(k) and when k {
+    Name | Label | Path | ArgList | IndexArgs | ArmList | Guard | LetElse | LambdaParams | Attribute | Visibility
+        | GenericList | ParamList | ReturnType | FromClause | ErrorClause | EffectClause | WhereClause | Bounds
+        | CanClause | Error -> false
+    _ -> true
+}
+
+Lower has {
+    // ---- The tree ----
+
+    kind(self, n: u32): Kind = self.tree.nodes[usize(n)].kind
+    span(self, n: u32): Span = self.spans[usize(n)]
+
+    // All nodes in a node, or those that fit
+    nodes(self, n: u32, fits: (Kind) -> bool = _ => true): Vec[u32] {
+        var found = Vec[u32].new()
+        for c in self.tree.children(n) { if c is Branch(b) and fits(self.kind(b)) { found.push(b) } }
+        found
+    }
+
+    first(self, n: u32, fits: (Kind) -> bool): u32? {
+        for c in self.tree.children(n) { if c is Branch(b) and fits(self.kind(b)) { return Some(b) } }
+        None
+    }
+
+    child(self, n: u32, k: Kind): u32? = self.first(n, x => x == k)
+    children(self, n: u32, k: Kind): Vec[u32] = self.nodes(n, x => x == k)
+    exprs(self, n: u32): Vec[u32] = self.nodes(n, is_expr)
+
+    tokens(self, n: u32): Vec[Token] {
+        var found = Vec[Token].new()
+        for c in self.tree.children(n) {
+            if c is Leaf(t) and not self.tree.tokens[usize(t)].kind.is_trivia() { found.push(self.tree.tokens[usize(t)]) }
+        }
+        found
+    }
+
+    first_token(self, n: u32): Token {
+        for c in self.tree.children(n) {
+            if c is Leaf(t) and not self.tree.tokens[usize(t)].kind.is_trivia() { return self.tree.tokens[usize(t)] }
+        }
+        Token(Eof, 0, 0)
+    }
+
+    has_token(self, n: u32, k: Kind): bool {
+        for c in self.tree.children(n) { if c is Leaf(t) and self.tree.tokens[usize(t)].kind == k { return true } }
+        false
+    }
+
+    // The words of a node and of all that is in it, with spaces between them
+    words(self, n: u32, edit text: String) {
+        for c in self.tree.children(n) {
+            when c {
+                Branch(b) -> self.words(b, edit text)
+                Leaf(t) -> {
+                    let t = self.tree.tokens[usize(t)]
+                    if not t.kind.is_trivia() { text.write_fmt("{t.text(self.src)} ") }
+                }
+            }
+        }
+    }
+
+    token_name(edit self, t: Token): Name = Name(self.names.add(t.text(self.src)), Span(t.start, t.end))
+
+    name(edit self, n: u32): Name = self.token_name(self.first_token(n))
+
+    child_name(edit self, n: u32): Name = if self.child(n, Kind.Name) is Some(c) { self.name(c) } else { Name(Nameless, self.span(n)) }
+
+    name_of(edit self, n: u32, k: Kind): Name? = if self.child(n, k) is Some(c) { Some(self.name(c)) } else { None }
+
+    names_in(edit self, n: u32): List {
+        var found = Vec[Name].new()
+        for t in self.tokens(n) { if t.kind != Dot { found.push(self.token_name(t)) } }
+        ast.append(edit self.a.names, found)
+    }
+
+    path(edit self, n: u32): List = if self.child(n, Path) is Some(p) { self.names_in(p) } else { ast.Empty }
+
+    paths(edit self, n: u32): List {
+        var found = Vec[List].new()
+        for p in self.children(n, Path) { found.push(self.names_in(p)) }
+        ast.append(edit self.a.paths, found)
+    }
+
+    convention(self, n: u32): ast.Convention {
+        for t in self.tokens(n) {
+            when t.kind { Edit -> { return Edit }, Move -> { return Move }, Out -> { return Out }, _ -> {} }
+        }
+        Read
+    }
+
+    is_exported(self, n: u32): bool = self.child(n, Visibility).is_some()
+
+    // ---- Declarations ----
+
+    module(edit self) {
+        for n in self.nodes(self.tree.root) {
+            let item: ast.Item = when self.kind(n) {
+                ImportDecl -> {
+                    let i = self.import_decl(n)
+                    self.a.imports.push(i)
+                    continue
+                }
+                FnDecl -> FnItem(self.fn_decl(n))
+                TypeDecl -> TypeItem(self.type_decl(n))
+                AbilityDecl -> AbilityItem(self.ability(n))
+                HasBlock -> HasItem(self.impl_block(n))
+                CanBlock -> CanItem(self.impl_block(n))
+                ConstDecl | StaticDecl -> ConstItem(self.const_decl(n))
+                ExternDecl -> {
+                    self.extern_decl(n)
+                    continue
+                }
+                _ -> { continue }
+            }
+            self.a.items.push(item)
+        }
+    }
+
+    extern_decl(edit self, n: u32) {
+        var fns = self.children(n, FnDecl)
+        if self.child(n, MemberList) is Some(members) {
+            fns.extend_from(self.children(members, FnDecl))
+            for t in self.children(members, TypeDecl) {
+                let d = self.type_decl(t)
+                self.a.type_decls[usize(d)].like_c = true
+                self.a.items.push(TypeItem(d))
+            }
+        }
+        for f in fns {
+            let d = self.fn_decl(f)
+            var foreign = self.foreign(n)
+            if self.child(f, StringExpr).is_some() {
+                foreign.symbol = self.quoted(f)
+                self.a.fns[usize(d)].body = NoBody
+            }
+            self.a.fns[usize(d)].foreign = Some(foreign)
+            self.a.items.push(FnItem(d))
+        }
+    }
+
+    foreign(edit self, n: u32): ast.Foreign {
+        let abi = self.quoted(n)
+        let library = if self.child(n, FromClause) is Some(c) { self.quoted(c) } else { None }
+        when abi {
+            Some(a) -> ast.Foreign(a.text, library, None, a.span)
+            None -> ast.Foreign(Nameless, library, None, self.span(n))
+        }
+    }
+
+    // The text between the quotes of a string in a node
+    quoted(edit self, n: u32): Name? {
+        let Some(s) = self.child(n, StringExpr) else { return None }
+        var text = Nameless
+        for t in self.tokens(s) {
+            if t.kind == StrText {
+                text = self.names.add(t.text(self.src))
+                break
+            }
+        }
+        Some(Name(text, self.span(s)))
+    }
+
+    import_decl(edit self, n: u32): ast.Import {
+        let chosen = if self.child(n, ImportList) is Some(l) { Some(self.paths(l)) } else { None }
+        let alias = self.name_of(n, Kind.Name)
+        ast.Import(alias, self.path(n), chosen, self.child(n, StringExpr).is_some(), self.span(n))
+    }
+
+    generics(edit self, n: u32): List {
+        var found = Vec[ast.Generic].new()
+        var bounds = Vec[Vec[TypeRef]].new()
+        if self.child(n, GenericList) is Some(l) {
+            for g in self.children(l, Kind.Generic) {
+                let value = if self.has_token(g, Comptime) { self.child_type(g) } else { None }
+                bounds.push(self.bounds(g))
+                found.push(ast.Generic(self.child_name(g), value, ast.Empty))
+            }
+        }
+        // `where T: A + B` is the same as the bounds after the name.
+        if self.child(n, WhereClause) is Some(clause) {
+            for c in self.children(clause, Constraint) {
+                let more = self.bounds(c)
+                let Some(subject) = self.child(c, NameExpr) else { continue }
+                let name = self.name(subject)
+                for i in 0..<found.len {
+                    if found[i].name.text == name.text {
+                        bounds[i].extend_from(more)
+                        break
+                    }
+                }
+            }
+        }
+        for i in 0..<found.len { found[i].bounds = ast.append(edit self.a.ids, bounds[i]) }
+        ast.append(edit self.a.generics, found)
+    }
+
+    bounds(edit self, n: u32): Vec[TypeRef] = if self.child(n, Bounds) is Some(b) { self.types(b) } else { Vec[TypeRef].new() }
+
+    fn_decl(edit self, n: u32): u32 {
+        let is_subscript = self.kind(n) == Subscript
+        let name = if is_subscript { self.name(n) } else { self.child_name(n) }
+        let generics = self.generics(n)
+        var params = Vec[ast.Param].new()
+        if self.child(n, ParamList) is Some(l) {
+            for p in self.children(l, Kind.Param) {
+                let ty = self.child_type(p)
+                let default = self.child_expr(p)
+                let label = self.name_of(p, Label)
+                params.push(ast.Param(self.convention(p), label, self.child_name(p), ty, default))
+            }
+        }
+        let ret = self.child_type(self.child(n, ReturnType) else n) // a subscript has it without a node
+        let errors: ast.ErrorSpec = when self.child(n, ErrorClause) {
+            None -> NoErrors
+            Some(e) if self.has_token(e, Underscore) -> Inferred
+            Some(e) -> Types(self.type_list(e))
+        }
+        var uses_trust = false
+        for e in self.children(n, EffectClause) {
+            let first = self.first_token(e)
+            if first.kind == LIdent and first.text(self.src) == "uses" and self.has_token(e, Trust) { uses_trust = true }
+        }
+        let from = if self.child(n, FromClause) is Some(c) { Some(self.paths(c)) } else { None }
+        let braces = if self.has_token(n, Eq) { None } else { self.child(n, Block) }
+        let body: ast.Body = if braces is Some(b) { Braced(self.code(b)) } else if self.child_expr(n) is Some(e) { Short(e) } else { NoBody }
+        var attributes = Vec[Name].new()
+        for a in self.children(n, Attribute) {
+            let path = self.path(a)
+            if path.count > 0 { attributes.push(self.a.names[usize(path.from + path.count - 1)]) }
+        }
+        let attributes = ast.append(edit self.a.names, attributes)
+        self.a.fns.push(ast.FnDecl(
+            name, self.is_exported(n), attributes, generics, ast.append(edit self.a.params, params), ret, from, errors, uses_trust,
+            body, is_subscript, None
+        ))
+        u32(self.a.fns.len - 1)
+    }
+
+    type_decl(edit self, n: u32): u32 {
+        let types = self.nodes(n, is_type)
+        var distinct = false
+        for t in self.tokens(n) { if t.kind == LIdent and t.text(self.src) == "distinct" { distinct = true } }
+        let tagged: usize = if self.has_token(n, Colon) { 1 } else { 0 }
+        let tag = if tagged == 1 and types.len > 0 { Some(self.ty(types[0])) } else { None }
+        let def: ast.TypeDef = if self.child(n, Kind.FieldList) is Some(l) {
+            var fields = Vec[ast.Field].new()
+            for f in self.children(l, Kind.Field) {
+                let name = self.child_name(f)
+                let ty = self.need_type(f)
+                fields.push(ast.Field(name, self.is_exported(f), ty, self.child_expr(f)))
+            }
+            Record(ast.append(edit self.a.fields, fields))
+        } else if self.child(n, TupleFields) is Some(l) { TupleDef(self.type_list(l)) } else if self.child(n, VariantList) is Some(l) {
+            Variants(self.variants(l))
+        } else if types.len <= tagged { Opaque } else if distinct { Distinct(self.ty(types[tagged])) } else { Alias(self.ty(types[tagged])) }
+
+        let name = self.child_name(n)
+        let generics = self.generics(n)
+        let abilities = if self.child(n, CanClause) is Some(c) { self.type_list(c) } else { ast.Empty }
+        var like_c = false
+        for a in self.children(n, Attribute) {
+            var words = String.new()
+            self.words(a, edit words)
+            if words == "@ repr ( C ) " { like_c = true }
+        }
+        self.a.type_decls.push(ast.TypeDecl(name, self.is_exported(n), self.has_token(n, View), generics, tag, def, abilities, like_c))
+        u32(self.a.type_decls.len - 1)
+    }
+
+    variants(edit self, l: u32): List {
+        var found = Vec[ast.Variant].new()
+        for v in self.children(l, Kind.Variant) {
+            var fields = Vec[ast.VariantField].new()
+            for f in self.children(v, Kind.VariantField) {
+                let ty = self.need_type(f)
+                fields.push(ast.VariantField(self.name_of(f, Kind.Name), ty))
+            }
+            let name = self.child_name(v)
+            found.push(ast.Variant(name, ast.append(edit self.a.variant_fields, fields)))
+        }
+        ast.append(edit self.a.variants, found)
+    }
+
+    ability(edit self, n: u32): u32 {
+        let name = self.child_name(n)
+        let generics = self.generics(n)
+        let supers = self.bounds(n)
+        let supers = ast.append(edit self.a.ids, supers)
+        let members = if self.child(n, MemberList) is Some(m) { self.members(m) } else { ast.Members(ast.Empty, ast.Empty, ast.Empty) }
+        self.a.abilities.push(ast.AbilityDecl(name, self.is_exported(n), generics, supers, members))
+        u32(self.a.abilities.len - 1)
+    }
+
+    impl_block(edit self, n: u32): u32 {
+        let generics = self.generics(n)
+        let ty = self.need_type(n)
+        let clause = self.child(n, CanClause)
+        let abilities = if clause is Some(c) { self.type_list(c) } else { ast.Empty }
+        let members = if self.child(n, MemberList) is Some(m) { Some(self.members(m)) } else { None }
+        self.a.impls.push(ast.ImplBlock(generics, ty, abilities, members, self.span(clause else n)))
+        u32(self.a.impls.len - 1)
+    }
+
+    members(edit self, l: u32): ast.Members {
+        var (fns, consts, types) = (Vec[u32].new(), Vec[u32].new(), Vec[ast.MemberType].new())
+        for m in self.nodes(l) {
+            when self.kind(m) {
+                FnDecl | Subscript -> fns.push(self.fn_decl(m))
+                ConstDecl -> consts.push(self.const_decl(m))
+                AssocType -> {
+                    let ty = self.child_type(m)
+                    types.push(ast.MemberType(self.child_name(m), ty))
+                }
+                _ -> {}
+            }
+        }
+        ast.Members(ast.append(edit self.a.ids, fns), ast.append(edit self.a.ids, consts), ast.append(edit self.a.member_types, types))
+    }
+
+    const_decl(edit self, n: u32): u32 {
+        let name = self.child_name(n)
+        let ty = self.child_type(n)
+        let value = self.child_expr(n)
+        self.a.consts.push(ast.ConstDecl(name, self.is_exported(n), ty, value, self.kind(n) == StaticDecl, self.has_token(n, Var)))
+        u32(self.a.consts.len - 1)
+    }
+
+    // ---- Types ----
+
+    make_type(edit self, kind: TypeKind, span: Span): TypeRef {
+        self.a.types.push(TypeExpr(kind, span))
+        u32(self.a.types.len - 1)
+    }
+
+    child_type(edit self, n: u32): TypeRef? = if self.first(n, is_type) is Some(t) { Some(self.ty(t)) } else { None }
+    need_type(edit self, n: u32): TypeRef = if self.child_type(n) is Some(t) { t } else { self.make_type(BadType, self.span(n)) }
+
+    types(edit self, n: u32): Vec[TypeRef] {
+        var found = Vec[TypeRef].new()
+        for t in self.nodes(n, is_type) { found.push(self.ty(t)) }
+        found
+    }
+
+    type_list(edit self, n: u32): List {
+        let found = self.types(n)
+        ast.append(edit self.a.ids, found)
+    }
+
+    errors(edit self, n: u32): List = if self.child(n, ErrorClause) is Some(e) { self.type_list(e) } else { ast.Empty }
+
+    ty(edit self, n: u32): TypeRef {
+        let kind: TypeKind = when self.kind(n) {
+            PathType -> {
+                let path = self.path(n)
+                var args = Vec[TypeRef].new()
+                if self.child(n, TypeArgs) is Some(l) {
+                    for a in self.nodes(l) {
+                        args.push(if is_type(self.kind(a)) { self.ty(a) } else {
+                            let value = self.expr(a)
+                            self.make_type(Value(value), self.span(a))
+                        })
+                    }
+                }
+                Path(path, ast.append(edit self.a.ids, args))
+            }
+            OptionalType -> Optional(self.need_type(n))
+            SliceType -> Slice(self.need_type(n))
+            ArrayType -> {
+                let of = self.need_type(n)
+                Array(of, self.need_expr(n))
+            }
+            TupleType -> Tuple(self.type_list(n))
+            EscapingType -> {
+                let inner = self.need_type(n)
+                when self.a.types[usize(inner)].kind {
+                    Function(params, ret, errors, _) -> Function(params, ret, errors, true)
+                    other -> other
+                }
+            }
+            FnType -> self.fn_type(n)
+            RegionPtrType -> RegionPtr(self.need_type(n))
+            RawPtrType -> RawPtr(self.has_token(n, Var), self.need_type(n))
+            AnyType -> Any(self.need_type(n))
+            SomeType -> SomeOf(self.need_type(n))
+            OverflowType -> {
+                let saturating = self.first_token(n).text(self.src) == "sat"
+                Overflow(saturating, self.need_type(n))
+            }
+            // Where a value is allocated is checked later.
+            PlacedType -> { return self.need_type(n) }
+            RangeType -> {
+                let of = self.need_type(n)
+                Limited(of, self.need_expr(n))
+            }
+            FallibleType -> {
+                let errors = self.errors(n)
+                Fallible(self.need_type(n), errors)
+            }
+            _ -> BadType
+        }
+        self.make_type(kind, self.span(n))
+    }
+
+    fn_type(edit self, n: u32): TypeKind {
+        var params = Vec[ast.FnParam].new()
+        var ret: TypeRef? = None
+        var convention: ast.Convention = Read
+        var after_arrow = false
+        for i in 0..<self.tree.children(n).len {
+            when self.tree.children(n)[i] {
+                Leaf(t) -> when self.tree.tokens[usize(t)].kind {
+                    Edit -> { convention = Edit }
+                    Move -> { convention = Move }
+                    Arrow -> { after_arrow = true }
+                    _ -> {}
+                }
+                Branch(c) if is_type(self.kind(c)) -> {
+                    let ty = self.ty(c)
+                    if after_arrow { ret = Some(ty) } else {
+                        params.push(ast.FnParam(convention, ty))
+                        convention = Read
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let errors = self.errors(n)
+        let ret = if ret is Some(r) { r } else { self.make_type(BadType, self.span(n)) }
+        Function(ast.append(edit self.a.fn_params, params), ret, errors, false)
+    }
+
+    // ---- Statements ----
+
+    code(edit self, n: u32): Code {
+        var stmts = Vec[ast.Stmt].new()
+        for s in self.nodes(n) {
+            let stmt: ast.Stmt = when self.kind(s) {
+                LetStmt -> {
+                    let pattern = self.child_pattern(s)
+                    let ty = self.child_type(s)
+                    let init = self.need_expr(s)
+                    var otherwise: Code? = None
+                    if self.child(s, LetElse) is Some(e) and self.child(e, Block) is Some(b) { otherwise = Some(self.code(b)) }
+                    LetStmt(self.has_token(s, Var), pattern, ty, init, otherwise, self.span(s))
+                }
+                ConstDecl -> ConstStmt(self.const_decl(s))
+                ExprStmt -> ExprStmt(self.need_expr(s))
+                AssignStmt -> ExprStmt(self.expr(s))
+                _ -> { continue }
+            }
+            stmts.push(stmt)
+        }
+        Code(ast.append(edit self.a.stmts, stmts), self.span(n))
+    }
+
+    child_code(edit self, n: u32): Code {
+        let blocks = self.children(n, Block)
+        if blocks.is_empty() { Code(ast.Empty, self.span(n)) } else { self.code(blocks[blocks.len - 1]) }
+    }
+
+    // ---- Expressions ----
+
+    make(edit self, kind: ExprKind, span: Span): ExprId {
+        self.a.exprs.push(Expr(kind, span))
+        u32(self.a.exprs.len - 1)
+    }
+
+    child_expr(edit self, n: u32): ExprId? = if self.first(n, is_expr) is Some(e) { Some(self.expr(e)) } else { None }
+    need_expr(edit self, n: u32): ExprId = if self.child_expr(n) is Some(e) { e } else { self.make(BadExpr, self.span(n)) }
+
+    // The parameters of a closure, or of a block after a call
+    lambda_params(edit self, n: u32): List {
+        let Some(l) = self.child(n, LambdaParams) else { return ast.Empty }
+        var params = Vec[ast.LambdaParam].new()
+        for p in self.children(l, Kind.LambdaParam) {
+            let pattern = self.child_pattern(p)
+            params.push(ast.LambdaParam(self.convention(p), pattern, self.child_type(p)))
+        }
+        ast.append(edit self.a.lambda_params, params)
+    }
+
+    expr(edit self, n: u32): ExprId {
+        if not self.starts_with_placeholder(n) { return self.plain_expr(n) }
+        // `_.name.len()` is a closure around the whole chain.
+        let span = self.span(n)
+        let body = self.plain_expr(n)
+        let pattern = self.make_pattern(Bind(Name(self.names.add("_"), span), false), span)
+        let param = ast.LambdaParam(Read, pattern, None)
+        self.make(Lambda(ast.append(edit self.a.lambda_params, [param]), body), span)
+    }
+
+    starts_with_placeholder(self, n: u32): bool {
+        var n = n
+        repeat {
+            when self.kind(n) {
+                FieldExpr | CallExpr | IndexExpr -> { n = self.first(n, _ => true) else { return false } }
+                k -> { return k == PlaceholderExpr }
+            }
+        }
+        false
+    }
+
+    // What a field, call or index is about; it is a part of the same chain.
+    chain(edit self, n: u32): ExprId = self.plain_expr(self.first(n, _ => true) else n)
+
+    plain_expr(edit self, n: u32): ExprId {
+        let span = self.span(n)
+        let kind: ExprKind = when self.kind(n) {
+            NameExpr | PlaceholderExpr -> Named(self.name(n).text)
+            LiteralExpr -> self.literal(self.first_token(n))
+            StringExpr -> self.string(n)
+            ParenExpr -> { return self.need_expr(n) }
+            TupleExpr -> TupleOf(self.expr_list(n))
+            ArrayExpr -> ArrayOf(self.expr_list(n))
+            RepeatArrayExpr -> {
+                let items = self.expr_list(n)
+                let from = usize(items.from)
+                if items.count < 2 { BadExpr } else { ArrayRepeat(self.a.ids[from], self.a.ids[from + 1]) }
+            }
+            FieldExpr -> {
+                let base = self.chain(n)
+                FieldOf(base, self.child_name(n), self.has_token(n, QuestionDot))
+            }
+            CallExpr -> {
+                let callee = self.chain(n)
+                Call(callee, self.args(n))
+            }
+            IndexExpr -> {
+                let base = self.chain(n)
+                var args = Vec[ast.IndexArg].new()
+                if self.child(n, IndexArgs) is Some(l) {
+                    for a in self.nodes(l) { args.push(if is_type(self.kind(a)) { ByType(self.ty(a)) } else { ByExpr(self.expr(a)) }) }
+                }
+                Index(base, ast.append(edit self.a.index_args, args))
+            }
+            PrefixExpr -> {
+                let op: ast.UnaryOp = when self.first_token(n).kind { Minus -> Neg, Tilde -> BitNot, Caret -> Alloc, _ -> Deref }
+                Unary(op, self.need_expr(n))
+            }
+            NotExpr -> Unary(Not, self.need_expr(n))
+            BinaryExpr -> {
+                let pair = self.pair(n)
+                if pair is Some((a, b)) and binary_op(self.first_token(n).kind) is Some(op) { Binary(op, a, b) } else { BadExpr }
+            }
+            RangeExpr -> self.range(n)
+            CopyExpr -> Copy(self.need_expr(n))
+            MoveExpr -> Move(self.need_expr(n))
+            AtExpr -> {
+                let place = self.path(n)
+                At(self.need_expr(n), place)
+            }
+            IsExpr -> {
+                let value = self.need_expr(n)
+                Is(value, self.child_pattern(n))
+            }
+            TryExpr -> Try(self.need_expr(n))
+            FailExpr -> Fail(self.need_expr(n))
+            ElseExpr -> if self.pair(n) is Some((a, b)) { Else(a, b) } else { BadExpr }
+            PipeExpr -> if self.pair(n) is Some((a, b)) { Pipe(a, b) } else { BadExpr }
+            CatchExpr -> {
+                let value = self.need_expr(n)
+                Catch(value, if self.child(n, ArmList) is Some(l) { ByArms(self.arms(l)) } else { ByCode(self.child_code(n)) })
+            }
+            IfExpr -> {
+                let parts = self.exprs(n)
+                let cond = self.expr(parts[0])
+                let then = self.code(parts[1])
+                If(cond, then, if parts.len > 2 { Some(self.expr(parts[2])) } else { None })
+            }
+            WhenExpr -> {
+                let value = self.need_expr(n)
+                When(value, if self.child(n, ArmList) is Some(l) { self.arms(l) } else { ast.Empty })
+            }
+            ForExpr | WhileExpr | RepeatExpr -> self.loop_expr(n, self.name_of(n, Label), Plain)
+            ParExpr | SimdExpr -> {
+                let label = self.name_of(n, Label)
+                let mode: ast.LoopMode = if self.kind(n) == ParExpr { Parallel } else { Simd }
+                when self.first(n, is_expr) {
+                    Some(l) if self.kind(l) == ForExpr -> self.loop_expr(l, label, mode)
+                    Some(call) -> { return self.expr(call) }
+                    None -> BadExpr
+                }
+            }
+            BreakExpr -> {
+                let label = self.name_of(n, Label)
+                Break(label, self.child_expr(n))
+            }
+            ContinueExpr -> Continue(self.name_of(n, Label))
+            ReturnExpr -> Return(self.child_expr(n))
+            YieldExpr -> Yield(self.child_expr(n))
+            ScopeExpr -> Scope(self.child_code(n))
+            SpawnExpr -> Spawn(self.need_expr(n))
+            SelectExpr -> {
+                var arms = Vec[ast.SelectArm].new()
+                for a in self.children(n, Kind.SelectArm) {
+                    let parts = self.exprs(a)
+                    if parts.len < 2 { continue }
+                    let pattern = self.child_pattern(a)
+                    let source = self.expr(parts[0])
+                    arms.push(ast.SelectArm(pattern, source, self.expr(parts[1])))
+                }
+                Select(ast.append(edit self.a.select_arms, arms))
+            }
+            TrustExpr -> Trust(self.child_code(n))
+            RegionExpr -> {
+                let parts = self.exprs(n)
+                let backing = if parts.len > 1 { Some(self.expr(parts[parts.len - 2])) } else { None }
+                let name = self.child_name(n)
+                Region(name, backing, self.child_code(n))
+            }
+            ComptimeExpr -> Comptime(self.need_expr(n))
+            LambdaExpr -> {
+                let params = self.lambda_params(n)
+                Lambda(params, self.need_expr(n))
+            }
+            Block -> Block(self.code(n))
+            AssignStmt -> {
+                let op = assignment(self.first_token(n).kind)
+                if self.pair(n) is Some((place, value)) { Assign(op, place, value) } else { BadExpr }
+            }
+            _ -> BadExpr
+        }
+        self.make(kind, span)
+    }
+
+    pair(edit self, n: u32): (ExprId, ExprId)? {
+        let parts = self.exprs(n)
+        if parts.len < 2 { return None }
+        let a = self.expr(parts[0])
+        Some((a, self.expr(parts[1])))
+    }
+
+    expr_list(edit self, n: u32): List {
+        var found = Vec[ExprId].new()
+        for e in self.exprs(n) { found.push(self.expr(e)) }
+        ast.append(edit self.a.ids, found)
+    }
+
+    range(edit self, n: u32): ExprKind {
+        var (start, end): (ExprId?, ExprId?) = (None, None)
+        var after = false
+        for i in 0..<self.tree.children(n).len {
+            when self.tree.children(n)[i] {
+                Branch(c) -> {
+                    let e = Some(self.expr(c))
+                    if after { end = e } else { start = e }
+                }
+                Leaf(t) -> if not self.tree.tokens[usize(t)].kind.is_trivia() { after = true }
+            }
+        }
+        Range(start, end, self.has_token(n, DotDotEq))
+    }
+
+    loop_expr(edit self, n: u32, label: Name?, mode: ast.LoopMode): ExprKind = when self.kind(n) {
+        ForExpr -> {
+            let pattern = self.child_pattern(n)
+            let iter = self.need_expr(n)
+            For(label, self.has_token(n, Edit), pattern, iter, self.child_code(n), mode)
+        }
+        WhileExpr -> {
+            let cond = self.need_expr(n)
+            While(label, cond, self.child_code(n))
+        }
+        _ -> Repeat(label, self.child_code(n))
+    }
+
+    // The arguments of a call, with the block after it
+    args(edit self, n: u32): List {
+        var args = Vec[ast.Arg].new()
+        if self.child(n, ArgList) is Some(l) {
+            for a in self.children(l, Kind.Arg) {
+                let label = self.name_of(a, Label)
+                args.push(ast.Arg(label, self.convention(a), self.has_token(a, DotDot), false, self.need_expr(a)))
+            }
+        }
+        for (i, b) in self.nodes(n).enumerate() {
+            if i == 0 or self.kind(b) != Block { continue }
+            let params = self.lambda_params(b)
+            let code = self.code(b)
+            let body = self.make(Block(code), code.span)
+            args.push(ast.Arg(None, Read, false, true, self.make(Lambda(params, body), code.span)))
+            break
+        }
+        ast.append(edit self.a.args, args)
+    }
+
+    arms(edit self, l: u32): List {
+        var arms = Vec[ast.Arm].new()
+        for a in self.children(l, Kind.Arm) {
+            let pattern = if self.has_token(a, Else) { None } else { Some(self.child_pattern(a)) }
+            let guard = if self.child(a, Guard) is Some(g) { Some(self.need_expr(g)) } else { None }
+            arms.push(ast.Arm(pattern, guard, self.need_expr(a), self.span(a)))
+        }
+        ast.append(edit self.a.arms, arms)
+    }
+
+    // ---- Literals ----
+
+    literal(edit self, t: Token): ExprKind {
+        let text = String.from(t.text(self.src))
+        when t.kind {
+            Int -> {
+                let (digits, suffix) = self.split_suffix(text)
+                self.a.ints.push(number(digits))
+                Int(u32(self.a.ints.len - 1), suffix)
+            }
+            Float -> {
+                let (digits, suffix) = self.split_suffix(text)
+                var plain = String.new()
+                for c in digits.chars() { if c != '_' { plain.push(c) } }
+                Float(self.names.add(plain), suffix)
+            }
+            Char -> Char(unescape(text[1..<text.len - 1]).chars().next() else '\0')
+            Byte -> {
+                let c = unescape(text[2..<text.len - 1]).chars().next() else '\0'
+                Byte(u32(c).wrap[u8]())
+            }
+            ByteStr -> ByteStr(self.names.add(unescape(text[2..<text.len - 1])))
+            RawStr -> {
+                var hashes = 0usize
+                while text.bytes()[hashes + 1] == b'#' { hashes += 1 }
+                Str(self.names.add(text[hashes + 2..<text.len - hashes - 1]))
+            }
+            True -> Bool(true)
+            False -> Bool(false)
+            Null -> Null
+            _ -> BadExpr
+        }
+    }
+
+    // Takes the type off a number: `10u8`.
+    split_suffix(edit self, text: str): (str, Sym?) from text {
+        let hex = text.starts_with("0x")
+        for (i, b) in text.bytes().enumerate() {
+            if i > 0 and (b == b'u' or b == b'i' or b == b'f' and not hex) {
+                return (text[0..<i], Some(self.names.add(text[i..<text.len])))
+            }
+        }
+        (text, None)
+    }
+
+    string(edit self, n: u32): ExprKind {
+        var parts = Vec[Piece].new()
+        let several_lines = self.first_token(n).text(self.src).len == 3
+        for i in 0..<self.tree.children(n).len {
+            when self.tree.children(n)[i] {
+                Leaf(t) -> {
+                    let t = self.tree.tokens[usize(t)]
+                    if t.kind == StrText { parts.push(Piece(String.from(t.text(self.src)), None)) }
+                }
+                Branch(b) -> {
+                    var spec = Nameless
+                    for t in self.tokens(b) {
+                        if t.kind == FmtSpec {
+                            let text = t.text(self.src)
+                            spec = self.names.add(text[1..<text.len])
+                            break
+                        }
+                    }
+                    parts.push(Piece(String.new(), Some((self.need_expr(b), spec))))
+                }
+            }
+        }
+        if several_lines { strip_indent(edit parts) }
+        if parts.is_empty() { return Str(Nameless) }
+        var found = Vec[ast.StrPart].new()
+        for p in parts {
+            found.push(if p.value is Some((e, spec)) { Shown(e, spec) } else { Text(self.names.add(unescape(single_braces(p.text)))) })
+        }
+        if found.len == 1 and found[0] is Text(t) { return Str(t) }
+        Interpolated(ast.append(edit self.a.parts, found))
+    }
+
+    // ---- Patterns ----
+
+    make_pattern(edit self, kind: PatternKind, span: Span): PatternId {
+        self.a.patterns.push(Pattern(kind, span))
+        u32(self.a.patterns.len - 1)
+    }
+
+    child_pattern(edit self, n: u32): PatternId =
+        if self.first(n, is_pattern) is Some(p) { self.pattern(p) } else { self.make_pattern(BadPattern, self.span(n)) }
+
+    pattern(edit self, n: u32): PatternId {
+        let kind: PatternKind = when self.kind(n) {
+            WildcardPat -> Wildcard
+            BindPat -> {
+                let changes = self.has_token(n, Edit)
+                Bind(if changes { self.child_name(n) } else { self.name(n) }, changes)
+            }
+            LiteralPat -> {
+                let found = self.pattern_literals(n)
+                if found.is_empty() { BadPattern } else { Literal(found[found.len - 1]) }
+            }
+            RangePat -> {
+                let found = self.pattern_literals(n)
+                if found.len < 2 { BadPattern } else { Between(found[0], found[1], self.has_token(n, DotDotEq)) }
+            }
+            PathPat -> {
+                let path = self.path(n)
+                Case(path, if self.child(n, PatArgs) is Some(l) { Some(self.pattern_args(l)) } else { None })
+            }
+            TuplePat -> Parts(self.pattern_args(n))
+            SlicePat -> Items(self.pattern_args(n))
+            OrPat -> {
+                var found = Vec[PatternId].new()
+                for p in self.nodes(n) { found.push(self.pattern(p)) }
+                Either(ast.append(edit self.a.ids, found))
+            }
+            AsPat -> {
+                let inner = self.child_pattern(n)
+                As(inner, self.child_name(n))
+            }
+            _ -> BadPattern
+        }
+        self.make_pattern(kind, self.span(n))
+    }
+
+    pattern_literals(edit self, n: u32): Vec[ExprId] {
+        var found = Vec[ExprId].new()
+        var minus: Token? = None
+        for i in 0..<self.tree.children(n).len {
+            when self.tree.children(n)[i] {
+                Branch(s) -> found.push(self.expr(s))
+                Leaf(t) -> {
+                    let t = self.tree.tokens[usize(t)]
+                    if t.kind.is_trivia() or t.kind == DotDotEq or t.kind == DotDotLt { continue }
+                    if t.kind == Minus {
+                        minus = Some(t)
+                        continue
+                    }
+                    let kind = self.literal(t)
+                    var e = self.make(kind, Span(t.start, t.end))
+                    if minus is Some(m) { e = self.make(Unary(Neg, e), Span(m.start, t.end)) }
+                    minus = None
+                    found.push(e)
+                }
+            }
+        }
+        found
+    }
+
+    pattern_args(edit self, n: u32): List {
+        var found = Vec[ast.PatArg].new()
+        for a in self.nodes(n) {
+            let arg: ast.PatArg = if self.kind(a) == RestPat { Rest(self.name_of(a, Kind.Name), self.span(a)) } else {
+                let label = self.name_of(a, Label)
+                One(label, self.child_pattern(a))
+            }
+            found.push(arg)
+        }
+        ast.append(edit self.a.pat_args, found)
+    }
+}
+
+binary_op(k: Kind): ast.BinaryOp? = Some(when k {
+    Plus -> Add
+    Minus -> Sub
+    Star -> Mul
+    Slash -> Div
+    Percent -> Rem
+    Shl -> Shl
+    Shr -> Shr
+    Amp -> BitAnd
+    Pipe -> BitOr
+    Caret -> BitXor
+    EqEq -> Eq
+    BangEq -> Ne
+    Lt -> Lt
+    LtEq -> Le
+    Gt -> Gt
+    GtEq -> Ge
+    And -> And
+    Or -> Or
+    _ -> { return None }
+})
+
+// The operator in `x += 1`
+assignment(k: Kind): ast.BinaryOp? = when k {
+    PlusEq -> Some(Add)
+    MinusEq -> Some(Sub)
+    StarEq -> Some(Mul)
+    SlashEq -> Some(Div)
+    PercentEq -> Some(Rem)
+    AmpEq -> Some(BitAnd)
+    PipeEq -> Some(BitOr)
+    CaretEq -> Some(BitXor)
+    ShlEq -> Some(Shl)
+    ShrEq -> Some(Shr)
+    _ -> None
+}
+
+// The value of a whole number. One that is too large for any type becomes the
+// largest one, and is reported later.
+number(digits: str): u128 {
+    let radix: u32 = if digits.starts_with("0x") { 16 } else if digits.starts_with("0o") { 8 } else if digits.starts_with("0b") { 2 } else { 10 }
+    var value: u128 = 0
+    for c in digits[(if radix == 10 { 0 } else { 2 })..<digits.len].chars() {
+        if c == '_' { continue }
+        let digit = u128(c.to_digit(radix) else 0)
+        let Some(more) = value.checked_mul(u128(radix)) else { return u128.MAX }
+        let Some(sum) = more.checked_add(digit) else { return u128.MAX }
+        value = sum
+    }
+    value
+}
+
+// Two braces in a text stand for one.
+single_braces(text: str): String {
+    var result = String.with_capacity(text.len)
+    var last = ' '
+    for c in text.chars() {
+        if c == last and (c == '{' or c == '}') { last = ' ' } else {
+            result.push(c)
+            last = c
+        }
+    }
+    result
+}
+
+// Decodes escapes. The lexer has made sure that they are right.
+unescape(text: str): String {
+    var result = String.with_capacity(text.len)
+    var chars = text.chars()
+    while chars.next() is Some(c) {
+        if c != '\\' {
+            result.push(c)
+            continue
+        }
+        let Some(e) = chars.next() else { break }
+        result.push(when e {
+            'n' -> '\n'
+            'r' -> '\r'
+            't' -> '\t'
+            '0' -> '\0'
+            'x' -> {
+                let high = (chars.next() else '0').to_digit(16) else 0
+                let low = (chars.next() else '0').to_digit(16) else 0
+                char(high * 16 + low)
+            }
+            'u' -> {
+                chars.next()
+                var value = 0u32
+                while chars.next() is Some(d) and d != '}' { value = value * 16 + (d.to_digit(16) else 0) }
+                char(value)
+            }
+            other -> other
+        })
+    }
+    result
+}
+
+// A part of a string while it is read: a text, or a value and its format
+type Piece { text: String, value: (ExprId, Sym)? } can Copy
+
+is_blank(text: str): bool = text.trim().is_empty()
+
+// Strings with `"""` lose the first line break, the last line if it is blank,
+// and the spaces at the start that all lines have.
+strip_indent(edit parts: Vec[Piece]) {
+    if parts.is_empty() { return }
+    let last = parts.len - 1
+    if parts[0].text.starts_with("\r\n") { parts[0].text = String.from(parts[0].text[1..<parts[0].text.len]) }
+
+    var indent = usize.MAX
+    for (i, p) in parts.enumerate() {
+        if p.value.is_some() { continue }
+        let count = p.text.split('\n').count()
+        for (j, line) in p.text.split('\n').enumerate() {
+            // The end of the last line is a value, or the end of the string.
+            if j == 0 or is_blank(line) and j + 1 != count { continue }
+            var spaces = 0usize
+            while spaces < line.len and (line.bytes()[spaces] == b' ' or line.bytes()[spaces] == b'\t') { spaces += 1 }
+            indent = indent.min(spaces)
+        }
+    }
+    for i in 0..<parts.len {
+        if parts[i].value.is_some() { continue }
+        var text = String.new()
+        for (j, line) in parts[i].text.split('\n').enumerate() {
+            if j > 0 { text.push('\n') }
+            let from = if j == 0 { 0 } else { indent.min(line.len) }
+            let whole = from == line.len or line.bytes()[from] & 0xC0 != 0x80
+            text.push_str(if whole { line[from..<line.len] } else { line })
+        }
+        if i == 0 and text.starts_with('\n') { text = String.from(text[1..<text.len]) }
+        if i == last {
+            var end = text.len
+            while end > 0 and text.bytes()[end - 1] != b'\n' { end -= 1 }
+            if end > 0 and is_blank(text[end..<text.len]) { text = String.from(text[0..<end - 1]) }
+        }
+        parts[i].text = move text
+    }
+}

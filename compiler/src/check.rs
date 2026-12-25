@@ -932,6 +932,12 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.error(e.span, format!("a value of type `{a}` can't be compared with `{b}`"));
             return Pat::Wild;
         }
+        if let ExprKind::Int(n, _) = e.kind
+            && n > i128::MAX as u128
+            && matches!(self.i.shape_of(t), TyKind::Int(i) if i.is_huge())
+        {
+            self.error_help(e.span, "numbers above `i128.MAX` can't be matched yet", "compare with `==` instead");
+        }
         literal_value(e)
     }
 
