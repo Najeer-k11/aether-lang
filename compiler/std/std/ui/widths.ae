@@ -1,5 +1,5 @@
-// How many cells of a terminal a character takes. Written by make-widths.py
-// for Unicode 16.0.0.
+// How many cells of a grid a character takes, as in a terminal. Written by
+// widths.py for Unicode 16.0.0.
 
 // Each sheet has a digit for 256 characters, and `Which` has the sheet for each
 // 256 characters.

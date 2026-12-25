@@ -146,10 +146,12 @@ fn pictures() {
 fn control_codes() {
     let mut sources = modules();
     // Those that don't need a window
-    let used = ["art", "decode", "files", "grid", "letters", "pictures", "screen", "search", "width"];
+    let used = ["art", "decode", "files", "grid", "letters", "pictures", "screen", "search"];
     sources.retain(|(name, _)| used.contains(&&name["terminal.".len()..]));
     sources.push(("terminal.main".into(), fs::read_to_string(format!("{HERE}/tests/programs/terminal.ae")).unwrap()));
-    let sources: Vec<(String, &str)> = sources.iter().map(|(name, src)| (name.clone(), src.as_str())).collect();
+    let mut sources: Vec<(String, &str)> = sources.iter().map(|(name, src)| (name.clone(), src.as_str())).collect();
+    let more = aetherc::library_for(&sources);
+    sources.extend(more.iter().map(|(module, _, code)| (module.to_string(), *code)));
     let options = Options { output: Output::Captured, steps: None };
     let (analysis, outcome) = aetherc::run(&sources, vec!["terminal".into()], options);
     let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();

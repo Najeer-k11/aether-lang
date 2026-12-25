@@ -85,6 +85,7 @@ export type Input {
     // text than its name, and some texts need several keys.
     export typed: String = String.new()
     export composing: String = String.new() // isn't finished yet
+    export closing: bool = false // the window should be closed; only after `ask_before_closing`
 } can Debug, Copy
 
 export type WindowError { export message: String } can Debug
@@ -172,12 +173,13 @@ type Frame {
     files: Vec[i32]     // a frame is needed when one of them has something to read
     held_key: bool      // it may repeat
     bell: i32           // a file that ends the waiting for them
+    asks: bool          // the app closes the window itself
 }
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
     false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0,
-    None, false, Vec[i32].new(), false, -1
+    None, false, Vec[i32].new(), false, -1, false
 )
 
 const Quit: u32 = 0x100
@@ -230,7 +232,7 @@ float_of(bits: u32): f32 {
 take(event: gpu.Event): bool {
     trust "one window, used by one task" {
         when event.kind {
-            Quit | CloseWindow -> { Now.closing = true; true }
+            Quit | CloseWindow -> { if Now.asks { Now.input.closing = true } else { Now.closing = true }; true }
             MouseMoved -> {
                 Now.input.mouse = Point(float_of(event.b), float_of(event.c))
                 false
@@ -389,7 +391,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         Page.places = Map[u64, Rect].new()
         Page.lists = Map[u64, ListState].new()
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
-            None, false, Vec[i32].new(), false, Now.bell)
+            None, false, Vec[i32].new(), false, Now.bell, false)
         if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
         Page.fields = Map[u64, editing.Editing].new()
         Page.focus = 0
@@ -494,6 +496,11 @@ export watch(file: i32) { trust "one window, used by one task" { Now.files.push(
 
 // Closes the window after this frame.
 export close() { trust "one window, used by one task" { Now.closing = true } }
+
+// The window doesn't close by itself any more when somebody asks for it. The
+// app sees `input().closing` instead, and calls `close` when it is ready, for
+// example after saving.
+export ask_before_closing() { trust "one window, used by one task" { Now.asks = true } }
 
 export set_title(name: str) { trust "one window, used by one task" { Now.title = Some(String.from(name)) } }
 

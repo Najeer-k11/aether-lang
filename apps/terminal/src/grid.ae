@@ -1,6 +1,6 @@
 // The rows and cells of a terminal, and the rows that have left it at the top.
 import core.mem
-import terminal.width.width_of
+import std.ui.widths.width_of
 
 // A cell by the number of its row since the start
 export type Spot { export row: u64, export x: usize } can Eq, Copy, Debug

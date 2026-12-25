@@ -6,7 +6,7 @@
 import core.mem
 import terminal.grid
 import terminal.grid.{Cell, Row, Grid, History}
-import terminal.width.{width_of, kind_of}
+import std.ui.widths.{width_of, kind_of}
 import terminal.{files, pictures, decode}
 import terminal.pictures.{Picture, Placement, Order, from_base64}
 

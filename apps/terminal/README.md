@@ -59,6 +59,5 @@ Each picture is decoded by a process of its own, so the window never waits, and 
 | `src/decode.ae` | reading the files of pictures, in a second process |
 | `src/art.ae`, `src/letters.ae` | pictures made of letters; the shapes are written by `make-letters.py` |
 | `src/files.ae`, `src/show.ae` | open files; the command `--show` |
-| `src/width.ae` | how wide each character is; written by `make-widths.py` |
 
 It understands what xterm does, as far as programs use it: 24-bit colors, the second screen, the mouse, links, the clipboard (only writing), wavy and colored underlines, changes that are shown at once (mode 2026), and the first part of kitty's keyboard protocol. Not there yet: transparent backgrounds, and pictures inside of tmux.

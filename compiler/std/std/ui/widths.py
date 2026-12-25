@@ -1,6 +1,6 @@
-"""Writes src/width.ae: how many cells of a terminal each character takes.
+"""Writes widths.ae: how many cells of a grid each character takes.
 
-Run it with `python3 make-widths.py` when there is a new version of Unicode."""
+Run it with `python3 widths.py` when there is a new version of Unicode."""
 import pathlib
 import unicodedata as u
 
@@ -49,8 +49,8 @@ def sheets():
 found, which = sheets()
 rows = [", ".join(map(str, which[i : i + 32])) for i in range(0, len(which), 32)]
 newline = ",\n    "
-text = f"""// How many cells of a terminal a character takes. Written by make-widths.py
-// for Unicode {u.unidata_version}.
+text = f"""// How many cells of a grid a character takes, as in a terminal. Written by
+// widths.py for Unicode {u.unidata_version}.
 
 // Each sheet has a digit for 256 characters, and `Which` has the sheet for each
 // 256 characters.
@@ -69,4 +69,4 @@ export kind_of(c: u32): u32 = if c < 0x300 {{ 1 }} else if c > 0x10FFFF {{ 1 }} 
 
 export width_of(c: u32): usize = usize(kind_of(c) & 3)
 """
-pathlib.Path(__file__).with_name("src").joinpath("width.ae").write_text(text)
+pathlib.Path(__file__).with_name("widths.ae").write_text(text)
