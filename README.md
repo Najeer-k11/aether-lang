@@ -66,8 +66,9 @@ aetherc build examples/04_types.ae -o types      # make a native program
 |---|---|
 | `aetherc check file.ae` | only looks for mistakes |
 | `aetherc run file.ae` | checks a program and runs it at once; good for trying things, slow at heavy work |
-| `aetherc build file.ae -o name` | makes a small, fast program that needs nothing else to run |
-| `aetherc build file.ae --emit-c` | shows the C code instead |
+| `aetherc build file.ae -o name` | makes a small, fast program; it needs nothing else to run, except the libraries for windows if it has one |
+| `aetherc build file.ae --emit-c` | writes the C code into a file instead |
+| `aetherc` | lists all commands, also those that show what the compiler thinks: types, names, tokens and more |
 
 Instead of a file, each can also get the directory of a program with several files.
 
@@ -88,6 +89,13 @@ error: `names` was moved and can't be used any more
 ```
 
 ## Real apps: a terminal and a code editor
+
+To try them, first install [the libraries for windows](docs/getting-started.md#4-the-first-app-with-a-window) and a graphics driver with Vulkan. Then:
+
+```sh
+sh apps/terminal/install.sh      # builds the terminal and adds it to the apps of your desktop
+sh apps/editor/install.sh        # the same for the editor
+```
 
 ![The terminal, showing a picture made of letters](docs/terminal.png)
 
@@ -129,7 +137,9 @@ The Rust one is still the one to install: the new one can't `run` programs witho
 This is young software. Expect changes and missing parts.
 
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
-- **Not yet:** anything but Linux, tasks on several processor cores, a package manager, and some of the specification, such as checked effects.
+- **Not yet:** anything but Linux, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
+- **Only with `run`:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one.
+- **Tested on:** Linux with x86-64 only.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
 
@@ -141,7 +151,7 @@ This is young software. Expect changes and missing parts.
 | [`examples`](examples/) | 19 programs, from "Hello, world!" to a chat |
 | [`apps`](apps/) | The terminal and the code editor |
 | [`compiler`](compiler/) | The compiler in Rust, with all tests |
-| [`compiler/std`](compiler/std/) | The standard library, also for windows |
+| [`compiler/std`](compiler/std/) | The standard library: text, collections, files, network, and apps with a window |
 | [`aetherc`](aetherc/) | The compiler in AETHER |
 | [`benchmarks`](benchmarks/) | Speed, compared with other languages and with kitty |
 | [`editors`](editors/) | Colors and icons for VS Code |
