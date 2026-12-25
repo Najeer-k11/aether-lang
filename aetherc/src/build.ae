@@ -1,0 +1,947 @@
+// Builds the graph of a body from its syntax tree and what the type checker
+// found out. `values.ae`, `control.ae`, `binds.ae` and `passing.ae` have
+// more of it.
+import core.mem
+import aetherc.{ast, mir, program}
+import aetherc.ast.{Ast, Convention, Expr, ExprId, List, Span}
+import aetherc.facts.{CallFact, Facts, Part, Pointer}
+import aetherc.mir.{
+    CallInfo, Graph, Graphs, Local, LocalDecl, LocalKind, LoanId, NoSummary, Op, Operand, Origin, BlockId, How, Run,
+    Spot, Stmt, StmtKind, Summary, Test, Viewed, whole
+}
+import aetherc.names.Sym
+import aetherc.program.{Env, FnInfo, Known, Program, say}
+import aetherc.syntax.{Diagnostic, Note}
+import aetherc.tracking.Tracking
+import aetherc.types.{FnId, ModId, NoTy, NeverTy, Ty, TypeId, UnitTy, UsizeTy, pair_up}
+
+// What is done with a value
+export type Mode =
+    | Look                       // nothing: a place gives a view
+    | Bind                       // for a `let`: a whole variable moves, a part of one gives a view
+    | Own                        // it is taken over if it can be
+Mode can Eq, Debug, Trivial
+
+// What else happens at the end of a scope
+export type End = Plain | EndRegion(u32) | EndTasks(Local) can Trivial
+
+export type Scope { export names: Vec[(Sym, Local)], export locals: Vec[Local], export end: End }
+
+export type Loop {
+    export label: Sym?
+    export depth: usize
+    export breaks: BlockId
+    export continues: BlockId
+    export join: usize?          // Frame.joins; only for `repeat`
+} can Trivial
+
+// A branch that gives a value of its own
+export type OwnArm { export block: BlockId, export stmt: usize, export local: Local, export span: Span } can Trivial
+
+// Where several branches put their result
+export type Join {
+    export into: Local
+    export depth: usize
+    export end: BlockId
+    export own: Vec[OwnArm]
+    export seen: Viewed?
+    export empty: bool           // so far, only values without parts, such as `None`
+}
+
+// A function value of which more is known than its type
+export type KnownFn {
+    export summary: Summary
+    export captures: List        // Graphs.locals: captured variables, in the function that made the closure
+    export keeps_view: bool      // it stores a view of an argument in a captured variable
+    export span: Span
+} can Trivial
+
+export type Frame {
+    export graph: Graph
+    export cur: BlockId
+    export scopes: Vec[Scope]
+    export loops: Vec[Loop]
+    export joins: Vec[Join]
+    export captures: Vec[(Local, Local)] // a variable of the surrounding frame, and what stands for it here
+    export functions: Map[Local, KnownFn]
+    export empty: Set[Local]
+    export statics: Set[Local]   // stand for a `static var`; they look like views, but own what is inside
+    export into: Origin          // the region for new memory
+    export result: Ty
+    export fails: Ty             // the type of its errors
+    export returns: Vec[(Local, Span)]
+    export returns_view: bool
+    export is_task: bool
+}
+
+new_frame(module: ModId, params: u32, result: Ty, fails: Ty, into: Origin, is_task: bool): Frame = Frame(
+    mir.new_graph(module, params), 0, Vec[Scope].new(), Vec[Loop].new(), Vec[Join].new(), Vec[(Local, Local)].new(),
+    Map[Local, KnownFn].new(), Set[Local].new(), Set[Local].new(), into, result, fails, Vec[(Local, Span)].new(), false, is_task
+)
+
+Frame has {
+    export find(self, name: Sym): Local? {
+        var i = self.scopes.len
+        while i > 0 {
+            i -= 1
+            let names = self.scopes[i].names.as_slice()
+            var k = names.len
+            while k > 0 {
+                k -= 1
+                if names[k].0 == name { return Some(names[k].1) }
+            }
+        }
+        None
+    }
+
+    export known(self, l: Local): KnownFn? = if self.functions.get(l) is Some(k) { Some(k) } else { None }
+
+    // What stands here for a variable of the frame around it
+    capture(edit self, outer: Local, decl: LocalDecl, known: KnownFn?): Local {
+        for (o, inner) in self.captures { if o == outer { return inner } }
+        let inner = u32(self.graph.locals.len)
+        var d = decl
+        d.kind = Borrowed(self.graph.params + u32(self.captures.len))
+        d.is_out = false
+        self.graph.locals.push(d)
+        self.captures.push((outer, inner))
+        if known is Some(k) {
+            // Its captures belong to the outer function.
+            self.functions.insert(inner, KnownFn(k.summary, ast.Empty, k.keeps_view, k.span))
+        }
+        inner
+    }
+}
+
+export type Builder {
+    export p: Program
+    export facts: Vec[Facts]
+    export results: Vec[(Ty, Ty)?]
+    export g: Graphs
+    export t: Tracking
+    export summaries: Vec[Summary]       // for each function
+    export used: Vec[FnId]               // functions whose summaries this body depends on
+    export found: Vec[Diagnostic]
+    export regions: Vec[Sym]
+    export f: Frame                      // of the innermost function or closure
+    export outer: Vec[Frame]
+    export writing: bool                 // the name of a `static var` stands for its memory, not its value
+    export tasks_name: Sym
+    self_name: Sym
+    answers: Vec[u8]                     // to the questions about types below: 1 is no, 2 is yes
+}
+
+type Question = IsTrivial | CanView | MentionsView | CanAllocate can Eq, Trivial
+
+export new(move p: Program, move facts: Vec[Facts], move results: Vec[(Ty, Ty)?]): Builder {
+    var p = move p
+    let (tasks, own) = (p.names.add("<tasks>"), p.names.add("self"))
+    let summaries = Vec[Summary].filled(NoSummary, len: p.fns.len)
+    Builder(
+        move p, move facts, move results, Graphs.new(), Tracking.new(), move summaries, Vec[FnId].new(), Vec[Diagnostic].new(),
+        Vec[Sym].new(), new_frame(ModId(0), 0, NoTy, NoTy, Heap, false), Vec[Frame].new(), false, tasks, own, Vec[u8].new()
+    )
+}
+
+Builder has {
+    // Starts with another body.
+    export prepare(edit self, env: Env) {
+        self.p.i = program.Infer.new(env)
+        self.used.clear()
+        self.found.clear()
+        self.regions.clear()
+    }
+
+    // ---- Functions ----
+
+    export function(edit self, info: FnInfo, d: ast.FnDecl, result: Ty, fails: Ty, end: Span): Graph {
+        let own: u32 = if info.self_convention.is_some() { 1 } else { 0 }
+        self.open_frame(own + info.params.count, result, fails, end, Ambient, false)
+        self.f.graph.is_subscript = d.is_subscript
+        var index = 0u32
+        if info.self_convention is Some(c) and info.env.self_ty is Some(ty) {
+            self.parameter(index, self.self_name, if d.is_subscript { Edit } else { c }, ty, d.name.span)
+            index += 1
+        }
+        var k = usize(info.params.from)
+        for i in d.params.indices() {
+            let written = self.ast().params[i]
+            if written.ty.is_none() or k >= usize(info.params.from + info.params.count) { continue }
+            let p = self.p.param_sigs[k]
+            k += 1
+            self.parameter(index, p.name, p.convention, p.ty, written.name.span)
+            index += 1
+        }
+        when d.body {
+            NoBody -> {}
+            Braced(b) if result == UnitTy or d.is_subscript -> { self.block(b, Own, None) }
+            Braced(b) -> {
+                let v = self.block(b, Own, Some(result))
+                self.set_return(v, self.tail_span(b))
+            }
+            Short(e) -> {
+                let v = self.value_as(e, result, Own)
+                self.set_return(v, self.span(e))
+            }
+        }
+        let Frame(graph, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = self.close_frame(Span(end.end.saturating_sub(1), end.end))
+        graph
+    }
+
+    // A constant, or what is written after `=` for a field or parameter
+    export initializer(edit self, e: ExprId): Graph {
+        let (ty, span) = (self.ty(e), self.span(e))
+        self.open_frame(0, ty, NeverTy, span, Heap, false)
+        let v = self.value(e, Own)
+        self.set_return(v, span)
+        let Frame(graph, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = self.close_frame(span)
+        graph
+    }
+
+    export open_frame(edit self, params: u32, result: Ty, fails: Ty, span: Span, into: Origin, is_task: bool) {
+        var f = new_frame(self.p.i.env.module, params, result, fails, into, is_task)
+        f.graph.locals.push(LocalDecl(None, result, None, Temp, true, span, false, false))
+        f.graph.blocks.push(mir.new_block())
+        f.scopes.push(Scope(Vec[(Sym, Local)].new(), Vec[Local].new(), Plain))
+        mem.swap(edit f, edit self.f)
+        self.outer.push(move f)
+    }
+
+    export close_frame(edit self, end: Span): Frame {
+        self.leave(0, end)
+        let cur = usize(self.f.cur)
+        self.f.graph.blocks[cur].returns = true
+        if self.f.returns_view {
+            self.f.graph.locals[usize(mir.Result)].seen = Some(Shared)
+            for i in 0..<self.f.returns.len {
+                let (local, span) = self.f.returns[i]
+                let l = self.decl(local)
+                if l.seen.is_none() and not self.f.empty.contains(local) and not self.trivial(l.ty) {
+                    self.error(
+                        span, say("this result is a new value, but elsewhere the function returns a view"),
+                        say("write `copy` where it returns a part of something else")
+                    )
+                }
+            }
+        }
+        var f = self.outer.pop() else { panic("a frame is closed that wasn't opened") }
+        mem.swap(edit f, edit self.f)
+        f
+    }
+
+    export parameter(edit self, index: u32, name: Sym, convention: Convention, ty: Ty, span: Span): Local {
+        let kind: LocalKind = if convention == Move { Moved(index) } else { Borrowed(index) }
+        let l = self.declare(Some(name), ty, kind, convention != Read, span)
+        self.f.graph.locals[usize(l)].is_out = convention == Out
+        self.f.graph.locals[usize(l)].writes = convention == Edit or convention == Out
+        self.name_it(name, l)
+        l
+    }
+
+    // ---- Small helpers ----
+
+    export ast(self): Ast from self = self.p.ast(self.p.i.env.module)
+    export facts_here(self): Facts from self = self.facts[self.p.i.env.module.at()]
+    export expr(self, e: ExprId): Expr = self.ast().exprs[usize(e)]
+    export span(self, e: ExprId): Span = self.ast().exprs[usize(e)].span
+    export ty(self, e: ExprId): Ty = self.facts_here().types[usize(e)]
+    export decl(self, l: Local): LocalDecl = self.f.graph.locals[usize(l)]
+    export text(self, s: Sym): str from self = self.p.text(s)
+
+    export set_seen(edit self, l: Local, seen: Viewed?) { self.f.graph.locals[usize(l)].seen = seen }
+
+    // One mistake can often be seen on several ways through the code. An
+    // empty help text is none.
+    export error(edit self, span: Span, move message: String, move help: String = String.new(), move notes: Vec[Note] = Vec[Note].new()) {
+        if self.found.any(d => d.start == span.start) { return }
+        self.found.push(Diagnostic(span.start, span.end, move message, move help, move notes))
+    }
+
+    // Makes a name known in the innermost scope.
+    export name_it(edit self, name: Sym, l: Local) {
+        let last = self.f.scopes.len - 1
+        self.f.scopes[last].names.push((name, l))
+    }
+
+    export declare_at(edit self, depth: usize, name: Sym?, ty: Ty, kind: LocalKind, is_mutable: bool, span: Span): Local {
+        let l = u32(self.f.graph.locals.len)
+        self.f.graph.locals.push(LocalDecl(name, ty, None, kind, is_mutable, span, false, false))
+        self.f.scopes[depth].locals.push(l)
+        l
+    }
+
+    export declare(edit self, name: Sym?, ty: Ty, kind: LocalKind, is_mutable: bool, span: Span): Local =
+        self.declare_at(self.f.scopes.len - 1, name, ty, kind, is_mutable, span)
+
+    export temp(edit self, ty: Ty, span: Span): Local = self.declare(None, ty, Temp, false, span)
+
+    // Adds a statement, and returns where it is in the current block.
+    export emit(edit self, kind: StmtKind, span: Span): usize {
+        let cur = usize(self.f.cur)
+        self.f.graph.blocks[cur].stmts.push(Stmt(kind, span))
+        self.f.graph.blocks[cur].stmts.len - 1
+    }
+
+    export make(edit self, ty: Ty, from: [Operand], into: Origin?, op: Op, span: Span): Local {
+        let t = self.temp(ty, span)
+        let from = ast.append(edit self.g.operands, from)
+        self.emit(Assign(whole(t), Make(from, into, op)), span)
+        t
+    }
+
+    // Gives a place a value that is made of others.
+    export assign(edit self, to: Spot, from: [Operand], op: Op, span: Span): usize {
+        let from = ast.append(edit self.g.operands, from)
+        self.emit(Assign(to, Make(from, None, op)), span)
+    }
+
+    export constant(edit self, ty: Ty, span: Span): Local = self.make(ty, [], None, Literal(UnitLit), span)
+
+    export run(edit self, r: Run, span: Span) { self.emit(RunIt(r), span) }
+
+    export loan(edit self, s: Spot, changes: bool, span: Span): LoanId? {
+        // `trust` answers for what is behind a raw pointer.
+        if self.g.path(s).contains(Behind(Raw)) { return None }
+        self.f.graph.loans.push(mir.Loan(s, changes, span, false))
+        Some(u32(self.f.graph.loans.len - 1))
+    }
+
+    // A view of type `ty` of a value of type `from`
+    export borrow(edit self, s: Spot, changes: bool, ty: Ty, from: Ty, span: Span): Local {
+        let (t, _) = self.borrow_how(s, changes, ty, Plainly(from), span)
+        t
+    }
+
+    export borrow_how(edit self, s: Spot, changes: bool, ty: Ty, how: How, span: Span): (Local, LoanId?) {
+        if changes { self.must_be_writable(s, span) }
+        let t = self.temp(ty, span)
+        self.set_seen(t, Some(if changes { Changing } else { Shared }))
+        let loan = self.loan(s, changes, span)
+        self.emit(Assign(whole(t), Borrow(s, changes, loan, how)), span)
+        (t, loan)
+    }
+
+    // Views are for reading, unless they were made with `edit`.
+    export must_be_writable(edit self, s: Spot, span: Span) {
+        if s.path.count == 0 { return }
+        let path = self.g.path(s)
+        let views = path.count(p => p == Behind(Seen))
+        if views == 0 { return }
+        let d = self.decl(s.local)
+        let by_edit = d.seen == Some(Changing) or d.seen.is_none() and d.writes
+        if path[0] == Behind(Seen) and views == 1 and by_edit { return }
+        let name = self.described(s)
+        self.error(
+            span, "{name} is reached through a view that is only for reading",
+            say("change the data through its owner, or pass it on with `edit`")
+        )
+    }
+
+    // ---- Blocks ----
+
+    export block_id(edit self): BlockId {
+        self.f.graph.blocks.push(mir.new_block())
+        u32(self.f.graph.blocks.len - 1)
+    }
+
+    export goto(edit self, to: BlockId) {
+        let cur = usize(self.f.cur)
+        self.f.graph.blocks[cur].next.push(to)
+    }
+
+    // Goes on in a new block that follows the current one.
+    export next_block(edit self): BlockId {
+        let b = self.block_id()
+        self.goto(b)
+        self.f.cur = b
+        b
+    }
+
+    // After `return` and the like: code that is never reached
+    export unreachable(edit self) { self.f.cur = self.block_id() }
+
+    // Sets what decides which of the following blocks comes next.
+    export test(edit self, t: Test) {
+        let cur = usize(self.f.cur)
+        self.f.graph.blocks[cur].test = Some(t)
+    }
+
+    export returns(edit self) {
+        let cur = usize(self.f.cur)
+        self.f.graph.blocks[cur].returns = true
+    }
+
+    export push_scope(edit self, end: End) { self.f.scopes.push(Scope(Vec[(Sym, Local)].new(), Vec[Local].new(), end)) }
+
+    export pop_scope(edit self, span: Span) {
+        self.leave(self.f.scopes.len - 1, span)
+        self.f.scopes.pop()
+    }
+
+    // An error is about to leave the function.
+    export cancel_scopes(edit self, span: Span) {
+        var i = self.f.scopes.len
+        while i > 0 {
+            i -= 1
+            if self.f.scopes[i].end is EndTasks(t) { self.run(Cancel(t), span) }
+        }
+    }
+
+    // What happens when the program leaves all scopes from `depth` on.
+    export leave(edit self, depth: usize, span: Span) {
+        var i = self.f.scopes.len
+        while i > depth {
+            i -= 1
+            let end = self.f.scopes[i].end
+            if end is EndTasks(t) { self.emit(Read(whole(t)), span) }
+            var k = self.f.scopes[i].locals.len
+            while k > 0 {
+                k -= 1
+                let l = self.f.scopes[i].locals[k]
+                if self.decl(l).kind is Borrowed(_) { continue }
+                self.emit(Dead(l), span)
+            }
+            if end is EndRegion(r) { self.emit(RegionEnd(r), span) }
+        }
+    }
+
+    // What is known about a function value
+    export known(self, l: Local): KnownFn? = self.f.known(l)
+
+    // Hands the value of a temporary over to another local.
+    export give(edit self, from: Local, to: Local, span: Span): usize {
+        let d = self.decl(from)
+        self.set_seen(to, d.seen)
+        if self.f.empty.contains(from) { self.f.empty.insert(to) }
+        if self.known(from) is Some(k) { self.f.functions.insert(to, k) }
+        let value = self.operand(from)
+        self.assign(whole(to), [value], Use(d.ty, self.decl(to).ty), span)
+    }
+
+    // The whole of a temporary
+    export operand(edit self, l: Local): Operand {
+        let d = self.decl(l)
+        if d.seen.is_some() or self.trivial(d.ty) { Copied(whole(l)) } else { Taken(whole(l)) }
+    }
+
+    // ---- Names and places ----
+
+    // The variable with a name. One of an outer function is captured by
+    // every closure on the way.
+    export variable(edit self, name: Sym): Local? {
+        if self.f.find(name) is Some(l) { return Some(l) }
+        var at = self.outer.len
+        var local: Local? = None
+        while local.is_none() {
+            if at == 0 { return None }
+            at -= 1
+            local = self.outer[at].find(name)
+        }
+        let Some(l) = local else { return None }
+        var l = l
+        for i in at..<self.outer.len {
+            let decl = self.outer[i].graph.locals[usize(l)]
+            let known = self.outer[i].known(l)
+            l = if i + 1 == self.outer.len { self.f.capture(l, decl, known) } else { self.outer[i + 1].capture(l, decl, known) }
+        }
+        Some(l)
+    }
+
+    // The memory that a local stands for: its own, or what it is a view of
+    export spot_of(edit self, l: Local): Spot {
+        let d = self.decl(l)
+        if d.seen.is_some() and not self.is_generator(d.ty) { self.g.step(whole(l), Behind(Seen)) } else { whole(l) }
+    }
+
+    // Follows the pointers in front of a value.
+    export through(edit self, s: Spot, ty: Ty): (Spot, Ty) {
+        var (s, ty) = (s, ty)
+        repeat {
+            var pointer = Pointer.Owned
+            when self.p.kind(ty) {
+                RegionPtr(to) -> {
+                    pointer = Seen
+                    ty = to
+                }
+                RawPtr(_, to) -> {
+                    pointer = Raw
+                    ty = to
+                }
+                _ -> {
+                    let Some(to) = self.p.first_of(ty, OwnType) else { break }
+                    ty = to
+                }
+            }
+            s = self.g.step(s, Behind(pointer))
+        }
+        (s, ty)
+    }
+
+    export is_global(self, e: ExprId): bool = self.facts_here().globals[usize(e)]
+
+    // `xs[a..b]`
+    export is_slicing(self, e: ExprId): bool {
+        let Index(_, args) = self.expr(e).kind else { return false }
+        if args.count != 1 or self.facts_here().calls.contains(e) { return false }
+        if self.ast().index_args[usize(args.from)] is ByExpr(i) { self.is_range(i) } else { false }
+    }
+
+    is_range(self, e: ExprId): bool = if self.p.kind(self.ty(e)) is Adt(id, _) {
+        self.text(self.p.adts[id.at()].name) == "Range"
+    } else { false }
+
+    // `2.s`, `n.ms`: how many nanoseconds one of them has
+    export duration(self, e: ExprId): u64? {
+        let FieldOf(base, name, _) = self.expr(e).kind else { return None }
+        let Int(_) = self.p.kind(self.ty(base)) else { return None }
+        when self.text(name.text) {
+            "s" -> Some(1_000_000_000), "ms" -> Some(1_000_000), "us" -> Some(1_000), "ns" -> Some(1), _ -> None
+        }
+    }
+
+    export is_place(self, e: ExprId): bool {
+        if self.is_global(e) or self.duration(e).is_some() { return false }
+        when self.expr(e).kind {
+            Named(_) | Unary(Deref, _) -> true
+            FieldOf(_, _, optional) -> not optional
+            Index(_, _) -> not self.is_slicing(e)
+            _ -> false
+        }
+    }
+
+    // The place that an expression names. Parts of temporaries count too.
+    export place(edit self, e: ExprId): Spot? {
+        if not self.is_place(e) { return None }
+        var s = whole(0)
+        when self.expr(e).kind {
+            Named(n) -> {
+                let Some(l) = self.variable(n) else { return None }
+                s = self.spot_of(l)
+            }
+            FieldOf(base, name, _) -> {
+                let b = self.inspect(base)
+                let (b, ty) = self.through(b, self.ty(base))
+                let Some(step) = self.field_step(ty, name.text) else { return None }
+                s = self.g.step(b, step)
+            }
+            Index(base, args) -> {
+                let b = self.inspect(base)
+                if self.is_table(base) { self.set_seen(b.local, Some(Shared)) }
+                s = self.element_place(b, e, base, args)
+            }
+            Unary(_, a) -> {
+                let b = self.inspect(a)
+                let pointer: Pointer = when self.p.kind(self.ty(a)) { RawPtr(_, _) -> Raw, RegionPtr(_) -> Seen, _ -> Owned }
+                s = self.g.step(b, Behind(pointer))
+            }
+            _ -> { return None }
+        }
+        if not self.f.graph.names.contains(s) and self.has_text(e) { self.f.graph.names.insert(s, e) }
+        Some(s)
+    }
+
+    export element_place(edit self, b: Spot, e: ExprId, base: ExprId, args: List): Spot {
+        let (object, ty) = self.through(b, self.ty(base))
+        var s = object
+        when self.p.kind(ty) { Slice(_) | Str -> { s = self.g.step(s, Behind(Seen)) }, _ -> {} }
+        var key: Part? = None
+        var spots = Vec[Spot].new()
+        for k in args.indices() {
+            let ByExpr(i) = self.ast().index_args[k] else { continue }
+            let x = self.expr(i)
+            let outer = self.writing
+            self.writing = false // the index is only read
+            let p = self.inspect(i)
+            self.writing = outer
+            self.emit(Read(p), x.span)
+            key = when x.kind {
+                Int(n, _) -> Some(ElementPart(AtNumber(u64(self.ast().ints[usize(n)] & u128(u64.MAX)))))
+                Named(_) if p.path.count == 0 and not self.decl(p.local).is_mutable -> Some(ElementPart(AtVar(p.local)))
+                _ -> None
+            }
+            spots.push(p)
+        }
+        // Where a `subscript` leads isn't known, whatever its arguments are.
+        let call: CallFact? = if self.facts_here().calls.get(e) is Some(c) { Some(c) } else { None }
+        if call.is_none() and key is Some(k) { return self.g.step(s, k) }
+        let span = self.span(e)
+        let to = self.temp(UsizeTy, span)
+        if call is Some(fact) {
+            let info = self.call_info(fact, self.ty(e))
+            let args = ast.append(edit self.g.spots, spots)
+            self.run(Subscript(to, object, args, info), span)
+        } else if spots.pop() is Some(from) { self.run(Load(to, from), span) }
+        self.g.step(s, ElementPart(AtLocal(to)))
+    }
+
+    export slice_place(edit self, e: ExprId): Spot {
+        let Index(base, args) = self.expr(e).kind else { panic("only `x[a..b]` is a slice") }
+        let b = self.inspect(base)
+        self.element_place(b, e, base, args)
+    }
+
+    export field_step(edit self, ty: Ty, name: Sym): Part? = when self.p.kind(ty) {
+        Tuple(_) -> {
+            let n = parse[u32](self.text(name)) catch { _ -> { return None } }
+            Some(FieldPart(n))
+        }
+        Adt(id, _) -> if self.p.shape(id) is Record(l) {
+            for i in 0..<l.count { if self.p.fields[usize(l.from + i)].name == name { return Some(FieldPart(i)) } }
+            None
+        } else { Some(LenPart) }
+        _ -> Some(LenPart)
+    }
+
+    // Works out a value without taking anything over. It is only looked at.
+    export inspect(edit self, e: ExprId): Spot {
+        if self.place(e) is Some(s) { return s }
+        let v = self.value(e, Look)
+        self.spot_of(v)
+    }
+
+    export read(edit self, e: ExprId): Spot {
+        let s = self.inspect(e)
+        self.emit(Read(s), self.span(e))
+        s
+    }
+
+    export call_info(edit self, fact: CallFact, result: Ty): u32 {
+        var params = Vec[Ty].new()
+        for p in self.facts_here().params[fact.params.indices()] { params.push(p.ty) }
+        self.add_info(CallInfo(fact.callee, fact.types, self.p.types.lists.add(params), result, fact.optional))
+    }
+
+    export add_info(edit self, info: CallInfo): u32 {
+        self.g.infos.push(info)
+        u32(self.g.infos.len - 1)
+    }
+
+    // Whether the memory belongs to a variable of this body
+    export is_owned(self, s: Spot): bool {
+        let d = self.decl(s.local)
+        let borrowed = if d.kind is Borrowed(_) { true } else { false }
+        d.seen.is_none() and not borrowed and not self.g.through_pointer(s)
+    }
+
+    // A type on the way to this part cleans up after itself, so the part
+    // can't be taken away.
+    inside_drop(edit self, e: ExprId): Ty? {
+        let FieldOf(base, _, _) = self.expr(e).kind else { return None }
+        let ty = self.ty(base)
+        if self.p.has_ability(ty, "Drop") and not self.trivial(ty) { return Some(ty) }
+        self.inside_drop(base)
+    }
+
+    export copy_of(edit self, ty: Ty, s: Spot, from: Ty, span: Span): Local {
+        let known = if s.path.count == 0 { self.known(s.local) } else { None }
+        let t = self.make(ty, [Copied(s)], None, Use(from, ty), span)
+        if known is Some(k) { self.f.functions.insert(t, k) }
+        t
+    }
+
+    // From here on nothing is known about a function value but its type,
+    // and the type promises a result of its own.
+    export settle(edit self, v: Local) { if self.f.functions.remove(v) is Some(k) { self.promise(k) } }
+
+    export promise(edit self, k: KnownFn) {
+        let params = k.summary.params
+        let gives_own = self.g.summary_from(k.summary).any(o => if o is Storage(i) { i < params } else { false })
+        if k.summary.is_view or gives_own {
+            self.returns_own_view(k)
+        } else if k.keeps_view {
+            self.error(k.span, say("this closure keeps a view of its parameter, which may end with the call"), say("keep a `copy`"))
+        }
+    }
+
+    export returns_own_view(edit self, k: KnownFn) {
+        self.error(
+            k.span, say("this closure returns a view of its parameter, which ends with the call"),
+            say("return a `copy`, or do the work inside the closure")
+        )
+    }
+
+    // Moves, copies or looks at what an expression names.
+    export take(edit self, e: ExprId, s: Spot, mode: Mode, explicit: bool): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        if self.trivial(ty) { return self.copy_of(ty, s, ty, span) }
+        let is_indexed = self.g.is_indexed(s)
+        // Inside a task or closure, captured variables look borrowed.
+        let d = self.decl(s.local)
+        let from_outside = if d.kind is Borrowed(i) { i >= self.f.graph.params } else { false }
+        let captured = from_outside and d.seen.is_none() and not self.g.through_pointer(s)
+        let owned = self.is_owned(s) or captured and self.f.is_task
+        let wanted = explicit or not captured and (mode == Own or mode == Bind and s.path.count == 0)
+        if wanted and owned and not is_indexed {
+            let Some(t) = self.inside_drop(e) else { return self.make(ty, [Taken(s)], None, Use(ty, ty), span) }
+            if explicit or mode == Own {
+                self.error(
+                    span, "this can't be moved out, because `{self.p.shown(t)}` cleans up after itself (`Drop`)",
+                    say("write `copy` to take a copy")
+                )
+            }
+        } else if explicit {
+            let name = self.described(s)
+            if is_indexed {
+                self.error(span, "{name} can't be moved out of its container", say("use a method such as `remove`, or write `copy`"))
+            } else if captured {
+                self.error(
+                    span, "{name} belongs to the function around this closure, which may run more than once",
+                    say("write `copy` to take a copy")
+                )
+            } else { self.error(span, "{name} belongs to someone else, so it can't be moved", say("write `copy` to take a copy")) }
+        }
+        self.borrow(s, false, ty, ty, span)
+    }
+
+    // ---- For messages ----
+
+    has_text(self, e: ExprId): bool = self.p.has_text(self.p.i.env.module, e)
+
+    // An expression as the program writes it, if it is a name or parts of one
+    export text_of(self, e: ExprId): String? = if self.has_text(e) { Some(self.p.written(self.p.i.env.module, e)) } else { None }
+
+    // A place as the program writes it, or `this value`
+    export describe(self, graph: Graph, s: Spot): String {
+        var n = usize(s.path.count) + 1
+        while n > 0 {
+            n -= 1
+            let Some(path) = self.g.paths.find(self.g.path(s)[0..<n]) else { continue }
+            if graph.names.get(Spot(s.local, path)) is Some(e) and self.text_of(e) is Some(t) { return "`{t}`" }
+        }
+        if graph.locals[usize(s.local)].name is Some(n) { "`{self.text(n)}`" } else { say("this value") }
+    }
+
+    export described(self, s: Spot): String = self.describe(self.f.graph, s)
+
+    // ---- Questions about types ----
+
+    // The answer to a question, if there is one
+    answer(self, t: Ty, q: Question): bool? {
+        let i = t.at() * 4 + question(q)
+        if i >= self.answers.len or self.answers[i] == 0 { None } else { Some(self.answers[i] == 2) }
+    }
+
+    remember(edit self, t: Ty, q: Question, yes: bool): bool {
+        let i = t.at() * 4 + question(q)
+        while self.answers.len <= i { self.answers.push(0) }
+        self.answers[i] = if yes { 2 } else { 1 }
+        yes
+    }
+
+    ask(edit self, t: Ty, q: Question): bool = when q {
+        IsTrivial -> self.trivial(t), CanView -> self.can_view(t), MentionsView -> self.mentions_view(t)
+        CanAllocate -> self.can_allocate(t)
+    }
+
+    any_of(edit self, l: List, q: Question): bool {
+        for i in 0..<usize(l.count) { if self.ask(self.p.types_in(l)[i], q) { return true } }
+        false
+    }
+
+    // Whether copying its bytes copies the value, and nothing has to be freed
+    export trivial(edit self, t: Ty): bool {
+        if self.answer(t, IsTrivial) is Some(yes) { return yes }
+        self.remember(t, IsTrivial, false) // for a type that contains itself
+        let yes = when self.p.kind(t) {
+            Fallible(a, b) -> self.trivial(a) and self.trivial(b)
+            ErrorSet(l) -> {
+                var all = true
+                for i in 0..<usize(l.count) { if all and not self.trivial(self.p.types_in(l)[i]) { all = false } }
+                all
+            }
+            Function(_, _) -> true
+            _ -> self.p.is_trivial(t)
+        }
+        self.remember(t, IsTrivial, yes)
+    }
+
+    // Which type of the library it is; none for a type of the program
+    std_type(self, id: TypeId): Known? {
+        let info = self.p.adts[id.at()]
+        if self.p.is_interface(info.env.module) { Some(info.known) } else { None }
+    }
+
+    // Whether a value of this type can contain a view without being one
+    // itself. Containers on the heap can't: nothing would check how long
+    // the views live.
+    export can_view(edit self, t: Ty): bool {
+        if self.answer(t, CanView) is Some(yes) { return yes }
+        self.remember(t, CanView, false)
+        let yes = when self.p.kind(t) {
+            Str | Slice(_) | Function(_, _) | RegionPtr(_) | Param(_) | Proj(_, _, _) | Any(_, _) -> true
+            Tuple(l) | ErrorSet(l) -> self.any_of(l, CanView)
+            Array(e, _) -> self.can_view(e)
+            Fallible(a, b) -> self.can_view(a) or self.can_view(b)
+            Adt(id, args) -> if self.p.type_decl(id).is_view { true } else {
+                when self.std_type(id) {
+                    Some(RegionType) -> true // it may use the caller's memory
+                    None | Some(OptionType | RangeType | TaskType | RegionCellType) -> self.any_of(args, CanView)
+                    _ -> false
+                }
+            }
+            _ -> false
+        }
+        self.remember(t, CanView, yes)
+    }
+
+    // Whether a view is written somewhere in the type
+    export mentions_view(edit self, t: Ty): bool {
+        if self.answer(t, MentionsView) is Some(yes) { return yes }
+        self.remember(t, MentionsView, false)
+        let yes = when self.p.kind(t) {
+            Str | Slice(_) | Function(_, _) -> true
+            Tuple(l) | ErrorSet(l) -> self.any_of(l, MentionsView)
+            Array(e, _) -> self.mentions_view(e)
+            Fallible(a, b) -> self.mentions_view(a) or self.mentions_view(b)
+            Adt(id, args) -> self.p.type_decl(id).is_view or self.any_of(args, MentionsView)
+            _ -> false
+        }
+        self.remember(t, MentionsView, yes)
+    }
+
+    // The types of all fields of a type, with its type arguments in them
+    fields_of(edit self, t: Ty): Vec[Ty] {
+        let Adt(id, args) = self.p.kind(t) else { return Vec[Ty].new() }
+        let map = pair_up(self.p.params_in(self.p.adts[id.at()].env.params), self.p.types_in(args))
+        var fields = self.p.field_types(id)
+        if self.p.shape(id) is Alias(to) { fields.push(to) }
+        for i in 0..<fields.len { fields[i] = self.p.types.subst(fields[i], map) }
+        fields
+    }
+
+    // Whether it can own memory in a region or point into one
+    export can_allocate(edit self, t: Ty): bool {
+        if self.answer(t, CanAllocate) is Some(yes) { return yes }
+        self.remember(t, CanAllocate, false)
+        let yes = when self.p.kind(t) {
+            Str | Slice(_) | Function(_, _) | RegionPtr(_) | Param(_) | Proj(_, _, _) | Any(_, _) -> true
+            Tuple(l) | ErrorSet(l) -> self.any_of(l, CanAllocate)
+            Array(e, _) -> self.can_allocate(e)
+            Fallible(a, b) -> self.can_allocate(a) or self.can_allocate(b)
+            Adt(id, args) -> if self.p.type_decl(id).is_view { true } else {
+                when self.std_type(id) {
+                    Some(StringType | VecType | MapType | SetType | PoolType | OwnType | BufReaderType | BufWriterType) -> true
+                    Some(_) -> self.any_of(args, CanAllocate)
+                    None -> {
+                        var found = false
+                        for f in self.fields_of(t) { if not found and self.can_allocate(f) { found = true } }
+                        found
+                    }
+                }
+            }
+            _ -> false
+        }
+        self.remember(t, CanAllocate, yes)
+    }
+
+    // Whether a function can be stored somewhere in the value, or in what it
+    // leads to
+    export can_store_function(edit self, t: Ty, edit seen: Vec[Ty]): bool {
+        if seen.contains(t) { return false }
+        seen.push(t)
+        when self.p.kind(t) {
+            Function(_, _) | Param(_) | Proj(_, _, _) | Any(_, _) -> true
+            Tuple(_) | ErrorSet(_) | Slice(_) | RegionPtr(_) | RawPtr(_, _) | Fallible(_, _) -> self.stored_in(self.p.types.parts(t), edit seen)
+            Array(e, _) -> self.can_store_function(e, edit seen)
+            Adt(id, _) -> when self.std_type(id) {
+                Some(StringType | VecType | MapType | SetType | PoolType | OwnType | OptionType | RangeType | RegionCellType) -> {
+                    self.stored_in(self.p.types.parts(t), edit seen)
+                }
+                // A generator, for example, keeps the closures it works with.
+                Some(_) -> true
+                None -> {
+                    let fields = self.fields_of(t)
+                    self.stored_in(fields, edit seen)
+                }
+            }
+            _ -> false
+        }
+    }
+
+    stored_in(edit self, parts: [Ty], edit seen: Vec[Ty]): bool {
+        for t in parts { if self.can_store_function(t, edit seen) { return true } }
+        false
+    }
+
+    // Whether cleaning up the value can touch the memory it refers to
+    export drops(edit self, t: Ty): bool =
+        not self.trivial(t) and not self.is_generator(t) and self.p.is_known(t, FormatType).is_none() and self.p.is_known(t, TaskType).is_none()
+
+    export is_generator(edit self, t: Ty): bool =
+        self.p.is_known(t, GeneratorType).is_some() or self.p.is_known(t, StreamType).is_some()
+
+    export is_pointer(edit self, t: Ty): bool = when self.p.kind(t) {
+        Str | Slice(_) | RegionPtr(_) -> true
+        _ -> self.p.is_known(t, FormatType).is_some() or self.is_generator(t)
+    }
+
+    // The first type inside that must stay on its task
+    export not_sendable(edit self, t: Ty, edit seen: Vec[Ty]): Ty? {
+        if seen.contains(t) { return None }
+        seen.push(t)
+        when self.p.kind(t) {
+            RegionPtr(_) | RawPtr(_, _) -> Some(t)
+            Tuple(_) -> self.first_not_sendable(self.p.types.parts(t), edit seen)
+            Array(of, _) | Slice(of) | Fallible(of, _) -> self.not_sendable(of, edit seen)
+            Adt(id, _) -> {
+                if self.p.is_known(t, RegionCellType).is_some() { return Some(t) }
+                if self.first_not_sendable(self.p.types.parts(t), edit seen) is Some(found) { return Some(found) }
+                // Types of the library answer for their own pointers.
+                if self.std_type(id).is_some() { return None }
+                let fields = self.fields_of(t)
+                self.first_not_sendable(fields, edit seen)
+            }
+            _ -> None
+        }
+    }
+
+    first_not_sendable(edit self, parts: [Ty], edit seen: Vec[Ty]): Ty? {
+        for t in parts { if self.not_sendable(t, edit seen) is Some(found) { return Some(found) } }
+        None
+    }
+}
+
+question(q: Question): usize = when q { IsTrivial -> 0, CanView -> 1, MentionsView -> 2, CanAllocate -> 3 }
+
+Program has {
+    // Whether an expression is a name, or parts of one
+    has_text(self, m: ModId, e: ExprId): bool = when self.ast(m).exprs[usize(e)].kind {
+        Named(_) -> true
+        FieldOf(base, _, optional) -> not optional and self.has_text(m, base)
+        Index(base, _) -> self.has_text(m, base)
+        _ -> false
+    }
+
+    // A name, or parts of one, as the program writes it
+    export written(self, m: ModId, e: ExprId): String {
+        var text = String.new()
+        self.write_expr(m, e, edit text)
+        text
+    }
+
+    write_expr(self, m: ModId, e: ExprId, edit to: String) {
+        let a = self.ast(m)
+        when a.exprs[usize(e)].kind {
+            Named(n) -> to.push_str(self.text(n))
+            FieldOf(base, name, _) -> {
+                self.write_expr(m, base, edit to)
+                to.write_fmt(".{self.text(name.text)}")
+            }
+            Index(base, args) -> {
+                self.write_expr(m, base, edit to)
+                to.push('[')
+                let index = if args.count == 1 { Some(a.index_args[usize(args.from)]) } else { None }
+                when index {
+                    Some(ByExpr(i)) -> {
+                        if a.exprs[usize(i)].kind is Int(n, _) { to.write_fmt("{a.ints[usize(n)]}") } else if self.has_text(m, i) {
+                            self.write_expr(m, i, edit to)
+                        } else { to.push_str("..") }
+                    }
+                    _ -> to.push_str("..")
+                }
+                to.push(']')
+            }
+            _ -> {}
+        }
+    }
+}

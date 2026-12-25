@@ -1,10 +1,11 @@
 // Takes a program through all steps that find out about it.
 import core.mem
 import std.{fs, io}
-import aetherc.{check, library, parser, program}
+import aetherc.{check, library, ownership, parser, program}
 import aetherc.check.{Checked, LocalInfo}
 import aetherc.facts.Facts
 import aetherc.library.{File, NoName}
+import aetherc.ownership.{Code, Owned}
 import aetherc.parser.Parsed
 import aetherc.program.Program
 import aetherc.syntax.{Diagnostic, Note, Tree}
@@ -21,8 +22,10 @@ export type Analysis {
     export program: Program
     export modules: Vec[ModId]           // of the files, in the same order
     export mistakes: Vec[Mistake]
-    export facts: Vec[Facts]             // by module, once the types are checked
-    export locals: Vec[LocalInfo]
+    export locals: Vec[LocalInfo]        // once the types are checked
+    export well_typed: bool              // so that ownership was checked too
+    export facts: Vec[Facts]             // by module; this and `code` are only kept if somebody asked for them
+    export code: Code?
 }
 
 export type NoLibrary { export folder: String } can Debug
@@ -56,7 +59,7 @@ read_library(folder: str, module: str): Parsed ! NoLibrary {
 
 // Reads a program and finds out what all its declarations mean.
 export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
-    var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new(), Vec[Facts].new(), Vec[LocalInfo].new())
+    var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new(), Vec[LocalInfo].new(), false, Vec[Facts].new(), None)
     for f in try files(path) {
         let text = try fs.read_text(f.path)
         a.sources.push(Source(copy f, parser.parse(move text)))
@@ -88,12 +91,23 @@ export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) {
     a
 }
 
-// Also checks the types in all bodies, if everything could be read.
-export with_types(move a: Analysis): Analysis {
+// How far to go
+export type Depth = OnlyTypes | WithOwnership | WithGraphs can Eq, Trivial
+
+// Also checks the bodies, if everything could be read.
+export checked(move a: Analysis, depth: Depth): Analysis {
     if a.modules.is_empty() { return a }
-    let Analysis(sources, program, modules, _, _, _) = move a
-    let Checked(program, facts, locals) = check.check(move program, modules)
-    var a = Analysis(move sources, move program, move modules, Vec[Mistake].new(), move facts, move locals)
+    let Analysis(sources, program, modules, _, _, _, _, _) = move a
+    let Checked(program, facts, locals, results) = check.check(move program, modules)
+    let well_typed = program.errors.is_empty()
+    if depth == OnlyTypes or not well_typed {
+        var a = Analysis(move sources, move program, move modules, Vec[Mistake].new(), move locals, well_typed, move facts, None)
+        a.sort_mistakes()
+        return a
+    }
+    // Ownership only makes sense for a program whose types are right.
+    let Owned(program, facts, code) = ownership.check(move program, move facts, move results, modules, depth == WithGraphs)
+    var a = Analysis(move sources, move program, move modules, Vec[Mistake].new(), move locals, true, move facts, Some(move code))
     a.sort_mistakes()
     a
 }

@@ -1,0 +1,344 @@
+// The graph of a body: blocks of simple statements, which say exactly what
+// is read, looked at, moved and cleaned up, and which blocks can follow.
+//
+// The ownership checker looks at operands, loans and scopes. `Op`, `How`,
+// `Run` and `Test` say what happens when the program runs.
+import aetherc.ast
+import aetherc.ast.{BinaryOp, ExprId, List, Span, UnaryOp}
+import aetherc.exhaust.Pat
+import aetherc.facts.{Callee, Global, Part}
+import aetherc.names.Sym
+import aetherc.types.{FnId, Lists, ModId, Ty, TypeId}
+
+export type Local = u32
+export type BlockId = u32
+export type LoanId = u32
+
+// The local with the result of a body
+export const Result: Local = 0
+
+// A variable or a part of it. Equal ways are kept once, so comparing two
+// spots is cheap.
+export type Spot { export local: Local, export path: List } can Eq, Hash, Debug, Trivial // Graphs.paths
+
+export whole(l: Local): Spot = Spot(l, ast.Empty)
+
+// How a value refers to data of someone else
+export type Viewed = Shared | Changing can Eq, Debug, Trivial
+
+// What a value may point into
+export type Origin =
+    | Lent(LoanId)
+    | Storage(u32)               // the memory of a parameter or captured variable itself
+    | Content(u32)               // whatever a parameter or captured variable points into
+    | InRegion(u32)
+    | Ambient                    // the region in which the caller allocates
+    | Heap
+Origin can Eq, Ord, Hash, Debug, Trivial
+
+Origin has { export is_region(self): bool = when self { InRegion(_) | Ambient | Heap -> true, _ -> false } }
+
+export type Flow { export from: Origin, export to: u32 } can Eq, Ord, Hash, Debug, Trivial
+
+// What callers must know about a function. The lists are sorted, and equal
+// ones are the same.
+export type Summary {
+    export is_view: bool         // the result is a view of data that someone else owns
+    export from: List            // Graphs.origins
+    export flows: List           // Graphs.flows: what ends up inside an `edit` parameter
+    export params: u32           // how many; captured variables are counted after them
+} can Eq, Debug, Trivial
+
+export const NoSummary: Summary = Summary(false, ast.Empty, ast.Empty, 0)
+
+export type LocalKind =
+    | Variable
+    | Temp
+    | Borrowed(u32)              // memory of the caller, or for a closure, of the function around it
+    | Moved(u32)                 // a `move` parameter
+    | Tasks                      // what the tasks of a `scope` use
+LocalKind can Eq, Debug, Trivial
+
+export type LocalDecl {
+    export name: Sym?
+    export ty: Ty
+    export seen: Viewed?
+    export kind: LocalKind
+    export is_mutable: bool
+    export span: Span
+    export is_out: bool          // an `out` parameter, which has no value at first
+    export writes: bool          // a slice whose elements may be changed
+} can Trivial
+
+export type Loan { export spot: Spot, export changes: bool, export span: Span, export in_region: bool } can Trivial
+
+export type Operand = Copied(Spot) | Taken(Spot) can Trivial
+
+Operand has { export spot(self): Spot = when self { Copied(s) | Taken(s) -> s } }
+
+// `loan` was made for this argument. `target` is the variable that it lets
+// the function change.
+export type CallArg { export local: Local, export loan: LoanId?, export target: Local? } can Trivial
+
+export given(l: Local): CallArg = CallArg(l, None, None)
+
+export type Rvalue =
+    | Make(from: List, into: Origin?, op: Op) // Graphs.operands
+    | Borrow(spot: Spot, changes: bool, loan: LoanId?, how: How)
+    // Graphs.args, Graphs.infos. Both allocate in the region `into`.
+    // `copies`: a view of a parameter is really a copy of it, because its
+    // type turned out to be trivial.
+    | Call(args: List, summary: Summary, into: Origin, copies: bool, info: u32)
+Rvalue can Trivial
+
+// Which function a call runs, and with which types
+export type CallInfo {
+    export callee: Callee
+    export types: List           // Facts.type_args of the module
+    export params: List          // types
+    export result: Ty
+    export optional: bool        // `x?.f()`: nothing happens if `x` is `None`
+} can Trivial
+
+export type Lit =
+    | UnitLit
+    | IntLit(u32)                // Graphs.numbers
+    | NegLit(u32)                // with `-` before it: the `128` of `-128i8` alone doesn't fit
+    | FloatLit(f64)
+    | BoolLit(bool)
+    | CharLit(char)
+    | StrLit(Sym)
+    | BytesLit(Sym)
+    | NullLit
+Lit can Trivial
+
+export type Piece = Text(Sym) | Value(Ty, Sym) can Trivial // the next operand, and what is written after `:`
+export type Pack = TuplePack | ListPack | RecordPack(TypeId) | VariantPack(TypeId, u32) can Trivial
+
+// For an operand, its field and types. One without a field is the `..base`
+// that the other fields come from.
+export type Slot { export field: u32?, export from: Ty, export to: Ty } can Trivial
+
+// How a value is worked out from the operands
+export type Op =
+    | Skip                       // nothing happens; it only tells the checker something
+    | Use(Ty, Ty)                // the operand itself, from one type to another
+    | Literal(Lit)
+    | CopyOf(Ty)
+    | Allocate                   // `^x`
+    | FormatOf(List)             // Graphs.pieces
+    | BinaryOf(BinaryOp, Ty, Ty, Ty) // the types of both sides and of the result
+    | UnaryOf(UnaryOp, Spot, Ty)
+    | Compound(BinaryOp, Spot, Ty, Ty) // `x += y`: the place that is assigned is the left side
+    | RangeOf(Spot?, Spot?, bool)
+    | Payload(bool)              // what an optional (`true`) or fallible value contains
+    | PackOf(Pack, List, u32)    // Graphs.slots
+    | Repeated(Ty)               // `[x; n]`
+    | Convert(Ty, Ty)
+    | OptPart(Part)              // `x?.field`
+    | Duration(Spot, u64)        // `2.s`: a number of these nanoseconds
+    | GlobalOf(Global)
+    | ClosureOf(u32)             // Graphs.closures
+    | SpawnOf(Local, Local?)     // the closure, and the variable with the tasks
+    | DefaultOf(FnId, u32)       // what is written after `=` for this parameter
+    | NextOf(Local)              // the next item of a generator
+Op can Trivial
+
+export type How = Plainly(Ty) | ThroughOption(Part) | NextItem | NoHow can Trivial
+
+export type CaptureHow =
+    | Share                      // the variable itself is used
+    | TakeCopy                   // of a trivial value or view
+    | Take(List)                 // Graphs.spots: these parts are taken over, the others are shared
+CaptureHow can Trivial
+
+export type Capture { export outer: Local, export inner: Local, export how: CaptureHow } can Trivial
+
+export type Closure { export graph: Graph, export captures: Vec[Capture], export result: Ty, export is_task: bool }
+
+// What only happens when the program runs
+export type Run =
+    | Set(Local, bool)
+    | Load(Local, Spot)          // keeps the value of an index
+    | Subscript(Local, Spot, List, u32) // finds the element; Graphs.spots, Graphs.infos
+    | Count(Local, Spot, Ty)     // starts to go through a range
+    | Start(Local)               // before the first element
+    | FailWith(Local, Ty, Ty)    // the error of a fallible value, or this value, is the result
+    | EnterRegion(u32, Local?)
+    | YieldIt(Spot?)
+    | Cancel(Local)              // an error leaves this `scope`, so its tasks have to stop
+Run can Trivial
+
+// What decides between the blocks that follow
+export type Test =
+    | IsTrue(Spot)
+    | Matches(Spot, Pat, Ty)
+    | Failed(Local, bool)        // it is an error, or `None`
+    | Number(Local, Local)       // goes on to the next number, and stores it
+    | Element(Spot, Local)       // goes on to the next element
+    | Has(Local)                 // the generator had another item
+    | Choice(Spot, List, Ty)     // Facts.pat_list: a block for each alternative
+    | NoSelect(Span)             // `select`, which can't run yet
+Test can Trivial
+
+// Why a value has to own everything
+export type Kept = InClosure | InTask can Trivial
+
+Kept has {
+    export text(self): str = when self {
+        InClosure -> "a stored closure can only use data that it owns"
+        InTask -> "this task may outlive the data it uses"
+    }
+}
+
+export type StmtKind =
+    | Assign(Spot, Rvalue)
+    | Read(Spot)
+    | FlowTo(List, Origin?, Local) // what these point into may now also be reached from the last one; Graphs.locals
+    | MustOwn(Local, Kept)
+    | Send(Local)                // the value goes to another task
+    | Dead(Local)                // the end of its scope
+    | RegionEnd(u32)
+    | RunIt(Run)
+StmtKind can Trivial
+
+export type Stmt { export kind: StmtKind, export span: Span } can Trivial
+
+export type Block {
+    export stmts: Vec[Stmt]
+    export next: Vec[BlockId]
+    export test: Test?
+    export returns: bool         // it leaves the body
+}
+
+// A `par for`: which blocks and variables belong to one round
+export type Rounds { export from: BlockId, export to: BlockId, export first_inner: Local, export index: Vec[Local] }
+
+export type Graph {
+    export module: ModId
+    export locals: Vec[LocalDecl]
+    export blocks: Vec[Block]
+    export loans: Vec[Loan]
+    export rounds: Vec[Rounds]
+    export names: Map[Spot, ExprId] // an expression that names this place
+    export params: u32
+    export is_closure: bool
+    export is_subscript: bool
+}
+
+export new_block(): Block = Block(Vec[Stmt].new(), Vec[BlockId].new(), None, false)
+
+export new_graph(module: ModId, params: u32): Graph = Graph(
+    module, Vec[LocalDecl].new(), Vec[Block].new(), Vec[Loan].new(), Vec[Rounds].new(), Map[Spot, ExprId].new(), params, false, false
+)
+
+// What all graphs mention
+export type Graphs {
+    export paths: Lists[Part]
+    export origins: Lists[Origin]
+    export flows: Lists[Flow]
+    export spots: Vec[Spot]
+    export operands: Vec[Operand]
+    export args: Vec[CallArg]
+    export locals: Vec[Local]
+    export pieces: Vec[Piece]
+    export slots: Vec[Slot]
+    export infos: Vec[CallInfo]
+    export numbers: Vec[u128]
+    export closures: Vec[Closure]
+}
+
+Graphs has {
+    export new(): Graphs {
+        var g = Graphs(
+            Lists[Part].new(), Lists[Origin].new(), Lists[Flow].new(), Vec[Spot].new(), Vec[Operand].new(), Vec[CallArg].new(),
+            Vec[Local].new(), Vec[Piece].new(), Vec[Slot].new(), Vec[CallInfo].new(), Vec[u128].new(), Vec[Closure].new()
+        )
+        // So that empty lists are all the same one
+        g.paths.add([])
+        g.origins.add([])
+        g.flows.add([])
+        g
+    }
+
+    export path(self, s: Spot): [Part] from self = self.paths.items(s.path)
+
+    // A part of a place
+    export step(edit self, s: Spot, part: Part): Spot = self.steps(s, [part])
+
+    export steps(edit self, s: Spot, parts: [Part]): Spot {
+        if parts.is_empty() { return s }
+        var all = Vec[Part].from(self.paths.items(s.path))
+        all.extend_from(parts)
+        Spot(s.local, self.paths.add(all))
+    }
+
+    // The place without its last steps
+    export start_of(edit self, s: Spot, steps: usize): Spot {
+        let part = Vec[Part].from(self.paths.items(s.path)[0..<steps])
+        Spot(s.local, self.paths.add(part))
+    }
+
+    // Whether the way leads through something that only points at the data
+    export through_pointer(self, s: Spot): bool = s.path.count > 0 and self.path(s).any(p => when p {
+        Behind(Seen | Raw) -> true
+        _ -> false
+    })
+
+    export is_indexed(self, s: Spot): bool = s.path.count > 0 and self.path(s).any(p => if p is ElementPart(_) { true } else { false })
+
+    // Whether both places can share memory
+    export overlaps(self, a: Spot, b: Spot): bool {
+        if a.local != b.local { return false }
+        let (x, y) = (self.path(a), self.path(b))
+        for i in 0..<x.len.min(y.len) {
+            let same = when (x[i], y[i]) {
+                (ElementPart(AtNumber(m)), ElementPart(AtNumber(n))) -> m == n
+                (ElementPart(_), ElementPart(_)) | (Behind(_), Behind(_)) -> true
+                // Two variants never exist at once, but both have the number
+                // that says which one it is.
+                _ -> x[i] == y[i]
+            }
+            if not same { return false }
+        }
+        true
+    }
+
+    // Whether one place is the other or a part of it
+    export is_in(self, part: Spot, s: Spot): bool = part.local == s.local and self.path(part).starts_with(self.path(s))
+
+    // Makes a set out of any origins.
+    export set_of(edit self, edit all: Vec[Origin]): List {
+        if all.is_empty() { return ast.Empty }
+        if all.len > 1 {
+            all.sort()
+            var n = 1usize
+            for i in 1..<all.len {
+                if all[i] != all[n - 1] {
+                    all[n] = all[i]
+                    n += 1
+                }
+            }
+            all.truncate(n)
+        }
+        self.origins.add(all)
+    }
+
+    export union(edit self, a: List, b: List): List {
+        if a == b or b.count == 0 { return a }
+        if a.count == 0 { return b }
+        var all = Vec[Origin].from(self.origins.items(a))
+        all.extend_from(self.origins.items(b))
+        self.set_of(edit all)
+    }
+
+    export flow_set(edit self, edit all: Vec[Flow]): List {
+        all.sort()
+        var once = Vec[Flow].new()
+        for f in all { if once.is_empty() or once[once.len - 1] != f { once.push(f) } }
+        self.flows.add(once)
+    }
+
+    export summary_from(self, s: Summary): [Origin] from self = self.origins.items(s.from)
+    export summary_flows(self, s: Summary): [Flow] from self = self.flows.items(s.flows)
+}

@@ -615,3 +615,31 @@ changed() { let text = String.from("abc")
 // error 24: `short` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
 // error 29: `n` ends while a view of it is still in use [declare it further out, or `copy` the part you need]
 // error 36: `word` is changed while a view of `word` is still in use [use the view before this, or `copy` what you still need]
+
+//// promises_and_other_rare_mistakes
+type Doc { title: String, pages: Vec[i32] }
+type Table { rows: Vec[String] }
+Table has {
+    subscript(xs: [String]): String { yield xs[0] } // ✗
+}
+longer(a: str, b: str): str from a, c { if a.len > b.len { a } else { b } } // ✗
+take(move d: Doc) { print(d.title) }
+part_after_move() { var d = Doc(String.from("a"), Vec.new())
+    take(move d)
+    d.title = String.from("b") } // ✗
+region_takes_outer() { let s = String.from("x") at heap
+    region r { var list = Vec[String].new()
+        list.push(move s) // ✗
+        print("{list.len}") } }
+var_of_a_part(d: Doc) { var pages = d.pages // ✗
+    pages.push(1) }
+result_stays() { scope { let t = spawn { ^"a" } // ✗
+    let p = t.join() } }
+// error 4: a subscript can only give a part of `self`
+// error 6: the result also depends on `b`, which `from` doesn't list
+// error 6: there is no parameter `c`
+// error 10: `d` was moved, so its parts can't be set one by one [give the whole variable a new value]
+// error 13: this value lives outside the region that takes it over [`copy` it, so that the region owns it]
+// error 15: a `var` needs a value of its own, but this belongs to someone else [write `copy d.pages`, or use `let` to only look at it]
+// error 16: `pages` is reached through a view that is only for reading [change the data through its owner, or pass it on with `edit`]
+// error 17: the result contains a `^str`, which can't leave its task

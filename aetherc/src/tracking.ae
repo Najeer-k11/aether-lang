@@ -1,0 +1,977 @@
+// Follows where every value and view of a graph goes. This finds values that
+// are used after a move, conflicting accesses, views that outlive their data,
+// and data that leaves its region.
+import core.mem
+import aetherc.{ast, mir}
+import aetherc.ast.{List, Span}
+import aetherc.build.Builder
+import aetherc.mir.{BlockId, Flow, Graph, Graphs, Kept, Local, LoanId, Origin, Spot, Stmt, StmtKind, Summary, whole}
+import aetherc.program.say
+import aetherc.syntax.Note
+import aetherc.types.ModId
+
+// A place without a value: it was moved, or never had one
+type Gone { spot: Spot, span: Span, unset: bool } can Trivial
+
+type Held { local: Local, origins: List } can Trivial // Graphs.origins
+
+// What is known at one point of the program. Both lists are sorted.
+type State { gone: Vec[Gone], holds: Vec[Held] } can Copy
+
+type Access = Reading | Viewing | Editing | Writing | Moving | Ending can Eq, Trivial
+
+// A set of locals for each block, as bits
+type BitRows { words: usize, bits: Vec[u64] }
+
+BitRows has {
+    new(rows: usize, count: usize): BitRows {
+        let words = (count + 63) / 64
+        BitRows(words, Vec[u64].filled(0, len: rows * words))
+    }
+
+    has_bit(self, row: usize, l: Local): bool = self.bits[row * self.words + usize(l) / 64] >> (l % 64) & 1 == 1
+    set(edit self, row: usize, l: Local) { self.bits[row * self.words + usize(l) / 64] |= 1u64 << (l % 64) }
+    unset(edit self, row: usize, l: Local) { self.bits[row * self.words + usize(l) / 64] &= ~(1u64 << (l % 64)) }
+    clear_row(edit self, row: usize) { for i in 0..<self.words { self.bits[row * self.words + i] = 0 } }
+
+    // Adds a row of another one, and says whether that changed anything.
+    add(edit self, row: usize, other: BitRows, from: usize): bool {
+        var changed = false
+        for i in 0..<self.words {
+            let (at, new) = (row * self.words + i, other.bits[from * self.words + i])
+            if new & ~self.bits[at] != 0 {
+                self.bits[at] |= new
+                changed = true
+            }
+        }
+        changed
+    }
+}
+
+// What is only needed while one graph is analyzed
+export type Tracking {
+    graph: Graph
+    drops: Vec[bool]             // of each local, whether its end can touch what it refers to
+    can_view: Vec[bool]
+    can_allocate: Vec[bool]
+    loans: Vec[Vec[LoanId]]      // for each local, those that borrow from it; empty if there are none at all
+    outside: Vec[Local]          // parameters and captured variables
+    from: Vec[Origin]
+    flows: Vec[Flow]
+    report: bool                 // the first rounds only collect
+    live: BitRows                // one row: what is still used after the current statement
+    block: usize
+    stmt: usize
+}
+
+Tracking has {
+    export new(): Tracking = Tracking(
+        mir.new_graph(ModId(0), 0), Vec[bool].new(), Vec[bool].new(), Vec[bool].new(), Vec[Vec[LoanId]].new(), Vec[Local].new(),
+        Vec[Origin].new(), Vec[Flow].new(), false, BitRows.new(0, 0), 0, 0
+    )
+}
+
+State has {
+    new(): State = State(Vec[Gone].new(), Vec[Held].new())
+
+    // Where a local is among those that hold something, or belongs
+    at(self, l: Local): usize {
+        var (from, to) = (0usize, self.holds.len)
+        while from < to {
+            let mid = (from + to) / 2
+            if self.holds[mid].local < l { from = mid + 1 } else { to = mid }
+        }
+        from
+    }
+
+    of(self, l: Local): List {
+        let i = self.at(l)
+        if i < self.holds.len and self.holds[i].local == l { self.holds[i].origins } else { ast.Empty }
+    }
+
+    set(edit self, l: Local, origins: List) {
+        let i = self.at(l)
+        let known = i < self.holds.len and self.holds[i].local == l
+        if origins.count == 0 { if known { self.holds.remove(i) } } else if known { self.holds[i].origins = origins } else {
+            self.holds.insert(i, Held(l, origins))
+        }
+    }
+
+    // Adds what is known on another way to the same point, and says whether
+    // that changed anything.
+    merge(edit self, other: State, edit g: Graphs): bool {
+        var changed = false
+        for x in other.gone {
+            if self.gone.any(y => y.spot == x.spot) { continue }
+            self.add_gone(x, g)
+            changed = true
+        }
+        var i = 0usize
+        for x in other.holds {
+            while i < self.holds.len and self.holds[i].local < x.local { i += 1 }
+            if i < self.holds.len and self.holds[i].local == x.local {
+                let all = g.union(self.holds[i].origins, x.origins)
+                if all != self.holds[i].origins {
+                    self.holds[i].origins = all
+                    changed = true
+                }
+            } else {
+                self.holds.insert(i, x)
+                changed = true
+            }
+        }
+        changed
+    }
+
+    add_gone(edit self, x: Gone, g: Graphs) {
+        for i in self.gone.indices() {
+            if self.gone[i].spot == x.spot {
+                self.gone[i] = x
+                return
+            }
+        }
+        var i = 0usize
+        while i < self.gone.len and comes_before(self.gone[i].spot, x.spot, g) { i += 1 }
+        self.gone.insert(i, x)
+    }
+
+    // Forgets some of the places that are gone.
+    value_again(edit self, test: (Spot) -> bool) {
+        var n = 0usize
+        for i in self.gone.indices() {
+            if not test(self.gone[i].spot) {
+                self.gone[n] = self.gone[i]
+                n += 1
+            }
+        }
+        self.gone.truncate(n)
+    }
+
+    // What is never used again doesn't have to be followed.
+    keep_live(edit self, live: BitRows, row: usize) {
+        self.value_again(s => not live.has_bit(row, s.local))
+        var n = 0usize
+        for i in self.holds.indices() {
+            if live.has_bit(row, self.holds[i].local) {
+                self.holds[n] = self.holds[i]
+                n += 1
+            }
+        }
+        self.holds.truncate(n)
+    }
+}
+
+comes_before(a: Spot, b: Spot, g: Graphs): bool = a.local < b.local or a.local == b.local and g.order_paths(a, b) == Less
+
+// The local that a statement gives a new value or ends
+defines(s: StmtKind): Local? = when s {
+    Assign(to, _) if to.path.count == 0 -> Some(to.local)
+    Dead(l) -> Some(l)
+    _ -> None
+}
+
+Builder has {
+    // Checks a graph and says what its callers must know.
+    export analyze(edit self, move graph: Graph): (Graph, Summary) {
+        self.start_tracking(move graph)
+        let order = self.block_order()
+        let live_in = self.liveness(order)
+
+        // Goes through all blocks until nothing new is found.
+        let count = self.t.graph.blocks.len
+        var states = Vec[State?].new()
+        for _ in 0..<count { states.push(None) }
+        states[0] = Some(self.state_at_entry())
+        var position = Vec[usize].filled(usize.MAX, len: count)
+        for (i, b) in order.enumerate() { position[usize(b)] = i }
+        var waiting = Vec[bool].filled(false, len: order.len)
+        waiting[0] = true
+        var i = 0usize
+        while i < order.len {
+            if not waiting[i] {
+                i += 1
+                continue
+            }
+            waiting[i] = false
+            let b = usize(order[i])
+            var state = self.state_of(states[b])
+            for k in 0..<self.t.graph.blocks[b].stmts.len { self.step(edit state, self.t.graph.blocks[b].stmts[k]) }
+            var back = i + 1
+            for k in 0..<self.t.graph.blocks[b].next.len {
+                let next = usize(self.t.graph.blocks[b].next[k])
+                var after = copy state
+                after.keep_live(live_in, next)
+                var changed = true
+                if states[next] is Some(_) { changed = merge_into(edit states, next, after, edit self.g) } else { states[next] = Some(move after) }
+                if changed {
+                    waiting[position[next]] = true
+                    back = back.min(position[next])
+                }
+            }
+            i = back
+        }
+
+        // Then once more, to report what is wrong.
+        self.t.report = true
+        for b in order {
+            if states[usize(b)].is_none() { continue }
+            let state = self.state_of(states[usize(b)])
+            self.report_block(usize(b), move state, live_in)
+        }
+        for i in 0..<self.t.graph.rounds.len { self.check_rounds(i) }
+
+        let is_view = self.t.graph.locals[usize(mir.Result)].seen.is_some()
+        let summary = Summary(is_view, self.g.set_of(edit self.t.from), self.g.flow_set(edit self.t.flows), self.t.graph.params)
+        var graph = mir.new_graph(ModId(0), 0)
+        mem.swap(edit graph, edit self.t.graph)
+        (move graph, summary)
+    }
+
+    state_of(self, s: State?): State = if s is Some(s) { copy s } else { State.new() }
+
+    start_tracking(edit self, move graph: Graph) {
+        var (drops, can_view, can_allocate) = (Vec[bool].new(), Vec[bool].new(), Vec[bool].new())
+        self.t.outside.clear()
+        for (i, l) in graph.locals.enumerate() {
+            let special = l.seen.is_some() or l.kind == Tasks
+            drops.push(not special and self.drops(l.ty))
+            can_view.push(special or self.can_view(l.ty))
+            can_allocate.push(special or self.can_allocate(l.ty))
+            if l.kind is Borrowed(_) { self.t.outside.push(u32(i)) }
+        }
+        var loans = Vec[Vec[LoanId]].new()
+        for _ in graph.locals { loans.push(Vec[LoanId].new()) }
+        for (i, l) in graph.loans.enumerate() { loans[usize(l.spot.local)].push(u32(i)) }
+        self.t.live = BitRows.new(1, graph.locals.len)
+        self.t.graph = move graph
+        self.t.drops = move drops
+        self.t.can_view = move can_view
+        self.t.can_allocate = move can_allocate
+        self.t.loans = move loans
+        self.t.from.clear()
+        self.t.flows.clear()
+        self.t.report = false
+        self.t.block = 0
+        self.t.stmt = 0
+    }
+
+    // The blocks that can be reached, in an order that suits the analysis
+    block_order(self): Vec[BlockId] {
+        let blocks = self.t.graph.blocks.as_slice()
+        var seen = Vec[bool].filled(false, len: blocks.len)
+        var order = Vec[BlockId].new()
+        var stack = Vec[(BlockId, usize)].new()
+        stack.push((0, 0))
+        seen[0] = true
+        while stack.pop() is Some((b, i)) {
+            if i >= blocks[usize(b)].next.len {
+                order.push(b)
+                continue
+            }
+            let n = blocks[usize(b)].next[i]
+            stack.push((b, i + 1))
+            if not seen[usize(n)] {
+                seen[usize(n)] = true
+                stack.push((n, 0))
+            }
+        }
+        order.reverse()
+        order
+    }
+
+    // Calls `f` for every local whose value a statement needs.
+    each_use(self, s: StmtKind, f: (Local) -> ()) {
+        when s {
+            Assign(to, rv) -> {
+                if to.path.count > 0 { f(to.local) }
+                when rv {
+                    Make(from, _, _) -> for o in self.g.operands[from.indices()] { f(o.spot().local) }
+                    Borrow(s, _, _, _) -> f(s.local)
+                    Call(args, _, _, _, _) -> for a in self.g.args[args.indices()] { f(a.local) }
+                }
+            }
+            Read(s) -> f(s.local)
+            FlowTo(from, _, to) -> {
+                for l in self.g.locals[from.indices()] { f(l) }
+                f(to)
+            }
+            MustOwn(l, _) | Send(l) -> f(l)
+            Dead(l) -> if self.t.drops[usize(l)] { f(l) }
+            RegionEnd(_) | RunIt(_) -> {}
+        }
+    }
+
+    // What is still used at the end of a block
+    live_out(self, b: usize, live_in: BitRows, edit to: BitRows) {
+        to.clear_row(0)
+        let block = self.t.graph.blocks[b]
+        for n in block.next { to.add(0, live_in, usize(n)) }
+        if block.returns {
+            to.set(0, mir.Result)
+            for l in self.t.outside { to.set(0, l) }
+        }
+    }
+
+    // For each block, the locals whose values are still needed at its start
+    liveness(self, order: [BlockId]): BitRows {
+        let blocks = self.t.graph.blocks.as_slice()
+        var live_in = BitRows.new(blocks.len, self.t.graph.locals.len)
+        var before = Vec[Vec[usize]].new()
+        for _ in blocks { before.push(Vec[usize].new()) }
+        for (i, b) in order.enumerate() { for n in blocks[usize(b)].next { before[usize(n)].push(i) } }
+        var waiting = Vec[bool].filled(true, len: order.len)
+        var live = BitRows.new(1, self.t.graph.locals.len)
+        var i = order.len
+        while i > 0 {
+            if not waiting[i - 1] {
+                i -= 1
+                continue
+            }
+            waiting[i - 1] = false
+            let b = usize(order[i - 1])
+            self.live_out(b, live_in, edit live)
+            var k = blocks[b].stmts.len
+            while k > 0 {
+                k -= 1
+                let s = blocks[b].stmts[k].kind
+                if defines(s) is Some(l) { live.unset(0, l) }
+                self.each_use(s) { l => live.set(0, l) }
+            }
+            var on = i - 1
+            if live_in.add(b, live, 0) {
+                for p in before[b] {
+                    waiting[p] = true
+                    on = on.max(p + 1)
+                }
+            }
+            i = on
+        }
+        live_in
+    }
+
+    report_block(edit self, b: usize, move state: State, live_in: BitRows) {
+        var state = move state
+        var live = BitRows.new(1, self.t.graph.locals.len)
+        self.live_out(b, live_in, edit live)
+        // How the live locals change with each statement, from the last one
+        // back: first those that end with it, then the one that starts
+        let count = self.t.graph.blocks[b].stmts.len
+        var changes = Vec[(Local, bool)].new()
+        var ranges = Vec[(usize, usize)].filled((0, 0), len: count)
+        var k = count
+        while k > 0 {
+            k -= 1
+            let s = self.t.graph.blocks[b].stmts[k].kind
+            let from = changes.len
+            var starts: Local? = None
+            if defines(s) is Some(l) and live.has_bit(0, l) {
+                starts = Some(l)
+                live.unset(0, l)
+            }
+            self.each_use(s) { l =>
+                if not live.has_bit(0, l) {
+                    changes.push((l, false))
+                    live.set(0, l)
+                }
+            }
+            if starts is Some(l) { changes.push((l, true)) }
+            ranges[k] = (from, changes.len)
+        }
+        self.t.live = move live
+        self.t.block = b
+        for k in 0..<count {
+            self.t.stmt = k
+            for (l, on) in changes[ranges[k].0..<ranges[k].1] { if on { self.t.live.set(0, l) } else { self.t.live.unset(0, l) } }
+            self.step(edit state, self.t.graph.blocks[b].stmts[k])
+        }
+        if self.t.graph.blocks[b].returns { self.finish(state) }
+    }
+
+    state_at_entry(edit self): State {
+        var s = State.new()
+        for (l, d) in self.t.graph.locals.enumerate() {
+            if d.kind is Borrowed(i) | Moved(i) and (self.t.can_view[l] or self.t.can_allocate[l]) {
+                s.set(u32(l), self.g.origins.add([Content(i)]))
+            }
+            if d.is_out { s.add_gone(Gone(whole(u32(l)), d.span, true), self.g) }
+        }
+        s
+    }
+
+    // ---- What a statement does ----
+
+    // The origins that a value in `l` can really have
+    keep(edit self, l: Local, all: List): List {
+        if all.count == 0 { return all }
+        let (view_ok, allocates) = (self.t.can_view[usize(l)], self.t.can_allocate[usize(l)])
+        if view_ok and allocates { return all }
+        var kept = Vec[Origin].new()
+        for o in self.g.origins.items(all) {
+            let ok = if self.names_region(o) { allocates } else {
+                // The contents of a parameter can be both.
+                when o { Content(_) -> view_ok or allocates, _ -> view_ok }
+            }
+            if ok { kept.push(o) }
+        }
+        self.g.set_of(edit kept)
+    }
+
+    // Whether an origin stands for a view of someone's data. The contents of
+    // a parameter only do if its type can hold views.
+    is_view(self, o: Origin): bool {
+        let Content(i) = o else { return not self.names_region(o) }
+        for (l, d) in self.t.graph.locals.enumerate() {
+            if self.t.can_view[l] and (d.kind == Borrowed(i) or d.kind == Moved(i)) { return true }
+        }
+        false
+    }
+
+    // Whether an origin says where memory comes from, not what is looked at
+    names_region(self, o: Origin): bool = if o is Lent(l) { self.t.graph.loans[usize(l)].in_region } else { o.is_region() }
+
+    add_origins(self, l: List, edit to: Vec[Origin]) { to.extend_from(self.g.origins.items(l)) }
+
+    step(edit self, edit s: State, stmt: Stmt) {
+        let span = stmt.span
+        when stmt.kind {
+            Assign(to, Make(from, into, _)) -> {
+                var origins = Vec[Origin].new()
+                for i in from.indices() {
+                    when self.g.operands[i] {
+                        Copied(p) -> {
+                            self.access(s, p, Reading, span, None)
+                            if not self.g.path(p).contains(Behind(Raw)) { self.add_origins(s.of(p.local), edit origins) }
+                        }
+                        Taken(p) -> {
+                            self.access(s, p, Moving, span, None)
+                            self.add_origins(s.of(p.local), edit origins)
+                            s.add_gone(Gone(p, span, false), self.g)
+                            if p.path.count == 0 { s.set(p.local, ast.Empty) }
+                        }
+                    }
+                }
+                if into is Some(r) { self.allocated(to.local, r, edit origins) }
+                self.assign_to(edit s, to, self.g.set_of(edit origins), span)
+            }
+            Assign(to, Borrow(p, changes, loan, _)) -> {
+                self.access(s, p, if changes { Editing } else { Viewing }, span, Some(to.local))
+                var origins = Vec[Origin].new()
+                if loan is Some(l) {
+                    origins.push(Lent(l))
+                    self.add_origins(s.of(p.local), edit origins)
+                    let d = self.t.graph.locals[usize(p.local)]
+                    if d.kind is Borrowed(i) and d.seen.is_none() and not self.g.through_pointer(p) { origins.push(Storage(i)) }
+                }
+                self.assign_to(edit s, to, self.g.set_of(edit origins), span)
+            }
+            Assign(to, Call(args, summary, into, copies, _)) -> {
+                for i in args.indices() { self.access(s, whole(self.g.args[i].local), Reading, span, None) }
+                for i in summary.flows.indices() {
+                    let f = self.flow_at(summary, i)
+                    // A captured variable has a `FlowTo` of its own.
+                    if f.to >= summary.params or f.to >= args.count { continue }
+                    let a = self.g.args[usize(args.from + f.to)]
+                    var from = Vec[Origin].new()
+                    self.translate(s, f.from, args, summary, into, false, edit from)
+                    self.flow(edit s, a.local, a.target, self.g.set_of(edit from), span)
+                }
+                var origins = Vec[Origin].new()
+                for o in self.g.summary_from(summary) { self.translate(s, o, args, summary, into, copies, edit origins) }
+                self.assign_to(edit s, to, self.g.set_of(edit origins), span)
+            }
+            Read(p) -> self.access(s, p, Reading, span, None)
+            FlowTo(from, origin, to) -> {
+                var all = Vec[Origin].new()
+                if origin is Some(o) { all.push(o) }
+                for l in self.g.locals[from.indices()] { self.add_origins(s.of(l), edit all) }
+                self.flow(edit s, to, Some(to), self.g.set_of(edit all), span)
+            }
+            MustOwn(l, why) -> self.must_own(s, l, why, span)
+            Send(l) -> if self.t.report {
+                for o in self.g.origins.items(s.of(l)) {
+                    let InRegion(r) = o else { continue }
+                    self.error(
+                        span, "this value lives in region `{self.text(self.regions[usize(r)])}`, so it can't move to another task",
+                        say("write `copy x at heap` to take a copy")
+                    )
+                    break
+                }
+            }
+            Dead(l) -> {
+                self.access(s, whole(l), Ending, span, None)
+                s.set(l, ast.Empty)
+                s.value_again(p => p.local == l)
+                // Views of it were reported above; there are none left.
+                if self.t.loans[usize(l)].len > 0 { self.forget_loans(edit s, l) }
+            }
+            RegionEnd(r) -> self.region_end(s, r, span)
+            RunIt(_) -> {}
+        }
+    }
+
+    // One of the flows of a summary, by its place in the list of all
+    flow_at(self, s: Summary, i: usize): Flow = self.g.summary_flows(s)[i - usize(s.flows.from)]
+
+    // New memory. Only `^x` also keeps what `x` had.
+    allocated(self, to: Local, into: Origin, edit origins: Vec[Origin]) {
+        let is_pointer = if self.p.kind(self.t.graph.locals[usize(to)].ty) is RegionPtr(_) { true } else { false }
+        if not is_pointer {
+            var kept = Vec[Origin].new()
+            if self.t.can_view[usize(to)] { for o in origins { if not self.names_region(o) { kept.push(o) } } }
+            mem.swap(edit kept, edit origins)
+        }
+        origins.push(into)
+    }
+
+    forget_loans(edit self, edit s: State, l: Local) {
+        for i in s.holds.indices() {
+            let held = s.holds[i].origins
+            if not self.g.origins.items(held).any(o => self.has_ended(o, l)) { continue }
+            var kept = Vec[Origin].new()
+            for o in self.g.origins.items(held) { if not self.has_ended(o, l) { kept.push(o) } }
+            s.holds[i].origins = self.g.set_of(edit kept)
+        }
+        var n = 0usize
+        for i in s.holds.indices() {
+            if s.holds[i].origins.count > 0 {
+                s.holds[n] = s.holds[i]
+                n += 1
+            }
+        }
+        s.holds.truncate(n)
+    }
+
+    has_ended(self, o: Origin, l: Local): bool {
+        let Lent(n) = o else { return false }
+        let spot = self.t.graph.loans[usize(n)].spot
+        spot.local == l and not self.g.through_pointer(spot)
+    }
+
+    assign_to(edit self, edit s: State, to: Spot, origins: List, span: Span) {
+        if to.path.count > 0 { return self.assign_part(edit s, to, origins, span) }
+        let l = to.local
+        let origins = self.keep(l, origins)
+        // A view of a container was checked when the container was filled.
+        let d = self.t.graph.locals[usize(l)]
+        if self.t.report and d.seen.is_none() and self.g.origins.items(origins).any(o => not self.names_region(o)) {
+            self.contains_view(l, origins, span)
+        }
+        s.value_again(p => p.local == l)
+        // The old value goes away, and views of it with it.
+        let old = s.of(l)
+        s.set(l, origins)
+        self.access(s, to, Writing, span, None)
+        // The caller sees what ends up in its variable.
+        if d.kind is Borrowed(i) {
+            self.leaves(edit s, i, origins)
+            s.set(l, self.g.union(s.of(l), old))
+        }
+    }
+
+    assign_part(edit self, edit s: State, to: Spot, origins: List, span: Span) {
+        if self.t.report {
+            for x in s.gone {
+                if x.spot.path.count >= to.path.count or not self.g.is_in(to, x.spot) { continue }
+                let name = self.describe(self.t.graph, whole(to.local))
+                self.error(
+                    span, "{name} was moved, so its parts can't be set one by one", say("give the whole variable a new value"),
+                    note(x.span, "moved here")
+                )
+                break
+            }
+        }
+        s.value_again(p => self.g.is_in(p, to))
+        self.access(s, to, Writing, span, None)
+        self.flow(edit s, to.local, Some(to.local), origins, span)
+    }
+
+    // What an origin inside a function means where it is called
+    translate(self, s: State, o: Origin, args: List, summary: Summary, into: Origin, copies: bool, edit to: Vec[Origin]) {
+        let (i, stored) = when o {
+            Ambient -> {
+                to.push(into)
+                return
+            }
+            Storage(i) -> (i, not copies)
+            Content(i) -> (i, false)
+            Lent(_) -> { return }
+            _ -> {
+                to.push(o)
+                return
+            }
+        }
+        // What a closure captured comes from the closure, which is the last one.
+        let k = if i < summary.params { i } else { args.count.saturating_sub(1) }
+        if k >= args.count { return }
+        let a = self.g.args[usize(args.from + k)]
+        let held = self.g.origins.items(s.of(a.local))
+        let loan = if stored { None } else { a.loan }
+        let Some(l) = loan else {
+            to.extend_from(held)
+            return
+        }
+        let d = self.t.graph.locals[usize(self.t.graph.loans[usize(l)].spot.local)]
+        for h in held {
+            if h == Lent(l) { continue }
+            if d.kind is Borrowed(i) and h == Storage(i) { continue }
+            to.push(h)
+        }
+    }
+
+    // From now on, `origins` may be reached from `to`, or from what `to`
+    // looks at.
+    flow(edit self, edit s: State, to: Local, target: Local?, origins: List, span: Span) {
+        if origins.count == 0 { return }
+        var kept = origins
+        let d = self.t.graph.locals[usize(to)]
+        if d.seen.is_some() {
+            let views = self.can_view(d.ty) or self.mentions_view(d.ty)
+            let allocates = self.can_allocate(d.ty)
+            var part = Vec[Origin].new()
+            for o in self.g.origins.items(origins) {
+                let is_content = if o is Content(_) { true } else { false }
+                if if self.names_region(o) { allocates } else { views or allocates and is_content } { part.push(o) }
+            }
+            kept = self.g.set_of(edit part)
+        }
+        if self.t.report { self.contains_view(to, kept, span) }
+        if self.region_mismatch(s, to, kept, span) {
+            var part = Vec[Origin].new()
+            for o in self.g.origins.items(kept) { if not o.is_region() { part.push(o) } }
+            kept = self.g.set_of(edit part) // one error is enough
+        }
+        var seen = Vec[Local].new()
+        var queue = Vec[Local].from([to])
+        if target is Some(t) { queue.push(t) }
+        while queue.pop() is Some(l) {
+            if seen.contains(l) { continue }
+            seen.push(l)
+            let reached = s.of(l)
+            let d = self.t.graph.locals[usize(l)]
+            let is_function = if self.p.kind(d.ty) is Function(_, _) { true } else { false }
+            // A view leads to its data, a closure to what it captured.
+            let leads = d.seen.is_some() or is_function
+            for i in 0..<usize(reached.count) {
+                when self.g.origins.items(reached)[i] {
+                    Lent(n) if d.seen.is_some() or self.t.can_view[usize(l)] -> queue.push(self.t.graph.loans[usize(n)].spot.local)
+                    Storage(i) | Content(i) if leads -> self.leaves(edit s, i, kept)
+                    _ -> {}
+                }
+            }
+            if d.kind is Borrowed(i) { self.leaves(edit s, i, kept) }
+            let own = self.keep(l, kept)
+            if own.count > 0 { s.set(l, self.g.union(s.of(l), own)) }
+        }
+    }
+
+    // The caller can find `origins` in its argument `i` afterwards.
+    leaves(edit self, edit s: State, i: u32, origins: List) {
+        for o in self.g.origins.items(origins) {
+            when o {
+                Lent(_) -> { continue }
+                Storage(j) | Content(j) if i == j -> { continue }
+                _ -> {}
+            }
+            let f = Flow(o, i)
+            if not self.t.flows.contains(f) { self.t.flows.push(f) }
+        }
+        // Views of local data would lead nowhere: the parameter lives on.
+        for k in self.t.outside.indices() {
+            let l = self.t.outside[k]
+            if self.t.graph.locals[usize(l)].kind != Borrowed(i) { continue }
+            let own = self.keep(l, origins)
+            if own.count > 0 { s.set(l, self.g.union(s.of(l), own)) }
+            break
+        }
+    }
+
+    finish(edit self, s: State) {
+        for o in self.g.origins.items(s.of(mir.Result)) {
+            when o {
+                Lent(_) -> {}
+                InRegion(_) -> if self.t.graph.is_closure { self.t.from.push(o) }
+                _ -> self.t.from.push(o)
+            }
+        }
+        for k in self.t.outside.indices() {
+            let l = self.t.outside[k]
+            let d = self.t.graph.locals[usize(l)]
+            if not d.is_out { continue }
+            for x in s.gone {
+                if x.spot != whole(l) { continue }
+                let name = if d.name is Some(n) { self.text(n) } else { "" }
+                self.error(x.span, "`{name}` is an `out` parameter, but not every path gives it a value")
+            }
+        }
+    }
+
+    // ---- What is wrong ----
+
+    access(edit self, s: State, p: Spot, kind: Access, span: Span, holder: Local?) {
+        if not self.t.report { return }
+        if kind != Ending and kind != Writing or kind == Writing and self.g.through_pointer(p) {
+            for x in s.gone {
+                if self.g.is_in(p, x.spot) or self.g.is_in(x.spot, p) { return self.use_after_move(x, span) }
+            }
+        }
+        var bad = Vec[LoanId].new()
+        for l in self.t.loans[usize(p.local)] { if self.conflicts(p, kind, l) { bad.push(l) } }
+        if bad.is_empty() { return }
+        for h in s.holds {
+            if holder == Some(h.local) or not self.t.live.has_bit(0, h.local) { continue }
+            for o in self.g.origins.items(h.origins) { if o is Lent(n) and bad.contains(n) { return self.conflict(p, kind, n, h.local, span) } }
+        }
+    }
+
+    conflicts(self, p: Spot, kind: Access, l: LoanId): bool {
+        let loan = self.t.graph.loans[usize(l)]
+        if not loan.changes and (kind == Reading or kind == Viewing) or not self.g.overlaps(loan.spot, p) { return false }
+        // A write to a pointer doesn't touch what it points to.
+        if kind != Writing and kind != Ending and kind != Moving or loan.spot.path.count <= p.path.count { return true }
+        let path = self.g.path(loan.spot)
+        not path[usize(p.path.count)..<path.len].any(part => part == Behind(Seen) or part == Behind(Raw))
+    }
+
+    use_after_move(edit self, x: Gone, span: Span) {
+        let name = self.describe(self.t.graph, x.spot)
+        if x.unset { return self.error(span, "{name} has no value yet", say("an `out` parameter must be set first")) }
+        if x.span == span {
+            return self.error(
+                span, "{name} is moved again in the next round of the loop", say("write `copy`, or give it a new value in each round")
+            )
+        }
+        self.error(
+            span, "{name} was moved and can't be used any more", say("write `copy` where it is moved to keep it"), note(x.span, "moved here")
+        )
+    }
+
+    conflict(edit self, p: Spot, kind: Access, loan: LoanId, holder: Local, span: Span) {
+        let l = self.t.graph.loans[usize(loan)]
+        let (name, viewed) = (self.describe(self.t.graph, p), self.describe(self.t.graph, l.spot))
+        let d = self.t.graph.locals[usize(holder)]
+        let next = self.next_use(holder)
+        if kind == Ending {
+            let returned = self.is_returned(holder)
+            var notes = Vec[Note].new()
+            if next is Some(at) and not returned and at != l.span { notes = note(at, "the view is used here") }
+            if returned {
+                self.error(
+                    l.span, "this returns a view of {viewed}, which ends with the function",
+                    say("return a value of its own, for example with `copy`"), move notes
+                )
+            } else if d.kind == Tasks {
+                self.error(
+                    l.span, "a task may still use {viewed} after it ends here", say("`move` it into the task, or declare it before the `scope`"),
+                    move notes
+                )
+            } else {
+                self.error(
+                    l.span, "{viewed} ends while a view of it is still in use", say("declare it further out, or `copy` the part you need"),
+                    move notes
+                )
+            }
+            return
+        }
+        var notes = Vec[Note].new()
+        if l.span != span { notes = note(l.span, if l.changes { "it can change from here on" } else { "the view starts here" }) }
+        if d.kind == Tasks or d.name == Some(self.tasks_name) {
+            let message: String = if l.span == span { "{name} is changed by several tasks at once" } else {
+                "{name} is in use by a task until the `scope` ends"
+            }
+            return self.error(span, move message, say("share it through a `Mutex` or a `Channel`"), move notes)
+        }
+        // Only if it is later in the source, or else it is confusing.
+        if next is Some(at) and at != span and at != l.span and at.start > span.start {
+            notes.push(Note(at.start, at.end, say("the view is used here")))
+        }
+        let message: String = when kind {
+            Moving -> "{name} is moved while a view of {viewed} is still in use"
+            Editing if l.changes -> "{name} would be changed through two paths at once"
+            Writing | Editing -> "{name} is changed while a view of {viewed} is still in use"
+            _ -> "{name} is read while something else may change it"
+        }
+        let help = if kind == Editing and l.changes { "use one after the other, or a method that does both, such as `swap`" } else if l.changes {
+            "finish the change first"
+        } else { "use the view before this, or `copy` what you still need" }
+        self.error(span, move message, say(help), move notes)
+    }
+
+    // Whether the value is on its way out of the function
+    is_returned(self, holder: Local): bool {
+        var holder = holder
+        for _ in 0..<20 {
+            if holder == mir.Result { return true }
+            let Some(next) = self.goes_to(holder) else { return false }
+            if self.t.graph.locals[usize(next)].name.is_some() { return false }
+            holder = next
+        }
+        false
+    }
+
+    // The first local that is made of another one
+    goes_to(self, l: Local): Local? {
+        for b in self.t.graph.blocks {
+            for s in b.stmts {
+                let Assign(to, Make(from, _, _)) = s.kind else { continue }
+                if to.path.count > 0 or to.local == l or not self.t.can_view[usize(to.local)] { continue }
+                if self.g.operands[from.indices()].any(o => o.spot().local == l) { return Some(to.local) }
+            }
+        }
+        None
+    }
+
+    // Where a local is used next, after the current statement
+    next_use(self, l: Local): Span? {
+        var queue = Vec[(usize, usize)].new()
+        queue.push((self.t.block, self.t.stmt + 1))
+        var seen = Vec[bool].filled(false, len: self.t.graph.blocks.len)
+        var i = 0usize
+        while i < queue.len {
+            let (b, from) = queue[i]
+            i += 1
+            let block = self.t.graph.blocks[b]
+            var dead = false
+            for k in from..<block.stmts.len {
+                let s = block.stmts[k]
+                var found = false
+                self.each_use(s.kind) { u => if u == l { found = true } }
+                if found { return Some(s.span) }
+                if defines(s.kind) == Some(l) {
+                    dead = true
+                    break
+                }
+            }
+            if dead { continue }
+            for n in block.next {
+                if seen[usize(n)] { continue }
+                seen[usize(n)] = true
+                queue.push((usize(n), 0))
+            }
+        }
+        None
+    }
+
+    // Containers on the heap can't keep views: nothing would see any more
+    // what is in them.
+    contains_view(edit self, to: Local, origins: List, span: Span) {
+        let ty = self.t.graph.locals[usize(to)].ty
+        if not self.g.origins.items(origins).any(o => self.is_view(o)) or not self.mentions_view(ty) or self.can_view(ty) { return }
+        self.error(span, "a `{self.p.shown(ty)}` can't keep views of other data", say("store values that own their data, such as `String`"))
+    }
+
+    // A container frees its contents, so both must be in the same region.
+    region_mismatch(edit self, s: State, to: Local, origins: List, span: Span): bool {
+        let d = self.t.graph.locals[usize(to)]
+        if d.kind == Tasks or not self.can_allocate(d.ty) { return false }
+        let here = self.g.origins.items(s.of(to))
+        // For a captured variable, it is compared where the closure is made.
+        let params = self.t.graph.params
+        if here.any(o => if o is Content(i) { i >= params } else { false }) { return false }
+        let any_named = here.any(is_named)
+        var bad: Origin? = None
+        for o in self.g.origins.items(origins) {
+            if bad.is_none() and o.is_region() and (is_named(o) or any_named) and not here.contains(o) { bad = Some(o) }
+        }
+        let Some(bad) = bad else { return false }
+        if not self.t.report { return true }
+        if bad is InRegion(r) {
+            self.error(
+                span, "this value lives in region `{self.text(self.regions[usize(r)])}`, but the place that takes it over doesn't",
+                say("write `copy x at heap`, or create it with `at heap`")
+            )
+        } else {
+            self.error(span, say("this value lives outside the region that takes it over"), say("`copy` it, so that the region owns it"))
+        }
+        true
+    }
+
+    region_end(edit self, s: State, r: u32, span: Span) {
+        if not self.t.report { return }
+        for h in s.holds {
+            if not self.t.live.has_bit(0, h.local) or not self.g.origins.items(h.origins).contains(InRegion(r)) { continue }
+            let named = self.text(self.regions[usize(r)])
+            let d = self.t.graph.locals[usize(h.local)]
+            let message: String = if d.name is Some(n) { "`{self.text(n)}` still holds data from region `{named}` after the region ends" } else {
+                "this value lives in region `{named}`, so it can't leave the region"
+            }
+            let ends: String = "region `{named}` ends here"
+            return self.error(d.span, move message, say("write `at heap` where it is created, or `copy x at heap`"), note(span, ends))
+        }
+    }
+
+    must_own(edit self, s: State, l: Local, why: Kept, span: Span) {
+        if not self.t.report { return }
+        for o in self.g.origins.items(s.of(l)) {
+            when o {
+                Lent(n) -> {
+                    let loan = self.t.graph.loans[usize(n)]
+                    let uses: String = "it uses {self.describe(self.t.graph, loan.spot)}"
+                    return self.error(span, say(why.text()), String.new(), note(loan.span, uses))
+                }
+                Storage(_) | Content(_) if self.is_view(o) -> { return self.error(span, say(why.text())) }
+                _ -> {}
+            }
+        }
+    }
+
+    // Each round of a `par for` may change only its own part of outer data.
+    check_rounds(edit self, i: usize) {
+        var used = Vec[(Spot, bool, Span)].new()
+        let r = self.t.graph.rounds[i]
+        for b in r.from..<r.to {
+            for s in self.t.graph.blocks[usize(b)].stmts {
+                when s.kind {
+                    Assign(to, rv) -> {
+                        used.push((to, true, s.span))
+                        when rv {
+                            Make(from, _, _) -> for o in self.g.operands[from.indices()] {
+                                used.push((o.spot(), if o is Taken(_) { true } else { false }, s.span))
+                            }
+                            Borrow(p, changes, _, _) -> used.push((p, changes, s.span))
+                            Call(_, _, _, _, _) -> {}
+                        }
+                    }
+                    Read(p) -> used.push((p, false, s.span))
+                    _ -> {}
+                }
+            }
+        }
+        var outer = Vec[(Spot, bool, Span)].new()
+        for u in used { if u.0.local < r.first_inner and u.0.local != mir.Result { outer.push(u) } }
+        let index = copy r.index
+        for wanted in [true, false] {
+            for (p, changes, span) in outer {
+                if changes != wanted or self.is_own_part(p, index) { continue }
+                if not changes and not outer.any(o => o.1 and self.g.overlaps(o.0, p)) { continue }
+                let name = self.describe(self.t.graph, p)
+                let message: String = if changes { "several rounds of this `par for` may change {name} at once" } else {
+                    "{name} is read here while other rounds of this `par for` may change it"
+                }
+                self.error(span, move message, say("use only the element at the loop variable, as in `xs[i]`, or a `Mutex`"))
+            }
+        }
+    }
+
+    is_own_part(self, p: Spot, index: [Local]): bool = self.g.path(p).any(part => if part is ElementPart(AtVar(v)) { index.contains(v) } else { false })
+}
+
+is_named(o: Origin): bool = if o is InRegion(_) { true } else { false }
+
+merge_into(edit states: Vec[State?], i: usize, other: State, edit g: Graphs): bool {
+    var state: State? = None
+    mem.swap(edit state, edit states[i])
+    var changed = false
+    if move state is Some(s) {
+        var s = move s
+        changed = s.merge(other, edit g)
+        states[i] = Some(move s)
+    }
+    changed
+}
+
+// A list with one note
+note(span: Span, text: str): Vec[Note] {
+    var notes = Vec[Note].new()
+    notes.push(Note(span.start, span.end, String.from(text)))
+    notes
+}

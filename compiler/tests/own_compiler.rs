@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[allow(dead_code)]
 mod shared;
@@ -69,20 +70,32 @@ fn say(program: &Path, command: &str, files: &[PathBuf]) -> (String, String, Opt
     (text(done.stdout), text(done.stderr).split_inclusive('\n').filter(general).collect(), done.status.code())
 }
 
-/// Finds the first file about which the two don't agree.
+/// Finds a file about which the two don't agree.
 fn compare(own: &Path, command: &str, files: &[PathBuf]) {
+    let some: Vec<&[PathBuf]> = files.chunks(25).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some(files) = some.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    compare_some(own, command, files);
+                }
+            });
+        }
+    });
+}
+
+fn compare_some(own: &Path, command: &str, files: &[PathBuf]) {
     let rust = Path::new(env!("CARGO_BIN_EXE_aetherc"));
-    for some in files.chunks(200) {
-        if say(rust, command, some) == say(own, command, some) {
-            continue;
-        }
-        for file in some {
-            let one = std::slice::from_ref(file);
-            let (wanted, got) = (say(rust, command, one), say(own, command, one));
-            assert!(wanted == got, "{command} {}\n--- wanted\n{wanted:?}\n--- got\n{got:?}", file.display());
-        }
-        panic!("{command}: they only differ when they get several files");
+    if say(rust, command, files) == say(own, command, files) {
+        return;
     }
+    for file in files {
+        let one = std::slice::from_ref(file);
+        let (wanted, got) = (say(rust, command, one), say(own, command, one));
+        assert!(wanted == got, "{command} {}\n--- wanted\n{wanted:?}\n--- got\n{got:?}", file.display());
+    }
+    panic!("{command}: they only differ when they get several files");
 }
 
 /// Pieces that tend to upset a parser
@@ -137,17 +150,56 @@ fn changed(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// Each program of the tests for error messages, in a file of its own
-fn rejected(place: &Path) -> Vec<PathBuf> {
+/// Each program of some test files, in a file of its own
+fn parts(place: &Path, sources: &[&str]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for from in ["rejected", "ownership_rejected"] {
-        let all = fs::read_to_string(Path::new(HERE).join(format!("tests/programs/{from}.ae"))).unwrap();
+    for from in sources {
+        let all = fs::read_to_string(Path::new(HERE).join(format!("tests/{from}.ae"))).unwrap();
+        let from = from.replace('/', "-");
         for (i, part) in format!("\n{all}").split("\n//// ").skip(1).enumerate() {
             let (_, program) = part.split_once('\n').unwrap();
             let file = place.join(format!("{from}-{i}.ae"));
             fs::write(&file, program).unwrap();
             files.push(file);
         }
+    }
+    files
+}
+
+/// Programs in which lines have moved, and words such as `move` and `copy`
+/// have come or gone. The types often stay right, but ownership doesn't.
+fn upset(place: &Path, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3 ^ number("FUZZ_SEED", 0));
+    let mut files = Vec::new();
+    for i in 0..number("FUZZ_ROUNDS", 3_000) {
+        let text = fs::read_to_string(&sources[rng.below(sources.len())]).unwrap();
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(lines.len());
+            let other = (at + rng.below(9)).min(lines.len() - 1);
+            match rng.below(5) {
+                0 => lines.swap(at, other),
+                1 => lines.insert(other, lines[at].clone()),
+                2 if lines.len() > 1 => drop(lines.remove(at)),
+                _ => {
+                    let mut words: Vec<String> = tokens(&lines[at]).into_iter().map(|(_, word)| word).collect();
+                    let word = ["move", "edit", "copy"][rng.below(3)];
+                    let known: Vec<usize> =
+                        (0..words.len()).filter(|i| ["move", "edit", "copy"].contains(&words[*i].trim())).collect();
+                    let names: Vec<usize> =
+                        (0..words.len()).filter(|i| words[*i].starts_with(|c: char| c.is_ascii_lowercase())).collect();
+                    if !known.is_empty() && rng.below(2) == 0 {
+                        words[known[rng.below(known.len())]] = if rng.below(2) == 0 { String::new() } else { word.into() };
+                    } else if !names.is_empty() {
+                        words.insert(names[rng.below(names.len())], format!("{word} "));
+                    }
+                    lines[at] = words.concat();
+                }
+            }
+        }
+        let file = place.join(format!("upset-{i}.ae"));
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        files.push(file);
     }
     files
 }
@@ -264,7 +316,9 @@ fn reads_like_the_other_one() {
     compare(&own, "ast", &files);
     compare(&own, "ast", &changed);
 
-    let (rejected, renamed) = (rejected(&place), renamed(&place, &files));
+    let rejected = parts(&place, &["programs/rejected", "programs/ownership_rejected"]);
+    let right = parts(&place, &["run/language", "run/tasks", "run/traps", "run/programs", "run/files"]);
+    let renamed = renamed(&place, &files);
     let whole = say(rust, "names", &renamed).0.lines().filter(|l| l.ends_with(" blocks")).count();
     assert!(whole * 3 > renamed.len(), "only {whole} of {} programs can be read", renamed.len());
     compare(&own, "names", &files);
@@ -278,10 +332,27 @@ fn reads_like_the_other_one() {
     for some in [&files, &hard(&place), &rejected, &renamed, &changed, &packages.to_vec()] {
         compare(&own, "types", some);
     }
+    // Ownership: `mir` also shows its errors.
+    for some in [&files, &hard(&place), &rejected, &right, &changed, &packages.to_vec()] {
+        compare(&own, "mir", some);
+    }
+    compare(&own, "check", &[&files[..], &right, &packages].concat());
+    let wrong = parts(&place, &["programs/ownership_rejected"]);
+    let sources = [right, wrong, below("../examples")].concat();
+    let upset = upset(&place, &sources);
+    let mut count = [0, 0];
+    for file in upset.iter().take(500) {
+        let (graphs, errors, _) = say(rust, "mir", std::slice::from_ref(file));
+        count[errors.is_empty() as usize] += !graphs.is_empty() as usize;
+    }
+    assert!(count[0] >= 5 && count[1] >= 20, "only {count:?} programs with wrong and right ownership");
+    compare(&own, "mir", &upset);
+
     let packages = changed_packages(&place, &packages);
     let whole = packages.iter().filter(|p| !say(rust, "types", std::slice::from_ref(p)).0.is_empty()).count();
     assert!(whole * 2 > packages.len(), "only {whole} of {} packages can be read", packages.len());
     compare(&own, "types", &packages);
+    compare(&own, "mir", &packages);
 
     // The library, where functions may have no bodies
     for file in below("std") {

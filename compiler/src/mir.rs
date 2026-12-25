@@ -5,7 +5,6 @@
 //! `Run` and `Test` say what happens when the program runs.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write;
 use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Span, UnaryOp};
@@ -384,60 +383,5 @@ impl Body {
             Some(n) => format!("`{n}`"),
             None => "this value".into(),
         }
-    }
-
-    pub fn dump(&self) -> String {
-        let mut out = String::new();
-        let place = |p: &Place| {
-            let mut s = format!("_{}", p.local);
-            for step in &p.proj {
-                let _ = match step {
-                    Proj::Field(i) => write!(s, ".{i}"),
-                    Proj::Len => write!(s, ".len"),
-                    Proj::Variant(v, i) => write!(s, ".{v}#{i}"),
-                    Proj::Member(i) => write!(s, ".error{i}"),
-                    Proj::Index(Key::Const(k)) => write!(s, "[{k}]"),
-                    Proj::Index(Key::Var(v)) => write!(s, "[_{v}]"),
-                    Proj::Index(Key::At(l)) => write!(s, "[_{l}?]"),
-                    Proj::Index(Key::Back(n)) => write!(s, "[len - {n}]"),
-                    Proj::Index(Key::Rest(a, b)) => write!(s, "[{a}..len - {b}]"),
-                    Proj::Deref(Pointer::Own) => write!(s, ".own"),
-                    Proj::Deref(_) => write!(s, ".*"),
-                };
-            }
-            s
-        };
-        let operand = |o: &Operand| match o {
-            Operand::Const => "const".to_string(),
-            Operand::Copy(p) => place(p),
-            Operand::Move(p) => format!("move {}", place(p)),
-        };
-        for (i, l) in self.locals.iter().enumerate() {
-            let name = l.name.as_deref().unwrap_or("");
-            let _ = writeln!(out, "  _{i} {name} {:?} {:?}", l.kind, l.view);
-        }
-        for (i, b) in self.blocks.iter().enumerate() {
-            let test = b.test.as_ref().map(|t| format!(" if {t:?}")).unwrap_or_default();
-            let _ = writeln!(out, "  b{i} -> {:?}{}{test}", b.next, if b.returns { " return" } else { "" });
-            for s in &b.stmts {
-                let _ = match &s.kind {
-                    StmtKind::Assign(p, Rvalue::Make { from, region, op }) => {
-                        let from: Vec<String> = from.iter().map(operand).collect();
-                        let region = region.map(|r| format!(" at {r:?}")).unwrap_or_default();
-                        writeln!(out, "    {} = {op:?} ({}){region}", place(p), from.join(", "))
-                    }
-                    StmtKind::Assign(p, Rvalue::Borrow { place: q, edit, loan, .. }) => {
-                        let loan = loan.map(|l| format!(" loan {l}")).unwrap_or_default();
-                        writeln!(out, "    {} = {} {}{loan}", place(p), if *edit { "edit" } else { "view" }, place(q))
-                    }
-                    StmtKind::Assign(p, Rvalue::Call { args, summary, .. }) => {
-                        let args: Vec<String> = args.iter().map(|a| format!("_{}", a.local)).collect();
-                        writeln!(out, "    {} = call({}) from {:?} view {}", place(p), args.join(", "), summary.from, summary.view)
-                    }
-                    other => writeln!(out, "    {other:?}"),
-                };
-            }
-        }
-        out
     }
 }

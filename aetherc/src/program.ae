@@ -57,12 +57,14 @@ export type TypeInfo { export name: Sym, export decl: u32, export env: Env, expo
 // Types of the library that the compiler treats in a special way
 export type Known =
     | OrdinaryType | OptionType | VecType | OwnType | StringType | FixedStringType | FormatType | RangeType | GeneratorType
-    | StreamType
+    | StreamType | TaskType | RegionType | RegionCellType | MapType | SetType | PoolType | BufReaderType | BufWriterType
 Known can Eq, Debug, Trivial
 
 export known_type(name: str): Known = when name {
     "Option" -> OptionType, "Vec" -> VecType, "Own" -> OwnType, "String" -> StringType, "FixedString" -> FixedStringType
-    "Format" -> FormatType, "Range" -> RangeType, "Generator" -> GeneratorType, "Stream" -> StreamType, _ -> OrdinaryType
+    "Format" -> FormatType, "Range" -> RangeType, "Generator" -> GeneratorType, "Stream" -> StreamType
+    "Task" -> TaskType, "Region" -> RegionType, "RegionCell" -> RegionCellType, "Map" -> MapType, "Set" -> SetType
+    "Pool" -> PoolType, "BufReader" -> BufReaderType, "BufWriter" -> BufWriterType, _ -> OrdinaryType
 }
 
 // Abilities of the prelude that the compiler knows. It decides itself which

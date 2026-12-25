@@ -1,8 +1,8 @@
 // The AETHER compiler, written in AETHER. It is on its way: so far it reads
-// source text, finds what all names mean and checks the types. `compiler/`
-// has the complete one, which is written in Rust.
+// source text, finds what all names mean, and checks types and ownership.
+// `compiler/` has the complete one, which is written in Rust.
 import std.{env, fs}
-import aetherc.{analysis, ast_text, lower, names_text, parser, report}
+import aetherc.{analysis, ast_text, lower, mir_text, names_text, parser, report}
 import aetherc.analysis.Analysis
 import aetherc.names.Names
 import aetherc.parser.Parsed
@@ -16,9 +16,11 @@ extern "c" {
 const Usage: str = """
     usage: aetherc <command> <file.ae | package directory>...
 
+      check    report syntax, type and ownership errors
       types    show the type of every variable, and all type errors
       names    print all declarations and what their names mean; with `--all`,
                those of the library too
+      mir      print the graph of every function, in which ownership is checked
       tree     print the syntax tree of a file; with `--interface`, the bodies of
                functions may be missing
       tokens   print the tokens of a file
@@ -29,23 +31,28 @@ main() {
     more_stack()
     var words = Vec[String].new()
     for a in env.args().skip(1) { words.push(String.from(a)) }
-    if words.len < 2 or not ["types", "names", "tree", "tokens", "ast"].any(c => words[0] == c) {
+    if words.len < 2 or not ["check", "types", "names", "mir", "tree", "tokens", "ast"].any(c => words[0] == c) {
         eprint(Usage)
         return stop(2)
     }
     let command = copy words[0]
-    var (errors, option) = (0usize, false)
+    var (errors, files, option) = (0usize, 0usize, false)
     for path in words[1..<words.len] {
         if path == "--interface" or path == "--all" { option = true } else if command == "names" {
             errors += show_names(path, option)
         } else if command == "types" {
             errors += show_types(path)
+        } else if command == "check" or command == "mir" {
+            let (count, found) = check_all(path, command == "mir")
+            files += count
+            errors += found
         } else { errors += show_syntax(path, command, option) }
     }
     if errors > 0 {
         eprint("{errors} error{if errors == 1 { "" } else { "s" }}")
-        stop(1)
+        return stop(1)
     }
+    if command == "check" { print("ok: {files} file{if files == 1 { "" } else { "s" }} checked, no errors") }
 }
 
 stop(status: i32) { trust "it only ends the program" { end_program(status) } }
@@ -80,12 +87,26 @@ show_mistakes(a: Analysis): usize {
     a.mistakes.len
 }
 
+// The number of files and of errors
+check_all(path: str, graphs: bool): (usize, usize) {
+    let read = analysis.load(path) catch { e -> {
+        eprint("error: {path}: {e}")
+        return (0, 1)
+    } }
+    let a = analysis.checked(move read, if graphs { WithGraphs } else { WithOwnership })
+    if graphs and a.code is Some(code) {
+        let text = mir_text.show(a.program, a.facts, code)
+        if not text.is_empty() { print(text[0..<text.len - 1]) }
+    }
+    (a.sources.len, show_mistakes(a))
+}
+
 show_types(path: str): usize {
     let read = analysis.load(path) catch { e -> {
         eprint("error: {path}: {e}")
         return 1
     } }
-    let a = analysis.with_types(move read)
+    let a = analysis.checked(move read, OnlyTypes)
     var text = String.new()
     // They are in the order of the source, so lines can be counted on the way.
     var (last, line, at) = (usize.MAX, 1usize, 0usize)

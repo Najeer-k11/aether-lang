@@ -1,0 +1,591 @@
+// Builds calls and closures: how values get into them, and what callers
+// must know about them.
+import aetherc.{ast, mir}
+import aetherc.ast.{Arg, Convention, ExprId, LambdaParam, List, Span}
+import aetherc.build.{Builder, Frame, KnownFn}
+import aetherc.control.Matched
+import aetherc.facts.{CallFact, ParamFact}
+import aetherc.mir.{
+    CallArg, Capture, Flow, Graph, Graphs, Local, Op, Operand, Origin, Pack, Spot, Summary, given, whole
+}
+import aetherc.names.{Nameless, Sym}
+import aetherc.program.say
+import aetherc.types.{FnId, NeverTy, NoTy, ParamId, Ty, UnitTy}
+import aetherc.values.Member
+
+// An argument between working it out and the call
+type Waiting = Ready(Local) | ToBorrow(spot: Spot, changes: bool, ty: Ty, from: Ty, by_ref: bool, span: Span) can Trivial
+
+// How a closure uses what it captures; the last one is the strongest.
+export type UseKind = Looks | Changes | Moves can Eq, Ord, Trivial
+export type CapturedUse { export spot: Spot, export kind: UseKind } can Trivial
+
+// A call of a function value that nothing is known about
+export unknown_call(edit g: Graphs, params: u32): Summary {
+    var from = Vec[Origin].new()
+    from.push(Ambient)
+    for i in 0..=params { from.push(Content(i)) }
+    Summary(false, g.set_of(edit from), ast.Empty, params)
+}
+
+Graphs has {
+    // Orders places by their variable, then step by step.
+    order(self, a: Spot, b: Spot): Ordering {
+        if a.local != b.local { return a.local.cmp(b.local) }
+        self.order_paths(a, b)
+    }
+
+    export order_paths(self, a: Spot, b: Spot): Ordering {
+        let (x, y) = (self.path(a), self.path(b))
+        for i in 0..<x.len.min(y.len) { if x[i] != y[i] { return x[i].cmp(y[i]) } }
+        x.len.cmp(y.len)
+    }
+
+    // Which parts of captured variables a closure uses, and how
+    uses_of(edit self, graph: Graph): Vec[CapturedUse] {
+        var found = Vec[CapturedUse].new()
+        for b in graph.blocks {
+            for s in b.stmts {
+                when s.kind {
+                    Assign(to, rv) -> {
+                        let outside = if graph.locals[usize(to.local)].kind is Borrowed(_) { true } else { false }
+                        if to.path.count > 0 or outside { self.add_use(graph, to, Changes, edit found) }
+                        when rv {
+                            Make(from, _, _) -> for i in from.indices() {
+                                when self.operands[i] {
+                                    Copied(p) -> self.add_use(graph, p, Looks, edit found)
+                                    Taken(p) -> self.add_use(graph, p, Moves, edit found)
+                                }
+                            }
+                            Borrow(p, changes, _, _) -> self.add_use(graph, p, if changes { Changes } else { Looks }, edit found)
+                            Call(_, _, _, _, _) -> {}
+                        }
+                    }
+                    Read(p) -> self.add_use(graph, p, Looks, edit found)
+                    _ -> {}
+                }
+            }
+        }
+        found.sort_by((a, b) => self.order(a.spot, b.spot))
+        // A part of something that is captured as a whole needs nothing more.
+        var all = Vec[CapturedUse].new()
+        for u in found {
+            var at: usize? = None
+            for (i, v) in all.enumerate() { if at.is_none() and self.is_in(u.spot, v.spot) { at = Some(i) } }
+            if at is Some(i) { all[i].kind = all[i].kind.max(u.kind) } else { all.push(u) }
+        }
+        all
+    }
+
+    add_use(edit self, graph: Graph, s: Spot, kind: UseKind, edit to: Vec[CapturedUse]) {
+        let Borrowed(i) = graph.locals[usize(s.local)].kind else { return }
+        if i < graph.params { return }
+        var steps = 0usize
+        for p in self.path(s) {
+            when p {
+                ElementPart(_) | VariantPart(_, _) | MemberPart(_) -> { break }
+                Behind(Seen | Raw) -> {
+                    if kind != Looks { steps += 1 }
+                    break
+                }
+                _ -> { steps += 1 }
+            }
+        }
+        let s = if steps == usize(s.path.count) { s } else { self.start_of(s, steps) }
+        for i in to.indices() {
+            if to[i].spot == s {
+                to[i].kind = to[i].kind.max(kind)
+                return
+            }
+        }
+        to.push(CapturedUse(s, kind))
+    }
+
+    // Whether the result of a known function or one of its parameters may
+    // lead to captured data after a call
+    gives_away(self, s: Summary): bool =
+        self.summary_from(s).any(o => is_captured(o, s.params)) or
+            self.summary_flows(s).any(f => f.to < s.params and is_captured(f.from, s.params))
+}
+
+is_captured(o: Origin, params: u32): bool = when o {
+    Storage(i) | Content(i) -> i >= params
+    Lent(_) | InRegion(_) -> true
+    Ambient | Heap -> false
+}
+
+Builder has {
+    // ---- Closures and tasks ----
+
+    export lambda(edit self, e: ExprId, params: List, body: ExprId, escapes: bool): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        let Function(types, result) = self.p.kind(ty) else { return self.constant(ty, span) }
+        let fails = if self.p.kind(result) is Fallible(_, errors) { errors } else { NeverTy }
+        self.open_frame(params.count, result, fails, span, self.f.into, false)
+        var later = Vec[(Local, LambdaParam, Convention)].new()
+        for i in 0..<params.count.min(types.count) {
+            let p = self.ast().lambda_params[usize(params.from + i)]
+            let of = self.p.types.params.items(types)[usize(i)]
+            let pattern = self.ast().patterns[usize(p.pattern)]
+            if pattern.kind is Bind(name, _) { self.parameter(i, name.text, of.convention, of.ty, name.span) } else {
+                let l = self.parameter(i, Nameless, of.convention, of.ty, pattern.span)
+                later.push((l, p, of.convention))
+            }
+        }
+        for (l, p, convention) in later { self.bind(p.pattern, Matched(whole(l), convention == Move), convention == Edit) }
+        let v = self.value_as(body, result, Own)
+        self.set_return(v, self.span(body))
+        self.close_closure(ty, span, escapes)
+    }
+
+    export spawn_task(edit self, e: ExprId, a: ExprId): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        let result = self.p.first_of(ty, TaskType) else NoTy
+        // A region has no lock, so a task allocates on the heap.
+        let fails = if self.p.kind(result) is Fallible(_, errors) { errors } else { NeverTy }
+        self.open_frame(0, result, fails, span, Heap, true)
+        let v = self.value_as(a, result, Own)
+        self.set_return(v, self.span(a))
+        // Any function type will do: the value is only followed, never called.
+        let none = self.p.types.params.add([])
+        let function = self.p.types.make(Function(none, UnitTy))
+        let closure = self.close_closure(function, span, false)
+        if self.known(closure) is Some(k) and k.summary.is_view {
+            self.error(
+                self.span(a), say("the result of a task must be a value of its own, but this belongs to someone else"), say("return a `copy`")
+            )
+        }
+        let tasks = self.variable(self.tasks_name)
+        if tasks is Some(t) { self.flow_to([closure], None, t, span) } else { self.emit(MustOwn(closure, InTask), span) }
+        var seen = Vec[Ty].new()
+        if self.not_sendable(result, edit seen) is Some(t) {
+            self.error(span, "the result contains a `{self.p.shown(t)}`, which can't leave its task")
+        }
+        self.make(ty, [Copied(whole(closure))], None, SpawnOf(closure, tasks), span)
+    }
+
+    flow_to(edit self, from: [Local], origin: Origin?, to: Local, span: Span) {
+        let from = ast.append(edit self.g.locals, from)
+        self.emit(FlowTo(from, origin, to), span)
+    }
+
+    // Checks the finished body of a closure, and captures what it uses.
+    close_closure(edit self, ty: Ty, span: Span, escapes: bool): Local {
+        let Frame(graph, _, _, _, _, captures, _, _, _, _, result, _, _, _, is_task) = self.close_frame(Span(span.end.saturating_sub(1), span.end))
+        var graph = move graph
+        graph.is_closure = true
+        var params = Vec[Ty].new()
+        for i in 1..=usize(graph.params) { if i < graph.locals.len { params.push(graph.locals[i].ty) } }
+        let (graph, summary) = self.analyze(move graph)
+        let uses = self.g.uses_of(graph)
+        var from = Vec[Operand].new()
+        var taken = Vec[Capture].new()
+        for (outer, inner) in captures {
+            let d = self.decl(outer)
+            taken.push(Capture(outer, inner, Share))
+            if d.kind == Tasks or d.name == Some(self.tasks_name) { continue }
+            let last = taken.len - 1
+            if is_task {
+                var seen = Vec[Ty].new()
+                if self.not_sendable(d.ty, edit seen) is Some(t) {
+                    let name = if d.name is Some(n) { String.from(self.text(n)) } else { String.new() }
+                    self.error(span, "`{name}` contains a `{self.p.shown(t)}`, which can't be used by another task")
+                }
+            }
+            let trivial = self.trivial(d.ty) and d.seen.is_none()
+            let borrowed = if d.kind is Borrowed(_) { true } else { false }
+            let owned = d.seen.is_none() and not borrowed
+            let copied = trivial and (not d.is_mutable or escapes)
+            if d.seen.is_some() or copied { taken[last].how = TakeCopy } else if escapes and owned {
+                taken[last].how = Take(ast.append(edit self.g.spots, [whole(inner)]))
+            } else {
+                var parts = Vec[Spot].new()
+                for u in uses { if u.spot.local == inner and u.kind == Moves { parts.push(u.spot) } }
+                if not parts.is_empty() { taken[last].how = Take(ast.append(edit self.g.spots, parts)) }
+            }
+            for u in uses {
+                if u.spot.local != inner { continue }
+                if copied {
+                    from.push(Copied(whole(outer)))
+                    break
+                }
+                if escapes and owned {
+                    let t = self.make(d.ty, [Taken(whole(outer))], None, Skip, span)
+                    from.push(Copied(whole(t)))
+                    break
+                }
+                let s = Spot(outer, u.spot.path)
+                if u.kind == Moves {
+                    let t = self.make(d.ty, [Taken(s)], None, Skip, span)
+                    if is_task { self.emit(Send(t), span) }
+                    from.push(Copied(whole(t)))
+                } else if d.seen.is_some() and u.kind == Looks {
+                    from.push(Copied(whole(outer)))
+                } else {
+                    let (t, _) = self.borrow_how(s, u.kind == Changes, d.ty, NoHow, span)
+                    from.push(Copied(whole(t)))
+                }
+            }
+        }
+        self.g.closures.push(mir.Closure(move graph, move taken, result, is_task))
+        let f = self.make(ty, from, None, ClosureOf(u32(self.g.closures.len - 1)), span)
+        // What it stores in captured variables apart from its arguments
+        var keeps_view = false
+        for x in Vec[Flow].from(self.g.summary_flows(summary)) {
+            if x.to < summary.params { continue }
+            let to = captures[usize(x.to - summary.params)].0
+            let d = self.decl(to)
+            let can_view = d.kind != Tasks and self.can_view(d.ty)
+            when x.from {
+                Storage(i) if i < summary.params -> if can_view { keeps_view = true }
+                Content(i) if i < summary.params -> {
+                    let of = if usize(i) < params.len { params[usize(i)] } else { NoTy }
+                    if can_view and self.can_view(of) { keeps_view = true }
+                }
+                Storage(_) | Content(_) | Lent(_) -> self.flow_to([f], None, to, span)
+                in_region -> self.flow_to([], Some(in_region), to, span)
+            }
+        }
+        var outer = Vec[Local].new()
+        for (o, _) in captures { outer.push(o) }
+        let outer = ast.append(edit self.g.locals, outer)
+        self.f.functions.insert(f, KnownFn(summary, outer, keeps_view, span))
+        f
+    }
+
+    // ---- What callers must know ----
+
+    // For a function whose body is known
+    export known_summary(edit self, f: FnId): Summary? {
+        if self.p.fn_decl(f).body is NoBody { return None }
+        if self.p.fns[f.at()].owner is OfAbility(_) { return None }
+        if not self.used.contains(f) { self.used.push(f) }
+        Some(self.summaries[f.at()])
+    }
+
+    mentions(self, t: Ty, p: ParamId): bool = self.p.types.contains(t, k => k == Param(p))
+
+    // What the signature alone promises, for functions of the library and of
+    // abilities. `of_view`: the value before the `.` is a view, or gives out
+    // views.
+    export declared_summary(edit self, f: FnId, args: [CallArg], params: [ParamFact], of_view: bool, ty: Ty, span: Span): Summary {
+        let (info, d) = (self.p.fns[f.at()], self.p.fn_decl(f))
+        let ret = info.ret else UnitTy
+        let has_self = info.self_convention.is_some()
+        var (is_view, from, flows) = (false, Vec[Origin].new(), Vec[Flow].new())
+        from.push(Ambient)
+        for i in 0..<args.len { from.push(Content(u32(i))) }
+        if d.from is Some(paths) {
+            is_view = true
+            let first = params.first()
+            for i in paths.indices() {
+                let name = self.p.ast(info.env.module).names[usize(self.p.ast(info.env.module).paths[i].from)]
+                let Some(k) = self.param_index(info.params, has_self, name.text) else { continue }
+                let of = if k < params.len { params[k].declared } else { NoTy }
+                if not self.is_pointer(of) or self.p.is_known(ret, StreamType).is_some() { from.push(Storage(u32(k))) }
+            }
+        }
+        let receiver = if params.is_empty() { NoTy } else { params[0].declared }
+        // `next` on a generator of views gives a view, and so does `unwrap`
+        // on an optional view: whatever comes out of the value.
+        if has_self and self.p.kind(receiver) is Adt(_, targs) {
+            var inherits = false
+            if of_view and info.self_convention != Some(Read) {
+                for t in self.p.types_in(targs) { if self.p.kind(t) is Param(p) and self.mentions(ret, p) { inherits = true } }
+            }
+            if inherits { is_view = true }
+            if inherits and not self.can_view(ret) {
+                self.error(
+                    span, "these are views of data that belongs to someone else, which a `{self.p.shown(ty)}` can't keep",
+                    say("take copies first, with `.map(x => copy x)`")
+                )
+                is_view = false
+            }
+        }
+        // The result of a closure decides if it is what comes out.
+        for i in 0..<args.len {
+            let of = if i < params.len { params[i].declared } else { NoTy }
+            let Function(_, result) = self.p.kind(of) else { continue }
+            let Some(k) = self.known(args[i].local) else { continue }
+            let inside = if self.p.kind(result) is Fallible(t, _) { t } else { result }
+            let inside = self.p.in_option(inside) else inside
+            let Param(p) = self.p.kind(inside) else { continue }
+            if not self.mentions(ret, p) { continue }
+            // The closure's argument is a part of the value. A view of it may
+            // leave the call only if the value's parts outlive it.
+            let of_param = self.g.summary_from(k.summary).any(o => if o is Storage(i) { i < k.summary.params } else { false })
+            let parts_stay = d.from.is_some() or of_view and (self.is_generator(receiver) or self.p.in_option(receiver).is_some())
+            if of_param and not parts_stay { self.returns_own_view(k) }
+            let from_self = not params.is_empty() and self.mentions(receiver, p)
+            if not from_self { is_view = k.summary.is_view } else if is_view and not k.summary.is_view and not self.trivial(ty) {
+                self.error(
+                    k.span, say("this closure must return one of its parameters, not a new value"), say("use `fold` to build up a new value")
+                )
+            }
+        }
+        if info.owner is OfAbility(_) and not self.p.is_interface(info.env.module) {
+            for (k, p) in params.enumerate() { if p.convention == Edit and self.can_allocate(p.ty) { flows.push(Flow(Ambient, u32(k))) } }
+        }
+        // Taking a value over may mean keeping it.
+        var keepers = Vec[usize].new()
+        for (i, p) in params.enumerate() { if p.convention == Edit { keepers.push(i) } }
+        if keepers.is_empty() and has_self { keepers.push(0) }
+        for (i, p) in params.enumerate() {
+            for k in keepers {
+                let same = p.convention == Edit and params[k].declared == p.declared
+                if (p.convention == Move or same) and k != i { flows.push(Flow(Content(u32(i)), u32(k))) }
+            }
+        }
+        Summary(is_view, self.g.set_of(edit from), self.g.flow_set(edit flows), u32(args.len))
+    }
+
+    param_index(self, sigs: List, has_self: bool, name: Sym): usize? {
+        if has_self and self.text(name) == "self" { return Some(0) }
+        for (i, p) in self.p.param_sigs[sigs.indices()].enumerate() { if p.name == name { return Some(if has_self { i + 1 } else { i }) } }
+        None
+    }
+
+    unknown_summary(edit self, params: [ParamFact]): Summary {
+        let n = u32(params.len)
+        let s = unknown_call(edit self.g, n)
+        var flows = Vec[Flow].new()
+        for (k, p) in params.enumerate() {
+            if p.convention != Edit { continue }
+            let (k, holds) = (u32(k), self.can_view(p.ty))
+            if self.can_allocate(p.ty) { flows.push(Flow(Ambient, k)) }
+            for i in 0..=n {
+                let moved = i < n and params[usize(i)].convention == Move
+                if i == k or not holds and not moved { continue }
+                flows.push(Flow(Content(i), k))
+                if holds { flows.push(Flow(Storage(i), k)) }
+            }
+        }
+        Summary(s.is_view, s.from, self.g.flow_set(edit flows), n)
+    }
+
+    // A function that calls an unknown closure must expect that data of the
+    // closure ends up in its `edit` parameters. Here the closure is known,
+    // and perhaps it doesn't do that.
+    without_closures(edit self, s: Summary, args: [CallArg], params: [ParamFact]): Summary {
+        var s = s
+        for (n, a) in args.enumerate() {
+            let Some(k) = self.known(a.local) else { continue }
+            if self.g.gives_away(k.summary) { continue }
+            let from_it = (f: Flow) => when f.from { Storage(i) | Content(i) -> usize(i) == n, _ -> false }
+            for (to, p) in params.enumerate() {
+                if not self.g.summary_flows(s).any(f => usize(f.to) == to and from_it(f)) { continue }
+                var seen = Vec[Ty].new()
+                // Otherwise the closure itself may be what is stored.
+                if self.can_store_function(p.ty, edit seen) { continue }
+                var flows = Vec[Flow].new()
+                for f in self.g.summary_flows(s) { if usize(f.to) != to or not from_it(f) { flows.push(f) } }
+                s = Summary(s.is_view, s.from, self.g.flow_set(edit flows), s.params)
+            }
+        }
+        s
+    }
+
+    // ---- Calls ----
+
+    export call(edit self, e: ExprId, callee: ExprId, args: List): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        let args = Vec[Arg].from(self.ast().args[args.indices()])
+        let found = if self.facts_here().calls.get(e) is Some(c) { Some(c) } else { None }
+        let Some(fact) = found else {
+            for a in args { self.read(a.value) }
+            return self.constant(ty, span)
+        }
+        let params = Vec[ParamFact].from(self.facts_here().params[fact.params.indices()])
+        let slots = Vec[u32?].from(self.facts_here().slots[fact.args.indices()])
+        when fact.callee {
+            Builds -> { return self.construct(ty, span, fact, args, params, slots) }
+            Converts -> {
+                let v = self.own(args[0].value, self.ty(args[0].value), true)
+                let from = self.decl(v).ty
+                let v = self.operand(v)
+                return self.make(ty, [v], None, Convert(from, ty), span)
+            }
+            _ -> {}
+        }
+        let known: Summary? = if fact.callee is CallsFn(f) { self.known_summary(f) } else { None }
+        var waiting = Vec[Waiting?].new()
+        for _ in params { waiting.push(None) }
+        if fact.on_value {
+            var base = callee
+            when self.expr(callee).kind {
+                FieldOf(b, _, _) -> { base = b }
+                Index(b, _) -> { base = if self.expr(b).kind is FieldOf(of, _, _) { of } else { b } }
+                _ -> {}
+            }
+            waiting[0] = Some(self.argument(base, params[0].convention, params[0], self.gives_storage(known, 0), false))
+        }
+        // The function value itself comes after its arguments.
+        var function: Local? = None
+        var closure: KnownFn? = None
+        if fact.callee == CallsValue {
+            let v = self.value(callee, Look)
+            function = Some(v)
+            closure = self.known(v)
+        }
+        for (k, a) in args.enumerate() {
+            let Some(i) = slots[k] else {
+                self.read(a.value)
+                continue
+            }
+            waiting[usize(i)] = Some(self.argument(a.value, a.convention, params[usize(i)], self.gives_storage(known, i), true))
+        }
+        let of_view = if waiting.is_empty() { false } else {
+            when waiting[0] {
+                Some(Ready(l)) -> self.decl(l).seen.is_some()
+                Some(ToBorrow(s, _, _, _, _, _)) -> self.decl(s.local).seen.is_some() and not self.f.statics.contains(s.local)
+                None -> false
+            }
+        }
+        var passed = Vec[CallArg].new()
+        for i in 0..<waiting.len {
+            when waiting[i] {
+                None -> {
+                    let into = self.region_for(params[i].ty)
+                    var op: Op = Skip
+                    if fact.callee is CallsFn(f) {
+                        let own = if self.p.fns[f.at()].self_convention.is_some() { 1usize } else { 0 }
+                        op = DefaultOf(f, u32(i - own))
+                    }
+                    let l = self.make(params[i].ty, [], into, op, span)
+                    passed.push(given(l))
+                }
+                Some(Ready(l)) -> passed.push(given(l))
+                Some(ToBorrow(s, changes, ty, from, by_ref, span)) -> {
+                    let (l, loan) = self.borrow_how(s, changes, ty, Plainly(from), span)
+                    passed.push(CallArg(l, if by_ref { loan } else { None }, Some(s.local)))
+                }
+            }
+        }
+        let summary = when fact.callee {
+            CallsFn(f) -> if known is Some(s) { s } else { self.declared_summary(f, passed, params, of_view, ty, span) }
+            _ -> {
+                if function is Some(f) { passed.push(given(f)) }
+                if closure is Some(k) { k.summary } else { self.unknown_summary(params) }
+            }
+        }
+        let user = if fact.callee is CallsFn(f) { self.has_body(f) } else { false }
+        self.keep_arguments(passed, function, user, span)
+        let summary = self.without_closures(summary, passed, params)
+        let info = self.call_info(fact, ty)
+        let CallsFn(f) = fact.callee else { return self.finish_call(ty, passed, summary, false, info, span) }
+        let sig = self.p.fns[f.at()]
+        let declared = if self.results[f.at()] is Some((ret, _)) { ret } else { sig.ret else UnitTy }
+        let is_region_ptr = if self.p.kind(declared) is RegionPtr(_) { true } else { false }
+        let copies = self.trivial(ty) and not self.mentions_view(declared) and not is_region_ptr
+        let t = self.finish_call(ty, passed, summary, copies, info, span)
+        if not user and sig.projects and args.any(a => a.convention == Edit) { self.set_seen(t, Some(Changing)) }
+        t
+    }
+
+    gives_storage(self, s: Summary?, i: u32): bool = if s is Some(s) { self.g.summary_from(s).contains(Storage(i)) } else { false }
+
+    // A closure may store its arguments in variables it captured.
+    keep_arguments(edit self, args: [CallArg], function: Local?, user: bool, span: Span) {
+        var closures = Vec[(Local, KnownFn)].new()
+        for a in args { if self.known(a.local) is Some(k) { closures.push((a.local, k)) } }
+        for (l, k) in closures {
+            if user and function != Some(l) { self.promise(k) }
+            for x in Vec[Flow].from(self.g.summary_flows(k.summary)) {
+                let i = when x.from { Storage(i) | Content(i) -> i, _ -> { continue } }
+                if i >= k.summary.params or x.to < k.summary.params { continue }
+                // A closure of an outer function leads to its captures itself.
+                let at = x.to - k.summary.params
+                let to = if at < k.captures.count { self.g.locals[usize(k.captures.from + at)] } else { l }
+                var from = Vec[Local].new()
+                for a in args { if a.local != l { from.push(a.local) } }
+                self.flow_to(from, None, to, span)
+            }
+        }
+    }
+
+    export finish_call(edit self, ty: Ty, args: [CallArg], summary: Summary, copies: bool, info: u32, span: Span): Local {
+        let made = self.temp(ty, span)
+        let items = if self.p.kind(ty) is Adt(_, l) and self.is_generator(ty) { self.p.types_in(l)[0] } else { ty }
+        if summary.is_view and not self.trivial(items) { self.set_seen(made, Some(Shared)) }
+        let args = ast.append(edit self.g.args, args)
+        self.emit(Assign(whole(made), Call(args, summary, self.f.into, copies, info)), span)
+        if self.p.shallow(ty) == NeverTy { self.unreachable() }
+        made
+    }
+
+    argument(edit self, e: ExprId, written: Convention, p: ParamFact, storage: bool, needs_word: bool): Waiting {
+        let (ty, x) = (self.ty(e), self.expr(e))
+        let span = x.span
+        // `f(edit ys)` to a function that hands out parts of its arguments
+        if p.convention == Edit or p.convention == Out or p.convention == Read and written == Edit {
+            if self.is_slicing(e) {
+                let s = self.slice_place(e)
+                return ToBorrow(s, true, p.ty, p.ty, false, span)
+            }
+            let s = self.changed(e)
+            let (s, from) = self.adjust(s, ty, p.ty)
+            if self.p.kind(ty) is Slice(_) {
+                let s = self.g.step(s, Behind(Seen))
+                return ToBorrow(s, true, p.ty, from, false, span)
+            }
+            return ToBorrow(s, true, p.ty, from, not self.becomes_view(ty, p.ty), span)
+        }
+        if p.convention == Move {
+            // `users.get(a).unwrap()`: the optional value is a temporary, what
+            // it leads to may be a view.
+            let view_ok = not needs_word and (self.is_generator(p.ty) or self.p.in_option(p.ty).is_some())
+            let explicit = written == Move
+            return Ready(self.own_or_view_word(e, p.ty, needs_word and not explicit, view_ok, explicit))
+        }
+        if x.kind is Lambda(params, body) { return Ready(self.lambda(e, params, body, false)) }
+        if self.becomes_view(ty, p.ty) {
+            let s = self.inspect(e)
+            let (s, from) = self.through(s, ty)
+            return ToBorrow(s, false, p.ty, from, false, span)
+        }
+        let trivial = self.trivial(p.ty)
+        if self.place(e) is Some(s) {
+            let (s, from) = self.adjust(s, ty, p.ty)
+            if trivial and not storage { return Ready(self.copy_of(p.ty, s, from, span)) }
+            return ToBorrow(s, false, p.ty, from, true, span)
+        }
+        let v = self.value(e, Look)
+        if (self.decl(v).seen.is_some() or trivial and not storage) and not self.points(ty) { return Ready(v) }
+        let s = self.spot_of(v)
+        let (s, from) = self.adjust(s, ty, p.ty)
+        ToBorrow(s, false, p.ty, from, true, span)
+    }
+
+    points(edit self, t: Ty): bool = if self.p.kind(t) is RegionPtr(_) { true } else { self.p.is_known(t, OwnType).is_some() }
+
+    // Follows pointers if the parameter isn't one.
+    adjust(edit self, s: Spot, from: Ty, to: Ty): (Spot, Ty) =
+        if self.is_any_pointer(from) and not self.is_any_pointer(to) { self.through(s, from) } else { (s, from) }
+
+    is_any_pointer(edit self, t: Ty): bool = if self.p.kind(t) is RawPtr(_, _) { true } else { self.points(t) }
+
+    construct(edit self, ty: Ty, span: Span, fact: CallFact, args: [Arg], params: [ParamFact], slots: [u32?]): Local {
+        let id = if self.p.kind(ty) is Adt(id, _) { Some(id) } else { None }
+        let is_view = if id is Some(id) { self.p.type_decl(id).is_view } else { false }
+        let view_ok = is_view or self.p.in_option(ty).is_some()
+        var parts = Vec[Member].new()
+        for (k, a) in args.enumerate() {
+            let (want, declared) = if slots[k] is Some(i) { (params[usize(i)].ty, params[usize(i)].declared) } else { (ty, ty) }
+            let at = self.span(a.value)
+            let v = if self.expr(a.value).kind is Lambda(params, body) { self.lambda(a.value, params, body, true) } else {
+                self.own_or_view_word(a.value, want, a.convention != Move, view_ok, a.convention == Move)
+            }
+            let is_function = if self.p.kind(declared) is Function(_, _) { true } else { false }
+            if is_function and not view_ok { self.emit(MustOwn(v, InClosure), at) }
+            parts.push(Member(v, slots[k], want, at))
+        }
+        var pack: Pack = TuplePack
+        if id is Some(id) { pack = if fact.variant is Some(v) { VariantPack(id, v) } else { RecordPack(id) } }
+        self.assemble(ty, parts, None, pack, params.len, span)
+    }
+
+    own_or_view_word(edit self, e: ExprId, want: Ty, needs_word: bool, view_ok: bool, explicit: bool): Local {
+        if explicit and self.place(e) is Some(s) { return self.take(e, s, Own, true) }
+        self.own_or_view(e, want, needs_word, view_ok)
+    }
+}

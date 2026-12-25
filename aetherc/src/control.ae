@@ -1,0 +1,486 @@
+// Builds the graph of blocks, conditions and loops, and of everything that
+// has several ways through it.
+import aetherc.{ast, mir}
+import aetherc.ast.{Arm, BinaryOp, Code, ExprId, List, LoopMode, Name, PatternId, SelectArm, Span}
+import aetherc.build.{Builder, Join, Loop, Mode, OwnArm}
+import aetherc.exhaust.WildPat
+import aetherc.mir.{BlockId, CallInfo, How, Local, Operand, Rounds, Spot, Test, Viewed, whole}
+import aetherc.program.say
+import aetherc.types.{NeverTy, NoTy, Subst, Ty, UnitTy, UsizeTy}
+import aetherc.values.closing
+
+// What a pattern is compared with, and whether its parts may be moved out
+export type Matched { export spot: Spot, export owned: bool } can Trivial
+
+// What a loop goes through, and how each round gets its item
+type Items =
+    | Numbers(Local)
+    | Elements(Spot, Local)
+    | Generated(Local, bool)     // and whether the next item may overwrite the last one
+Items can Trivial
+
+Builder has {
+    // ---- Where branches meet ----
+
+    // Starts with branches. They are built between this and `finish_join`,
+    // which belongs to the last `join`.
+    export join(edit self, ty: Ty, span: Span): usize {
+        let into = self.temp(ty, span)
+        let end = self.block_id()
+        self.f.joins.push(Join(into, self.f.scopes.len - 1, end, Vec[OwnArm].new(), None, true))
+        self.f.joins.len - 1
+    }
+
+    // Ends a branch with its value.
+    export arm(edit self, v: Local, span: Span) {
+        let j = self.f.joins.len - 1
+        let depth = self.f.joins[j].depth + 1
+        self.arm_leaving(j, v, span, if self.f.scopes.len > depth { Some(depth) } else { None })
+    }
+
+    arm_leaving(edit self, j: usize, v: Local, span: Span, depth: usize?) {
+        let into = self.f.joins[j].into
+        let ty = self.decl(into).ty
+        let kept = self.declare_at(self.f.joins[j].depth, None, ty, Temp, false, span)
+        self.give(v, kept, span)
+        self.settle(kept)
+        let seen = self.decl(kept).seen
+        let empty = self.f.empty.contains(kept)
+        let from = self.operand(kept)
+        let at = self.assign(whole(into), [from], Use(ty, ty), span)
+        if seen.is_none() and not empty and not self.trivial(ty) { self.f.joins[j].own.push(OwnArm(self.f.cur, at, kept, span)) }
+        if self.f.joins[j].seen.is_none() { self.f.joins[j].seen = seen }
+        if not empty { self.f.joins[j].empty = false }
+        if depth is Some(d) { self.leave(d, span) }
+        self.goto(self.f.joins[j].end)
+        self.unreachable()
+    }
+
+    export finish_join(edit self): Local {
+        let Some(j) = self.f.joins.pop() else { panic("branches end that didn't start") }
+        if j.seen.is_some() {
+            // One of them is a view, so the others are looked at where they are.
+            self.set_seen(j.into, j.seen)
+            for a in j.own {
+                let loan = self.loan(whole(a.local), false, a.span)
+                let how: How = Plainly(self.decl(a.local).ty)
+                self.f.graph.blocks[usize(a.block)].stmts[a.stmt].kind = Assign(whole(j.into), Borrow(whole(a.local), false, loan, how))
+            }
+        }
+        if j.empty { self.f.empty.insert(j.into) }
+        self.f.cur = j.end
+        j.into
+    }
+
+    // ---- Conditions ----
+
+    branch(edit self, t: Test): (BlockId, BlockId) {
+        self.test(t)
+        let yes = self.block_id()
+        let no = self.block_id()
+        self.goto(yes)
+        self.goto(no)
+        (yes, no)
+    }
+
+    // The blocks for yes and no. Names that a condition binds belong to the
+    // current scope, and have values where it holds.
+    export condition(edit self, e: ExprId): (BlockId, BlockId) {
+        when self.expr(e).kind {
+            Binary(op, a, b) if op == And or op == Or -> {
+                let (yes, no) = self.condition(a)
+                self.f.cur = if op == And { yes } else { no }
+                let (yes2, no2) = self.condition(b)
+                let ends = if op == And { [no, no2] } else { [yes, yes2] }
+                let both = self.block_id()
+                for b in ends {
+                    self.f.cur = b
+                    self.goto(both)
+                }
+                if op == And { (yes2, both) } else { (both, no2) }
+            }
+            Unary(Not, a) -> {
+                let (yes, no) = self.condition(a)
+                (no, yes)
+            }
+            Is(value, pattern) -> {
+                let m = self.matched(value)
+                self.emit(Read(m.spot), self.span(value))
+                let test = self.matches(pattern, m, self.ty(value))
+                let (yes, no) = self.branch(test)
+                self.f.cur = yes
+                self.bind(pattern, m, false)
+                (self.f.cur, no)
+            }
+            _ -> {
+                let s = self.read(e)
+                self.branch(IsTrue(s))
+            }
+        }
+    }
+
+    matches(self, p: PatternId, m: Matched, ty: Ty): Test {
+        let span = self.ast().patterns[usize(p)].span
+        Matches(m.spot, if self.facts_here().pats.get(span) is Some(pat) { pat } else { WildPat }, ty)
+    }
+
+    export matched(edit self, e: ExprId): Matched {
+        if self.place(e) is Some(s) { return Matched(s, false) }
+        let v = self.value(e, Look)
+        let owned = self.decl(v).seen.is_none()
+        Matched(self.spot_of(v), owned)
+    }
+
+    export if_value(edit self, cond: ExprId, then: Code, otherwise: ExprId?, ty: Ty, mode: Mode, span: Span): Local {
+        self.join(ty, span)
+        self.push_scope(Plain)
+        let (yes, no) = self.condition(cond)
+        self.f.cur = yes
+        let v = self.block(then, mode, if otherwise.is_some() { Some(ty) } else { None })
+        self.arm(v, self.tail_span(then))
+        self.f.cur = no
+        self.pop_scope(span)
+        if otherwise is Some(other) {
+            let v = self.value_as(other, ty, mode)
+            self.arm(v, self.span(other))
+        } else {
+            let v = self.constant(UnitTy, span)
+            self.arm(v, span)
+        }
+        self.finish_join()
+    }
+
+    // The arms of `when` and `catch`; they end in the last `join`.
+    export arms(edit self, list: List, m: Matched, of: Ty, mode: Mode, ty: Ty) {
+        let arms = Vec[Arm].from(self.ast().arms[list.indices()])
+        self.emit(Read(m.spot), if arms.is_empty() { Span(0, 0) } else { arms[0].span })
+        for arm in arms {
+            let test: Test = if arm.pattern is Some(p) { self.matches(p, m, of) } else { Matches(m.spot, WildPat, of) }
+            let (this, next) = self.branch(test)
+            self.f.cur = this
+            self.push_scope(Plain)
+            let depth = self.f.scopes.len - 1
+            if arm.guard is Some(g) {
+                // The guard only looks, in case the next arm is needed.
+                if arm.pattern is Some(p) { self.bind(p, Matched(m.spot, false), false) }
+                let (yes, no) = self.condition(g)
+                self.f.cur = no
+                self.leave(depth, self.span(g))
+                self.goto(next)
+                self.f.cur = yes
+                self.push_scope(Plain)
+            }
+            if arm.pattern is Some(p) { self.bind(p, m, false) }
+            let v = self.value_as(arm.body, ty, mode)
+            self.arm(v, self.span(arm.body))
+            self.f.scopes.truncate(depth)
+            self.f.cur = next
+        }
+        // The patterns cover every value, so nothing comes here.
+        self.unreachable()
+    }
+
+    export select_value(edit self, list: List, ty: Ty, mode: Mode, span: Span): Local {
+        let j = self.join(ty, span)
+        let start = self.f.cur
+        self.test(NoSelect(span))
+        for arm in Vec[SelectArm].from(self.ast().select_arms[list.indices()]) {
+            self.f.cur = start
+            self.next_block()
+            self.push_scope(Plain)
+            let m = self.matched(arm.source)
+            self.bind(arm.pattern, m, false)
+            let v = self.value_as(arm.body, ty, mode)
+            self.arm_leaving(j, v, self.span(arm.body), Some(self.f.joins[j].depth + 1))
+            self.f.scopes.pop()
+        }
+        self.finish_join()
+    }
+
+    // ---- Statements ----
+
+    // Where the value of a block comes from
+    export tail_span(self, b: Code): Span {
+        if b.stmts.count > 0 and self.ast().stmts[usize(b.stmts.from + b.stmts.count - 1)] is ExprStmt(e) { return self.span(e) }
+        b.span
+    }
+
+    // Runs a block in its own scope. The result outlives that scope.
+    export block(edit self, b: Code, mode: Mode, want: Ty?): Local {
+        let made = self.temp(want else UnitTy, b.span)
+        self.push_scope(Plain)
+        var done = false
+        let result = if want is Some(t) and t != UnitTy { Some(t) } else { None }
+        for i in b.stmts.indices() {
+            when self.ast().stmts[i] {
+                LetStmt(is_mutable, pattern, _, init, otherwise, _) -> self.let_stmt(is_mutable, pattern, init, otherwise)
+                ConstStmt(c) -> self.local_const(self.ast().consts[usize(c)])
+                ExprStmt(e) -> if result is Some(t) and i + 1 == usize(b.stmts.from + b.stmts.count) {
+                    let v = self.value_as(e, t, mode)
+                    self.give(v, made, self.span(e))
+                    done = true
+                } else {
+                    // What nobody uses is freed right away.
+                    self.push_scope(Plain)
+                    self.value(e, Look)
+                    self.pop_scope(self.span(e))
+                }
+            }
+        }
+        if not done { self.assign(whole(made), [], Literal(UnitLit), b.span) }
+        self.pop_scope(closing(b))
+        made
+    }
+
+    local_const(edit self, d: ast.ConstDecl) {
+        let Some(init) = d.value else { return }
+        let v = self.value(init, Own)
+        let l = self.declare(Some(d.name.text), self.decl(v).ty, Variable, false, d.name.span)
+        self.give(v, l, self.span(init))
+        self.name_it(d.name.text, l)
+    }
+
+    let_stmt(edit self, is_mutable: bool, pattern: PatternId, init: ExprId, otherwise: Code?) {
+        let span = self.span(init)
+        if self.ast().patterns[usize(pattern)].kind is Bind(name, _) {
+            let ty = self.bound_type(name)
+            let v = self.value_as(init, ty, Bind)
+            if is_mutable and self.decl(v).seen.is_some() and not self.is_generator(ty) {
+                let text = if self.is_place(init) { self.text_of(init) } else { None }
+                let help: String = if text is Some(t) { "write `copy {t}`, or use `let` to only look at it" } else {
+                    say("write `copy` before the value, or use `let` to only look at it")
+                }
+                self.error(span, say("a `var` needs a value of its own, but this belongs to someone else"), move help)
+            }
+            let l = self.declare(Some(name.text), ty, Variable, is_mutable, name.span)
+            self.give(v, l, span)
+            if is_mutable { self.settle(l) } // it may be given another function
+            self.name_it(name.text, l)
+            return
+        }
+        let m = self.matched(init)
+        self.emit(Read(m.spot), span)
+        if otherwise is Some(b) {
+            let test = self.matches(pattern, m, self.ty(init))
+            let (yes, no) = self.branch(test)
+            self.f.cur = no
+            self.block(b, Own, None)
+            self.f.cur = yes
+        }
+        self.bind(pattern, m, false)
+        if is_mutable {
+            for n in self.names_of(pattern) { if self.f.find(n.text) is Some(l) { self.f.graph.locals[usize(l)].is_mutable = true } }
+        }
+    }
+
+    export assignment(edit self, op: BinaryOp?, place: ExprId, value: ExprId, span: Span) {
+        let (ty, at) = (self.ty(place), self.span(place))
+        if op is Some(op) {
+            let s = self.assigned(place)
+            self.must_be_writable(s, at)
+            let right = self.read(value)
+            self.emit(Read(s), at)
+            self.assign(s, [], Compound(op, right, ty, self.ty(value)), span)
+            return
+        }
+        let v = self.own(value, ty, false)
+        self.settle(v)
+        if self.expr(place).kind is TupleOf(parts) { return self.assign_parts(parts, whole(v), span) }
+        let s = self.assigned(place)
+        self.must_be_writable(s, at)
+        let from = self.operand(v)
+        if s.path.count == 0 { self.f.functions.remove(s.local) }
+        self.assign(s, [from], Use(self.decl(v).ty, ty), span)
+    }
+
+    // `(a, b) = (b, a)`: the new value is complete before the first part of
+    // it is stored.
+    assign_parts(edit self, parts: List, from: Spot, span: Span) {
+        for (i, part) in Vec[u32].from(self.ast().ids[parts.indices()]).enumerate() {
+            let from = self.g.step(from, FieldPart(u32(i)))
+            if self.expr(part).kind is TupleOf(inner) {
+                self.assign_parts(inner, from, span)
+                continue
+            }
+            let ty = self.ty(part)
+            let s = self.assigned(part)
+            self.must_be_writable(s, self.span(part))
+            if s.path.count == 0 { self.f.functions.remove(s.local) }
+            let value: Operand = if self.trivial(ty) { Copied(from) } else { Taken(from) }
+            self.assign(s, [value], Use(ty, ty), span)
+        }
+    }
+
+    assigned(edit self, e: ExprId): Spot {
+        let s = self.changed(e)
+        if self.is_global(e) { self.g.step(whole(s.local), Behind(Static)) } else { s }
+    }
+
+    // A place that is about to change
+    export changed(edit self, e: ExprId): Spot {
+        let outer = self.writing
+        self.writing = true
+        let s = self.inspect(e)
+        self.writing = outer
+        s
+    }
+
+    // ---- Loops ----
+
+    enter_loop(edit self, label: Name?, breaks: BlockId, continues: BlockId, join: usize?) {
+        let label = if label is Some(l) { Some(l.text) } else { None }
+        self.f.loops.push(Loop(label, self.f.scopes.len, breaks, continues, join))
+    }
+
+    export target(self, label: Name?): usize? {
+        let Some(name) = label else { return if self.f.loops.is_empty() { None } else { Some(self.f.loops.len - 1) } }
+        var i = self.f.loops.len
+        while i > 0 {
+            i -= 1
+            if self.f.loops[i].label == Some(name.text) { return Some(i) }
+        }
+        None
+    }
+
+    export while_loop(edit self, label: Name?, cond: ExprId, body: Code, span: Span) {
+        let end = self.block_id()
+        let head = self.next_block()
+        self.enter_loop(label, end, head, None)
+        self.push_scope(Plain)
+        let (yes, no) = self.condition(cond)
+        self.f.cur = yes
+        self.block(body, Own, None)
+        self.leave(self.f.scopes.len - 1, span)
+        self.goto(head)
+        self.f.cur = no
+        self.pop_scope(span)
+        self.goto(end)
+        self.f.loops.pop()
+        self.f.cur = end
+    }
+
+    export repeat_loop(edit self, label: Name?, body: Code, ty: Ty, span: Span): Local {
+        let j = self.join(ty, span)
+        let head = self.next_block()
+        self.enter_loop(label, self.f.joins[j].end, head, Some(j))
+        self.block(body, Own, None)
+        self.goto(head)
+        self.f.loops.pop()
+        self.finish_join()
+    }
+
+    export break_loop(edit self, label: Name?, value: ExprId?, span: Span): Local {
+        let Some(i) = self.target(label) else { return self.constant(NeverTy, span) }
+        let l = self.f.loops[i]
+        if value is Some(v) {
+            let v = self.value(v, Own)
+            if l.join is Some(j) { self.arm_leaving(j, v, span, Some(l.depth)) }
+        } else {
+            self.leave(l.depth, span)
+            self.goto(l.breaks)
+        }
+        self.unreachable()
+        self.constant(NeverTy, span)
+    }
+
+    items_of(edit self, changes: bool, iter: ExprId): Items {
+        let (ty, span) = (self.ty(iter), self.span(iter))
+        let each = if self.facts_here().each.get(iter) is Some(x) { Some(x) } else { None }
+        let s = self.inspect(iter)
+        let (s, inner) = self.through(s, ty)
+        if each is Some(x) {
+            let (t, loan) = self.borrow_how(s, changes, inner, Plainly(inner), span)
+            let args = [mir.CallArg(t, loan, if changes { Some(s.local) } else { None })]
+            var map = Subst.new()
+            for (p, t) in self.facts_here().type_args[x.types.indices()] { map.set(p, t) }
+            let result = self.p.types.subst(self.p.fns[x.f.at()].ret else NoTy, map)
+            let params = self.p.types.lists.add([inner])
+            let info = self.add_info(CallInfo(CallsFn(x.f), x.types, params, result, false))
+            let summary = if self.known_summary(x.f) is Some(s) { s } else { self.declared_summary(x.f, args, [], false, result, span) }
+            return Generated(self.finish_call(result, args, summary, false, info, span), false)
+        }
+        if self.p.element(inner).is_some() {
+            let s = if self.p.kind(inner) is Slice(_) { self.g.step(s, Behind(Seen)) } else { s }
+            let g = self.borrow(s, changes, inner, inner, span)
+            let index = self.temp(UsizeTy, span)
+            self.run(Start(index), span)
+            let s = self.spot_of(g)
+            return Elements(self.g.step(s, ElementPart(AtLocal(index))), index)
+        }
+        if self.is_generator(inner) {
+            let reuse = self.p.is_known(inner, StreamType).is_some()
+            let d = self.decl(s.local)
+            if d.kind == Temp and s.path.count == 0 { return Generated(s.local, reuse) }
+            // Also a generator of views
+            if self.is_owned(s) or s.path.count == 0 and d.seen.is_some() {
+                let owned = self.is_owned(s)
+                let g = self.make(inner, [Taken(s)], None, Use(inner, inner), span)
+                self.set_seen(g, if owned { d.seen } else { Some(Shared) })
+                return Generated(g, reuse)
+            }
+            return Generated(self.borrow(s, true, inner, inner, span), reuse)
+        }
+        self.emit(Read(s), span)
+        let state = self.temp(UsizeTy, span)
+        self.run(Count(state, s, inner), span)
+        Numbers(state)
+    }
+
+    export for_loop(edit self, label: Name?, changes: bool, pattern: PatternId, iter: ExprId, body: Code, mode: LoopMode) {
+        let (ty, span) = (self.ty(iter), self.span(iter))
+        let items = self.items_of(changes, iter)
+        let end = self.block_id()
+        let first_inner = u32(self.f.graph.locals.len)
+        let head = self.next_block()
+        // Asking for the next item happens before the loop can end.
+        var (item, elem) = (0u32, NoTy)
+        when items {
+            Generated(g, reuse) -> {
+                if self.p.kind(self.decl(g).ty) is Adt(_, args) and args.count > 0 { elem = self.p.types_in(args)[0] }
+                item = self.temp(elem, self.ast().patterns[usize(pattern)].span)
+                if reuse {
+                    // The next item may overwrite this one.
+                    let loan = self.loan(whole(g), true, span)
+                    self.emit(Assign(whole(item), Borrow(whole(g), true, loan, NextItem)), span)
+                } else { self.assign(whole(item), [Copied(whole(g))], NextOf(g), span) }
+                self.test(Has(item))
+            }
+            Elements(s, index) -> {
+                let sequence = self.g.start_of(s, usize(s.path.count - 1))
+                self.test(Element(sequence, index))
+            }
+            Numbers(_) -> {}
+        }
+        let start = self.next_block()
+        self.f.graph.blocks[usize(head)].next.push(end)
+        self.enter_loop(label, end, head, None)
+        self.push_scope(Plain)
+        let m = when items {
+            Numbers(state) -> {
+                let of = self.p.first_of(ty, RangeType) else UsizeTy
+                let t = self.make(of, [], None, Skip, span)
+                self.f.graph.blocks[usize(head)].test = Some(Number(state, t))
+                Matched(whole(t), true)
+            }
+            Elements(s, _) -> Matched(s, false)
+            Generated(g, _) -> {
+                let seen: Viewed? = if self.trivial(elem) { None } else { self.decl(g).seen }
+                self.set_seen(item, seen)
+                Matched(self.spot_of(item), seen.is_none())
+            }
+        }
+        self.bind(pattern, m, changes)
+        let inner = u32(self.f.graph.locals.len)
+        self.block(body, Own, None)
+        self.leave(self.f.scopes.len - 1, closing(body))
+        self.f.scopes.pop()
+        self.goto(head)
+        self.f.loops.pop()
+        if mode == Parallel {
+            var index = Vec[Local].new()
+            if items is Numbers(_) { for l in first_inner..<inner { index.push(l) } }
+            self.f.graph.rounds.push(Rounds(start, u32(self.f.graph.blocks.len), first_inner, move index))
+        }
+        self.f.cur = end
+    }
+}

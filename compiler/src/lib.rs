@@ -12,6 +12,7 @@ pub mod items;
 pub mod lexer;
 pub mod lower;
 pub mod mir;
+pub mod mir_text;
 pub mod names;
 pub mod native;
 pub mod natives;
@@ -46,21 +47,14 @@ pub fn analyze(sources: &[(String, &str)]) -> Analysis {
     with_stack(|| analyze_here(sources, None).0)
 }
 
-/// Like `analyze`, and also returns the control-flow graph of every
-/// function as text.
+/// Like `analyze`, and also returns the control-flow graphs of all functions
+/// and values as text.
 pub fn mir(sources: &[(String, &str)]) -> (Analysis, String) {
     with_stack(|| {
         let mut code = ownership::Code::default();
         let (analysis, program) = analyze_here(sources, Some(&mut code));
-        let mut out = String::new();
-        if let Some(p) = program {
-            let mut fns: Vec<_> = code.fns.iter().collect();
-            fns.sort_by_key(|(f, _)| **f);
-            for (f, body) in fns {
-                out += &format!("{}\n{}", p.func(*f).sig.name, body.dump());
-            }
-        }
-        (analysis, out)
+        let text = program.filter(|_| analysis.well_typed).map(|p| mir_text::dump(&p, &code));
+        (analysis, text.unwrap_or_default())
     })
 }
 

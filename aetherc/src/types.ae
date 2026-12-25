@@ -103,6 +103,12 @@ export type Lists[T] { all: Vec[T], known: Map[Vec[T], List] }
         l
     }
 
+    // The list with these items, if there is one
+    export find(self, items: [T]): List? {
+        if items.is_empty() { return Some(List(0, 0)) }
+        if self.known.get(Vec[T].from(items)) is Some(l) { Some(l) } else { None }
+    }
+
     export items(self, l: List): [T] from self = self.all[usize(l.from)..<usize(l.from + l.count)]
 }
 

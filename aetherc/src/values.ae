@@ -1,0 +1,546 @@
+// Builds the graph of expressions: each one leaves its value in a local.
+import aetherc.{ast, mir}
+import aetherc.ast.{Code, ExprId, List, Name, Span}
+import aetherc.build.{Builder, KnownFn, Mode}
+import aetherc.control.Matched
+import aetherc.mir.{CallInfo, Lit, Local, Op, Operand, Origin, Pack, Piece, Slot, Spot, Viewed, given, whole}
+import aetherc.names.Sym
+import aetherc.passing.unknown_call
+import aetherc.program.say
+import aetherc.types.{NeverTy, NoTy, Ty, UnitTy}
+
+// A part of a new value. Without a field, it is `..base`.
+export type Member { export value: Local, export field: u32?, export ty: Ty, export span: Span } can Trivial
+
+// What a whole value that is kept in the program is as text: with `_` in
+// it, it isn't a number for the library.
+export float_value(digits: str): f64 {
+    var text = String.new()
+    for c in digits.chars() { if c != '_' { text.push(c) } }
+    parse[f64](text) else 0.0
+}
+
+Builder has {
+    // Works out a value for a place with a certain type. Text and lists
+    // become views of themselves where a view is expected.
+    export value_as(edit self, e: ExprId, want: Ty, mode: Mode): Local {
+        let (found, span) = (self.ty(e), self.span(e))
+        let found_kind = self.p.kind(found)
+        let plain = if self.p.kind(want) is Fallible(t, _) {
+            if found_kind is Fallible(_, _) { want } else { t }
+        } else { want }
+        if self.becomes_view(found, plain) {
+            let s = self.inspect(e)
+            let (s, inner) = self.through(s, found)
+            let t = self.borrow(s, false, plain, inner, span)
+            self.set_seen(t, None) // a `str` is a value that points
+            return t
+        }
+        let points = if found_kind is RegionPtr(_) { true } else { self.p.is_known(found, OwnType).is_some() }
+        if points and not self.is_pointer(plain) and self.p.is_known(plain, OwnType).is_none() {
+            let s = self.inspect(e)
+            let (s, inner) = self.through(s, found)
+            if self.trivial(inner) { return self.make(plain, [Copied(s)], None, Use(inner, plain), span) }
+            return self.borrow(s, false, plain, inner, span)
+        }
+        self.value(e, mode)
+    }
+
+    export becomes_view(edit self, from: Ty, to: Ty): bool {
+        when self.p.kind(to) {
+            Str | Slice(_) -> {}
+            _ -> if self.p.is_known(to, FormatType).is_none() { return false }
+        }
+        let owner = if self.p.kind(from) is RegionPtr(t) { t } else { from }
+        if self.p.kind(owner) is Array(_, _) { return true }
+        self.p.is_text(owner) or self.p.is_known(owner, VecType).is_some() or self.p.is_known(owner, OwnType).is_some()
+    }
+
+    // For places that keep the value. A value that belongs to someone else
+    // is an error.
+    export own(edit self, e: ExprId, want: Ty, needs_word: bool): Local = self.own_or_view(e, want, needs_word, false)
+
+    export own_or_view(edit self, e: ExprId, want: Ty, needs_word: bool, view_ok: bool): Local {
+        let v = self.value_as(e, want, Own)
+        let d = self.decl(v)
+        if d.seen.is_some() {
+            if not view_ok { self.not_owned(e) }
+        } else if needs_word and self.is_place(e) and not self.trivial(d.ty) {
+            let what = self.text_of(e) else "x"
+            self.error(self.span(e), "this takes over `{what}`", "write `move {what}`, or `copy {what}` to keep it")
+        }
+        v
+    }
+
+    export not_owned(edit self, e: ExprId) {
+        let text = if self.is_place(e) { self.text_of(e) } else { None }
+        let help: String = if text is Some(t) { "write `copy {t}` to take a copy" } else { say("write `copy` before it to take a copy") }
+        self.error(self.span(e), say("this value belongs to someone else, so it can't be kept here"), move help)
+    }
+
+    export literal(edit self, ty: Ty, l: Lit, span: Span): Local = self.make(ty, [], None, Literal(l), span)
+
+    export value(edit self, e: ExprId, mode: Mode): Local {
+        when self.expr(e).kind { Named(_) | FieldOf(_, _, _) | Index(_, _) | Unary(Deref, _) -> { return self.value_here(e, mode) }, _ -> {} }
+        // What is inside of a place that is about to change is only read.
+        let outer = self.writing
+        self.writing = false
+        let v = self.value_here(e, mode)
+        self.writing = outer
+        v
+    }
+
+    value_here(edit self, e: ExprId, mode: Mode): Local {
+        let (ty, x) = (self.ty(e), self.expr(e))
+        let span = x.span
+        if self.duration(e) is Some(unit) and x.kind is FieldOf(base, _, _) {
+            let count = self.read(base)
+            return self.make(ty, [], None, Duration(count, unit), span)
+        }
+        when x.kind {
+            Named(_) | FieldOf(_, _, _) | Index(_, _) | Unary(Deref, _) -> self.named_value(e, mode)
+            BadExpr -> self.constant(ty, span)
+            Int(n, _) -> {
+                self.g.numbers.push(self.ast().ints[usize(n)])
+                self.literal(ty, IntLit(u32(self.g.numbers.len - 1)), span)
+            }
+            Float(digits, _) -> {
+                let f = float_value(self.text(digits))
+                self.literal(ty, FloatLit(f), span)
+            }
+            Char(c) -> self.literal(ty, CharLit(c), span)
+            Byte(b) -> {
+                self.g.numbers.push(u128(b))
+                self.literal(ty, IntLit(u32(self.g.numbers.len - 1)), span)
+            }
+            Bool(b) -> self.literal(ty, BoolLit(b), span)
+            Null -> self.literal(ty, NullLit, span)
+            Str(s) -> self.literal(ty, StrLit(s), span)
+            ByteStr(s) -> self.literal(ty, BytesLit(s), span)
+            Interpolated(parts) -> self.interpolated(ty, parts, span)
+            Copy(a) -> {
+                let s = self.inspect(a)
+                let (s, _) = self.through(s, self.ty(a))
+                self.emit(Read(s), self.span(a))
+                let into = self.region_for(ty)
+                self.make(ty, [Copied(s)], into, CopyOf(ty), span)
+            }
+            Move(a) -> {
+                if self.place(a) is Some(s) { return self.take(a, s, Own, true) }
+                let v = self.value(a, mode)
+                if self.decl(v).seen.is_some() { self.not_owned(a) }
+                v
+            }
+            At(a, path) -> {
+                let into = self.named_region(self.ast().names[usize(path.from)])
+                let outer = self.f.into
+                self.f.into = into
+                let v = self.value(a, mode)
+                self.f.into = outer
+                v
+            }
+            Unary(Alloc, a) -> {
+                let v = self.own(a, self.ty(a), true)
+                let v = self.operand(v)
+                self.make(ty, [v], Some(self.f.into), Allocate, span)
+            }
+            Unary(Not, _) | Binary(And | Or, _, _) | Is(_, _) -> self.truth(e, ty, span)
+            Unary(op, a) -> {
+                if op == Neg and self.expr(a).kind is Int(n, _) {
+                    self.g.numbers.push(self.ast().ints[usize(n)])
+                    return self.literal(ty, NegLit(u32(self.g.numbers.len - 1)), span)
+                }
+                let s = self.read(a)
+                self.make(ty, [], None, UnaryOf(op, s, ty), span)
+            }
+            Binary(op, a, b) -> {
+                let left = self.looked_at(a)
+                let right = self.looked_at(b)
+                let into = self.region_for(ty)
+                self.make(ty, [left, right], into, BinaryOf(op, self.ty(a), self.ty(b), ty), span)
+            }
+            Range(start, end, inclusive) -> {
+                let start = if start is Some(x) { Some(self.read(x)) } else { None }
+                let end = if end is Some(x) { Some(self.read(x)) } else { None }
+                self.make(ty, [], None, RangeOf(start, end, inclusive), span)
+            }
+            Try(a) -> self.try_value(a, ty, mode, span)
+            Fail(a) -> {
+                let v = self.own(a, self.ty(a), false)
+                self.fail_with(a, v, span)
+                self.cancel_scopes(span)
+                self.leave(0, span)
+                self.returns()
+                self.unreachable()
+                self.constant(NeverTy, span)
+            }
+            Else(a, b) -> self.else_value(a, b, ty, mode, span)
+            Catch(a, handler) -> self.catch_value(a, handler, ty, mode, span)
+            Pipe(a, b) -> self.pipe(a, b, ty, span)
+            If(cond, then, otherwise) -> self.if_value(cond, then, otherwise, ty, mode, span)
+            When(value, arms) -> {
+                let m = self.matched(value)
+                self.join(ty, span)
+                self.arms(arms, m, self.ty(value), mode, ty)
+                self.finish_join()
+            }
+            For(label, changes, pattern, iter, body, loop_mode) -> {
+                self.for_loop(label, changes, pattern, iter, body, loop_mode)
+                self.constant(ty, span)
+            }
+            While(label, cond, body) -> {
+                self.while_loop(label, cond, body, span)
+                self.constant(ty, span)
+            }
+            Repeat(label, body) -> self.repeat_loop(label, body, ty, span)
+            Break(label, value) -> self.break_loop(label, value, span)
+            Continue(label) -> {
+                let Some(i) = self.target(label) else { return self.constant(NeverTy, span) }
+                let l = self.f.loops[i]
+                self.leave(l.depth, span)
+                self.goto(l.continues)
+                self.unreachable()
+                self.constant(NeverTy, span)
+            }
+            Return(value) -> {
+                if value is Some(v) {
+                    let l = self.value_as(v, self.f.result, Own)
+                    self.set_return(l, self.span(v))
+                }
+                self.leave(0, span)
+                self.returns()
+                self.unreachable()
+                self.constant(NeverTy, span)
+            }
+            Yield(value) -> self.yield_value(value, span)
+            Scope(b) -> {
+                let made = self.temp(ty, span)
+                let tasks = self.temp(UnitTy, span)
+                self.f.graph.locals[usize(tasks)].kind = Tasks
+                self.assign(whole(tasks), [], PackOf(ListPack, ast.Empty, 0), span)
+                self.push_scope(EndTasks(tasks))
+                self.name_it(self.tasks_name, tasks)
+                let v = self.block(b, mode, Some(ty))
+                self.give(v, made, self.tail_span(b))
+                self.pop_scope(closing(b))
+                made
+            }
+            Block(b) | Trust(b) -> self.block(b, mode, Some(ty))
+            Region(name, backing, body) -> self.region_value(name, backing, body, ty, mode, span)
+            Comptime(a) -> self.value(a, mode)
+            // One that is returned or stored takes over what it uses.
+            Lambda(params, body) -> self.lambda(e, params, body, mode == Own)
+            Spawn(a) -> self.spawn_task(e, a)
+            Select(arms) -> self.select_value(arms, ty, mode, span)
+            TupleOf(parts) -> self.tuple(parts, ty, mode, span)
+            ArrayOf(items) -> self.list_value(items, ty, span)
+            ArrayRepeat(value, _) -> {
+                let elem = self.p.element(ty) else NoTy
+                let v = self.own(value, elem, false)
+                let v = self.operand(v)
+                self.make(ty, [v], None, Repeated(ty), span)
+            }
+            Assign(op, place, value) -> {
+                self.assignment(op, place, value, span)
+                self.constant(UnitTy, span)
+            }
+            Call(callee, args) -> self.call(e, callee, args)
+        }
+    }
+
+    // Where a value allocates, if its type can own memory
+    export region_for(edit self, ty: Ty): Origin? = if self.can_allocate(ty) { Some(self.f.into) } else { None }
+
+    // An operand that is only looked at: a copy of a trivial value, or a view
+    looked_at(edit self, e: ExprId): Operand {
+        let s = self.inspect(e)
+        let (ty, span) = (self.ty(e), self.span(e))
+        let t = if self.trivial(ty) { self.make(ty, [Copied(s)], None, Use(ty, ty), span) } else { self.borrow(s, false, ty, ty, span) }
+        Copied(whole(t))
+    }
+
+    named_value(edit self, e: ExprId, mode: Mode): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        if self.is_global(e) { return self.global(e) }
+        if self.is_slicing(e) {
+            let s = self.slice_place(e)
+            let t = self.borrow(s, false, ty, ty, span)
+            self.set_seen(t, None)
+            return t
+        }
+        if self.expr(e).kind is FieldOf(base, name, true) {
+            let s = self.inspect(base)
+            let of = self.ty(base)
+            let of = self.p.in_option(of) else of
+            let step = self.field_step(of, name.text) else LenPart
+            if self.trivial(ty) { return self.make(ty, [Copied(s)], None, OptPart(step), span) }
+            let (t, _) = self.borrow_how(s, false, ty, ThroughOption(step), span)
+            return t
+        }
+        if self.place(e) is Some(s) { self.take(e, s, mode, false) } else { self.constant(ty, span) }
+    }
+
+    interpolated(edit self, ty: Ty, parts: List, span: Span): Local {
+        var from = Vec[Operand].new()
+        var pieces = Vec[Piece].new()
+        for i in parts.indices() {
+            when self.ast().parts[i] {
+                Text(t) -> pieces.push(Text(t))
+                Shown(v, format) -> {
+                    let value = self.looked_at(v)
+                    pieces.push(Value(self.ty(v), format))
+                    from.push(value)
+                }
+            }
+        }
+        let into = if self.p.is_known(ty, StringType).is_some() { Some(self.f.into) } else { None }
+        let pieces = ast.append(edit self.g.pieces, pieces)
+        self.make(ty, from, into, FormatOf(pieces), span)
+    }
+
+    // `not`, `and`, `or` and `is`, where the value itself is asked for
+    truth(edit self, e: ExprId, ty: Ty, span: Span): Local {
+        let made = self.temp(ty, span)
+        self.push_scope(Plain)
+        let (yes, no) = self.condition(e)
+        let end = self.block_id()
+        for (b, value) in [(yes, true), (no, false)] {
+            self.f.cur = b
+            self.run(Set(made, value), span)
+            self.leave(self.f.scopes.len - 1, span)
+            self.goto(end)
+        }
+        self.f.scopes.pop()
+        self.f.cur = end
+        self.assign(whole(made), [], Skip, span)
+        made
+    }
+
+    try_value(edit self, a: ExprId, ty: Ty, mode: Mode, span: Span): Local {
+        let v = self.value(a, mode)
+        let ok = self.block_id()
+        let failed = self.block_id()
+        self.goto(failed)
+        self.goto(ok)
+        self.test(Failed(v, false))
+        self.f.cur = failed
+        self.fail_with(a, v, span)
+        self.cancel_scopes(span)
+        self.leave(0, span)
+        self.f.graph.blocks[usize(failed)].returns = true
+        self.f.cur = ok
+        self.payload(v, false, ty, span)
+    }
+
+    else_value(edit self, a: ExprId, b: ExprId, ty: Ty, mode: Mode, span: Span): Local {
+        let v = self.value(a, mode)
+        let other = self.block_id()
+        self.goto(other)
+        let option = self.p.in_option(self.ty(a)).is_some()
+        self.test(Failed(v, option))
+        self.next_block()
+        self.join(ty, span)
+        let v = self.payload(v, option, ty, span)
+        self.arm(v, self.span(a))
+        self.f.cur = other
+        let v = self.value_as(b, ty, mode)
+        self.arm(v, self.span(b))
+        self.finish_join()
+    }
+
+    catch_value(edit self, a: ExprId, handler: ast.Handler, ty: Ty, mode: Mode, span: Span): Local {
+        let v = self.value(a, mode)
+        let failed = self.block_id()
+        self.goto(failed)
+        self.test(Failed(v, false))
+        self.next_block()
+        self.join(ty, span)
+        let ok = self.payload(v, false, ty, span)
+        self.arm(ok, self.span(a))
+        self.f.cur = failed
+        when handler {
+            ByCode(b) -> {
+                let v = self.block(b, mode, Some(ty))
+                self.arm(v, b.span)
+            }
+            ByArms(arms) -> {
+                let owned = self.decl(v).seen.is_none()
+                let s = self.spot_of(v)
+                let error = if self.p.kind(self.ty(a)) is Fallible(_, e) { e } else { NoTy }
+                self.arms(arms, Matched(s, owned), error, mode, ty)
+            }
+        }
+        self.finish_join()
+    }
+
+    pipe(edit self, a: ExprId, b: ExprId, ty: Ty, span: Span): Local {
+        let x = self.value(a, Look)
+        let f = self.value(b, Look)
+        let summary = if self.known(f) is Some(k) { k.summary } else { unknown_call(edit self.g, 1) }
+        let params = self.p.types.lists.add([self.ty(a)])
+        let info = self.add_info(CallInfo(CallsValue, ast.Empty, params, ty, false))
+        self.finish_call(ty, [given(x), given(f)], summary, false, info, span)
+    }
+
+    yield_value(edit self, value: ExprId?, span: Span): Local {
+        var place: Spot? = None
+        if value is Some(v) {
+            if self.f.graph.is_subscript { place = Some(self.inspect(v)) }
+            let v = self.value(v, Look)
+            let result = self.f.result
+            if self.p.kind(result) is Adt(_, args) and self.is_generator(result) { self.f.result = self.p.types_in(args)[0] }
+            self.set_return(v, span)
+            self.f.result = result
+        }
+        self.run(YieldIt(place), span)
+        self.constant(UnitTy, span)
+    }
+
+    region_value(edit self, name: Name, backing: ExprId?, body: Code, ty: Ty, mode: Mode, span: Span): Local {
+        let made = self.temp(ty, span)
+        let object: Local? = if backing is Some(b) { Some(self.own(b, self.ty(b), true)) } else { None }
+        let id = u32(self.regions.len)
+        self.regions.push(name.text)
+        self.push_scope(EndRegion(id))
+        let key = self.region_name(name.text)
+        self.name_it(key, id)
+        self.run(EnterRegion(id, object), span)
+        let outer = self.f.into
+        self.f.into = InRegion(id)
+        let v = self.block(body, mode, Some(ty))
+        self.f.into = outer
+        self.give(v, made, self.tail_span(body))
+        self.pop_scope(closing(body))
+        if object is Some(o) and backing is Some(b) { self.emit(Read(whole(o)), self.span(b)) }
+        made
+    }
+
+    // Regions are in the scopes like variables, but with a name that no
+    // variable can have.
+    region_name(edit self, name: Sym): Sym {
+        let text: String = "region {self.text(name)}"
+        self.p.names.add(text)
+    }
+
+    named_region(edit self, name: Name): Origin {
+        if self.text(name.text) == "heap" { return Heap }
+        let key = self.region_name(name.text)
+        if self.f.find(key) is Some(id) { return InRegion(id) }
+        var i = self.outer.len
+        while i > 0 {
+            i -= 1
+            if self.outer[i].find(key) is Some(id) { return InRegion(id) }
+        }
+        // A `Region` object: the value is a view of it.
+        let Some(l) = self.variable(name.text) else { return Ambient }
+        let s = self.spot_of(l)
+        self.f.graph.loans.push(mir.Loan(s, false, name.span, true))
+        Lent(u32(self.f.graph.loans.len - 1))
+    }
+
+    tuple(edit self, parts: List, ty: Ty, mode: Mode, span: Span): Local {
+        let ids = Vec[u32].from(self.ast().ids[parts.indices()])
+        let types = if self.p.kind(ty) is Tuple(l) { Vec[Ty].from(self.p.types_in(l)) } else { Vec[Ty].filled(NoTy, len: ids.len) }
+        var values = Vec[Member].new()
+        for i in 0..<ids.len.min(types.len) {
+            let v = self.value_as(ids[i], types[i], if mode == Look { Look } else { Own })
+            values.push(Member(v, Some(u32(i)), types[i], self.span(ids[i])))
+        }
+        self.assemble(ty, values, None, TuplePack, ids.len, span)
+    }
+
+    list_value(edit self, items: List, ty: Ty, span: Span): Local {
+        let ids = Vec[u32].from(self.ast().ids[items.indices()])
+        let elem = self.p.element(ty) else NoTy
+        let on_heap = self.p.is_known(ty, VecType).is_some()
+        var values = Vec[Member].new()
+        for (n, i) in ids.enumerate() {
+            let v = self.own_or_view(i, elem, false, not on_heap)
+            values.push(Member(v, Some(u32(n)), elem, self.span(i)))
+        }
+        self.assemble(ty, values, if on_heap { Some(self.f.into) } else { None }, ListPack, ids.len, span)
+    }
+
+    // Puts parts together. If one of them is a view, so is the result; then
+    // parts of its own stay where they are and are looked at too.
+    export assemble(edit self, ty: Ty, parts: [Member], into: Origin?, pack: Pack, count: usize, span: Span): Local {
+        var seen: Viewed? = None
+        var slots = Vec[Slot].new()
+        for p in parts {
+            self.settle(p.value)
+            let d = self.decl(p.value)
+            if seen.is_none() { seen = d.seen }
+            slots.push(Slot(p.field, d.ty, p.ty))
+        }
+        var from = Vec[Operand].new()
+        for p in parts {
+            let d = self.decl(p.value)
+            if seen.is_some() and d.seen.is_none() and not self.f.empty.contains(p.value) and not self.trivial(d.ty) {
+                let t = self.borrow(whole(p.value), false, d.ty, d.ty, p.span)
+                from.push(Copied(whole(t)))
+            } else {
+                let o = self.operand(p.value)
+                from.push(o)
+            }
+        }
+        let slots = ast.append(edit self.g.slots, slots)
+        let made = self.make(ty, from, into, PackOf(pack, slots, u32(count)), span)
+        self.set_seen(made, seen)
+        made
+    }
+
+    // The value inside an optional or fallible one
+    export payload(edit self, v: Local, option: bool, ty: Ty, span: Span): Local {
+        let from = self.operand(v)
+        let made = self.make(ty, [from], None, Payload(option), span)
+        if not self.trivial(ty) { self.set_seen(made, self.decl(v).seen) }
+        made
+    }
+
+    global(edit self, e: ExprId): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        let op: Op = if self.facts_here().resolved.get(e) is Some(g) { GlobalOf(g) } else { Literal(UnitLit) }
+        let t = self.make(ty, [], None, op, span)
+        let f = if self.facts_here().functions.get(e) is Some(f) { Some(f) } else { None }
+        if f is Some(f) {
+            let params = if self.p.kind(ty) is Function(l, _) { l.count } else { 0 }
+            let summary = if self.known_summary(f) is Some(s) { s } else { unknown_call(edit self.g, params) }
+            self.f.functions.insert(t, KnownFn(summary, ast.Empty, false, span))
+        } else if self.facts_here().statics[usize(e)] {
+            if self.writing {
+                self.set_seen(t, Some(Changing))
+                self.f.statics.insert(t)
+            } else if not self.trivial(ty) { self.set_seen(t, Some(Shared)) }
+        } else { self.f.empty.insert(t) }
+        t
+    }
+
+    // An array that never changes. It isn't copied to look at one element.
+    export is_table(self, e: ExprId): bool {
+        let Some(ConstUse(c, _)) = self.facts_here().resolved.get(e) else { return false }
+        let is_array = if self.p.kind(self.ty(e)) is Array(_, _) { true } else { false }
+        self.is_global(e) and is_array and not self.p.const_decl(c).is_mutable
+    }
+
+    // An error that can hold views leaves the function like a result does.
+    fail_with(edit self, e: ExprId, v: Local, span: Span) {
+        let ty = self.ty(e)
+        let error = if self.p.kind(ty) is Fallible(_, error) { error } else { ty }
+        self.run(FailWith(v, error, self.f.fails), span)
+        if self.can_view(error) { self.assign(whole(mir.Result), [Copied(whole(v))], Skip, span) }
+    }
+
+    export set_return(edit self, v: Local, span: Span) {
+        let result = self.f.result
+        if result == UnitTy { return }
+        self.settle(v)
+        let d = self.decl(v)
+        if d.seen.is_some() and not self.trivial(d.ty) { self.f.returns_view = true }
+        let from = self.operand(v)
+        self.assign(whole(mir.Result), [from], Use(d.ty, result), span)
+        self.f.returns.push((v, span))
+    }
+}
+
+// The end of a block
+export closing(b: Code): Span = Span(b.span.end.saturating_sub(1), b.span.end)

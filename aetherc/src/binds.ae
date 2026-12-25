@@ -1,0 +1,115 @@
+// Builds how the names of a pattern get their values.
+import aetherc.ast
+import aetherc.ast.{Name, PatternId}
+import aetherc.build.Builder
+import aetherc.control.Matched
+import aetherc.facts.Part
+import aetherc.mir.whole
+import aetherc.types.{NoTy, Ty}
+
+Builder has {
+    export bound_type(self, name: Name): Ty = if self.facts_here().bindings.get(name.span) is Some(b) { b.ty } else { NoTy }
+
+    // The names in a pattern
+    export names_of(self, p: PatternId): Vec[Name] {
+        var names = Vec[Name].new()
+        self.add_names(p, edit names)
+        names
+    }
+
+    add_names(self, p: PatternId, edit to: Vec[Name]) {
+        when self.ast().patterns[usize(p)].kind {
+            Bind(name, _) -> to.push(name)
+            As(inner, name) -> {
+                to.push(name)
+                self.add_names(inner, edit to)
+            }
+            Case(_, Some(args)) | Parts(args) | Items(args) -> for a in self.ast().pat_args[args.indices()] {
+                when a {
+                    One(_, q) -> self.add_names(q, edit to)
+                    Rest(Some(name), _) -> to.push(name)
+                    Rest(None, _) -> {}
+                }
+            }
+            // Every alternative binds the same names.
+            Either(options) -> self.add_names(self.ast().ids[usize(options.from)], edit to)
+            _ -> {}
+        }
+    }
+
+    // Gives the names of a pattern their values.
+    export bind(edit self, p: PatternId, m: Matched, changes: bool) {
+        for name in self.names_of(p) {
+            let known = self.f.scopes[self.f.scopes.len - 1].names.any(n => n.0 == name.text and self.decl(n.1).span == name.span)
+            if known { continue }
+            let l = self.declare(Some(name.text), self.bound_type(name), Variable, false, name.span)
+            self.name_it(name.text, l)
+        }
+        self.bind_values(p, m, changes)
+    }
+
+    bind_values(edit self, id: PatternId, m: Matched, changes: bool) {
+        let p = self.ast().patterns[usize(id)]
+        when p.kind {
+            Bind(name, own) -> self.bind_name(name, m, changes or own)
+            As(inner, name) -> {
+                self.bind_name(name, m, changes)
+                self.bind_values(inner, m, changes)
+            }
+            Case(_, Some(args)) | Parts(args) | Items(args) -> for i in args.indices() {
+                when self.ast().pat_args[i] {
+                    One(_, q) -> self.bind_values(q, m, changes)
+                    Rest(Some(name), _) -> self.bind_name(name, m, changes)
+                    Rest(None, _) -> {}
+                }
+            }
+            Either(options) -> {
+                if self.names_of(id).is_empty() { return }
+                let end = self.block_id()
+                let start = self.f.cur
+                let choice = if self.facts_here().choices.get(p.span) is Some(c) { Some(c) } else { None }
+                if choice is Some(c) {
+                    let path = Vec[Part].from(self.facts_here().path[c.path.indices()])
+                    let s = self.g.steps(m.spot, path)
+                    self.test(Choice(s, c.pats, c.ty))
+                }
+                for i in options.indices() {
+                    self.f.cur = start
+                    self.next_block()
+                    self.bind_values(self.ast().ids[i], m, changes)
+                    self.goto(end)
+                }
+                self.f.cur = end
+            }
+            _ -> {}
+        }
+    }
+
+    bind_name(edit self, name: Name, m: Matched, changes: bool) {
+        let found = if self.facts_here().bindings.get(name.span) is Some(b) { Some(b) } else { None }
+        let Some(b) = found else { return }
+        let Some(l) = self.f.find(name.text) else { return }
+        let path = Vec[Part].from(self.facts_here().path[b.path.indices()])
+        let s = self.g.steps(m.spot, path)
+        let span = name.span
+        let rest = when self.g.path(s).last() { Some(ElementPart(AllBut(_, _))) -> true, _ -> false }
+        if not changes and not rest {
+            if self.trivial(b.ty) {
+                self.assign(whole(l), [Copied(s)], Use(b.ty, b.ty), span)
+                return
+            }
+            if m.owned and not b.in_drop and not self.g.through_pointer(s) and not self.g.is_indexed(s) {
+                self.assign(whole(l), [Taken(s)], Use(b.ty, b.ty), span)
+                return
+            }
+        }
+        let loan = self.loan(s, changes, span)
+        if changes or rest {
+            self.f.graph.locals[usize(l)].seen = if changes and not rest { Some(Changing) } else { None }
+            self.f.graph.locals[usize(l)].is_mutable = changes
+            self.f.graph.locals[usize(l)].writes = changes
+            if changes { self.must_be_writable(s, span) }
+        } else { self.set_seen(l, Some(Shared)) }
+        self.emit(Assign(whole(l), Borrow(s, changes, loan, Plainly(b.ty))), span)
+    }
+}

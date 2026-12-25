@@ -1,0 +1,407 @@
+// Prints graphs with everything that is in them, in the same way as the
+// compiler in Rust prints them, so that the two can be compared.
+import aetherc.ast.{List, Span}
+import aetherc.exhaust.Pat
+import aetherc.facts.{Facts, Global, Part}
+import aetherc.mir.{Closure, Graph, Graphs, Local, Op, Origin, Run, Rvalue, Spot, Stmt, Summary, Test}
+import aetherc.ownership.Code
+import aetherc.program.Program
+
+export show(p: Program, facts: [Facts], code: Code): String {
+    var to = String.new()
+    // Functions come first, and then constants, fields and parameters.
+    for (place, graph) in code.bodies {
+        when place {
+            OfFn(f) -> to.write_fmt("fn {f.n} {p.text(p.fns[f.at()].name)}\n")
+            OfConst(c) -> to.write_fmt("const {c.n}\n")
+            OfField(t, i) -> to.write_fmt("field {t.n}.{i}\n")
+            OfParam(f, i) -> to.write_fmt("param {f.n}.{i}\n")
+        }
+        code.g.put_graph(p, facts[graph.module.at()], graph, 1, edit to)
+    }
+    to
+}
+
+put_part(part: Part, edit to: String) {
+    when part {
+        FieldPart(i) -> to.write_fmt(".{i}")
+        LenPart -> to.push_str(".len")
+        VariantPart(v, i) -> to.write_fmt(".{v}#{i}")
+        MemberPart(i) -> to.write_fmt(".error{i}")
+        ElementPart(AtNumber(n)) -> to.write_fmt("[{n}]")
+        ElementPart(AtVar(l)) -> to.write_fmt("[_{l}]")
+        ElementPart(AtLocal(l)) -> to.write_fmt("[_{l}?]")
+        ElementPart(FromEnd(n)) -> to.write_fmt("[-{n}]")
+        ElementPart(AllBut(a, b)) -> to.write_fmt("[{a}..-{b}]")
+        Behind(Owned) -> to.push_str(".own")
+        Behind(Seen) -> to.push_str(".view")
+        Behind(Raw) -> to.push_str(".raw")
+        Behind(Static) -> to.push_str(".static")
+    }
+}
+
+put_origin(o: Origin, edit to: String) {
+    when o {
+        Lent(n) -> to.write_fmt("loan {n}")
+        Storage(n) -> to.write_fmt("storage {n}")
+        Content(n) -> to.write_fmt("content {n}")
+        InRegion(n) -> to.write_fmt("region {n}")
+        Ambient -> to.push_str("ambient")
+        Heap -> to.push_str("heap")
+    }
+}
+
+put_span(s: Span, edit to: String) { to.write_fmt(" @{s.start}..{s.end}\n") }
+
+yes(on: bool, text: str): str from text = if on { text } else { "" }
+
+pad(depth: usize): String = "  ".repeat(depth)
+
+Graphs has {
+    spot(self, s: Spot): String {
+        var text: String = "_{s.local}"
+        for part in self.path(s) { put_part(part, edit text) }
+        text
+    }
+
+    maybe(self, s: Spot?): String = if s is Some(s) { self.spot(s) } else { String.new() }
+
+    put_summary(self, s: Summary, edit to: String) {
+        to.write_fmt("{yes(s.is_view, "view ")}[{s.params}; ")
+        for (i, o) in self.summary_from(s).enumerate() {
+            if i > 0 { to.push_str(", ") }
+            put_origin(o, edit to)
+        }
+        to.push_str("; ")
+        for (i, f) in self.summary_flows(s).enumerate() {
+            if i > 0 { to.push_str(", ") }
+            put_origin(f.from, edit to)
+            to.write_fmt(" to {f.to}")
+        }
+        to.push(']')
+    }
+
+    put_graph(self, p: Program, facts: Facts, b: Graph, depth: usize, edit to: String) {
+        let pad = pad(depth)
+        to.write_fmt("{pad}{b.params} params{yes(b.is_closure, " closure")}{yes(b.is_subscript, " subscript")}\n")
+        for (i, l) in b.locals.enumerate() {
+            to.write_fmt("{pad}_{i} {if l.name is Some(n) { p.text(n) } else { "" }}: {p.show(l.ty)}")
+            when l.kind {
+                Variable -> to.push_str(" var")
+                Temp -> to.push_str(" temp")
+                Borrowed(n) -> to.write_fmt(" borrowed {n}")
+                Moved(n) -> to.write_fmt(" moved {n}")
+                Tasks -> to.push_str(" tasks")
+            }
+            to.push_str(when l.seen { None -> "", Some(Shared) -> " view", Some(Changing) -> " edit" })
+            to.write_fmt("{yes(l.is_mutable, " mutable")}{yes(l.is_out, " out")}{yes(l.writes, " writes")}")
+            put_span(l.span, edit to)
+        }
+        for (i, l) in b.loans.enumerate() {
+            to.write_fmt("{pad}loan {i}: {self.spot(l.spot)}{yes(l.changes, " edit")}{yes(l.in_region, " region")}")
+            put_span(l.span, edit to)
+        }
+        var names = Vec[String].new()
+        for (s, e) in b.names.each() { names.push("{pad}{self.spot(s)} is `{p.written(b.module, e)}`\n") }
+        names.sort()
+        for n in names { to.push_str(n) }
+        for r in b.rounds {
+            to.write_fmt("{pad}parallel {r.from}..{r.to} _{r.first_inner} [")
+            put_locals(r.index, edit to)
+            to.push_str("]\n")
+        }
+        for (i, block) in b.blocks.enumerate() {
+            to.write_fmt("{pad}b{i} ->")
+            for n in block.next { to.write_fmt(" b{n}") }
+            to.push_str(yes(block.returns, " return"))
+            if block.test is Some(t) {
+                to.push_str(" if ")
+                self.put_test(p, facts, t, edit to)
+            }
+            to.push('\n')
+            for s in block.stmts { self.put_stmt(p, facts, s, depth + 1, edit to) }
+        }
+    }
+
+    put_stmt(self, p: Program, facts: Facts, s: Stmt, depth: usize, edit to: String) {
+        to.push_str(pad(depth))
+        when s.kind {
+            Assign(target, rv) -> {
+                to.write_fmt("{self.spot(target)} = ")
+                self.put_value(p, facts, rv, edit to)
+            }
+            Read(x) -> to.write_fmt("read {self.spot(x)}")
+            FlowTo(from, origin, l) -> {
+                to.push_str("flow [")
+                put_locals(self.locals[from.indices()], edit to)
+                to.push_str("] [")
+                if origin is Some(o) { put_origin(o, edit to) }
+                to.write_fmt("] to _{l}")
+            }
+            MustOwn(l, why) -> to.write_fmt("must own _{l}: {why.text()}")
+            Send(l) -> to.write_fmt("send _{l}")
+            Dead(l) -> to.write_fmt("dead _{l}")
+            RegionEnd(r) -> to.write_fmt("end region {r}")
+            RunIt(r) -> {
+                to.push_str("run ")
+                self.put_run(p, facts, r, edit to)
+            }
+        }
+        put_span(s.span, edit to)
+        if s.kind is Assign(_, Make(_, _, ClosureOf(c))) { self.put_closure(p, facts, self.closures[usize(c)], depth + 1, edit to) }
+    }
+
+    put_closure(self, p: Program, facts: Facts, c: Closure, depth: usize, edit to: String) {
+        let pad = pad(depth)
+        to.write_fmt("{pad}gives {p.show(c.result)}{yes(c.is_task, " as a task")}\n")
+        for x in c.captures {
+            to.write_fmt("{pad}uses _{x.outer} as _{x.inner}: ")
+            when x.how {
+                Share -> to.push_str("share")
+                TakeCopy -> to.push_str("copy")
+                Take(l) -> {
+                    to.push_str("take ")
+                    for (i, s) in self.spots[l.indices()].enumerate() {
+                        if i > 0 { to.push_str(", ") }
+                        to.push_str("self")
+                        for part in self.path(s) { put_part(part, edit to) }
+                    }
+                }
+            }
+            to.push('\n')
+        }
+        self.put_graph(p, facts, c.graph, depth, edit to)
+    }
+
+    put_value(self, p: Program, facts: Facts, rv: Rvalue, edit to: String) {
+        when rv {
+            Make(from, into, op) -> {
+                self.put_op(p, facts, op, edit to)
+                to.push_str(" (")
+                for (i, o) in self.operands[from.indices()].enumerate() {
+                    if i > 0 { to.push_str(", ") }
+                    when o { Copied(s) -> to.push_str(self.spot(s)), Taken(s) -> to.write_fmt("move {self.spot(s)}") }
+                }
+                to.push(')')
+                if into is Some(r) {
+                    to.push_str(" at ")
+                    put_origin(r, edit to)
+                }
+            }
+            Borrow(s, changes, loan, how) -> {
+                to.write_fmt("{if changes { "edit" } else { "view" }} {self.spot(s)}")
+                if loan is Some(l) { to.write_fmt(" loan {l}") }
+                to.push(' ')
+                when how {
+                    Plainly(t) -> to.push_str(p.show(t))
+                    ThroughOption(part) -> {
+                        to.push('?')
+                        put_part(part, edit to)
+                    }
+                    NextItem -> to.push_str("next")
+                    NoHow -> to.push_str("skip")
+                }
+            }
+            Call(args, s, into, copies, info) -> {
+                to.push_str("call ")
+                self.put_info(p, facts, info, edit to)
+                to.push_str(" (")
+                for (i, a) in self.args[args.indices()].enumerate() {
+                    if i > 0 { to.push_str(", ") }
+                    to.write_fmt("_{a.local}")
+                    if a.loan is Some(l) { to.write_fmt(" loan {l}") }
+                    if a.target is Some(l) { to.write_fmt(" changes _{l}") }
+                }
+                to.push_str(") ")
+                self.put_summary(s, edit to)
+                to.push_str(" at ")
+                put_origin(into, edit to)
+                to.push_str(yes(copies, " copies"))
+            }
+        }
+    }
+
+    put_info(self, p: Program, facts: Facts, i: u32, edit to: String) {
+        let info = self.infos[usize(i)]
+        when info.callee {
+            CallsFn(f) -> to.write_fmt("{f.n} {p.text(p.fns[f.at()].name)}")
+            CallsValue -> to.push_str("value")
+            Builds -> to.push_str("construct")
+            Converts -> to.push_str("convert")
+        }
+        to.push_str(yes(info.optional, "?"))
+        put_type_args(p, facts, info.types, edit to)
+        to.push('(')
+        for (i, t) in p.types_in(info.params).enumerate() { to.write_fmt("{yes(i > 0, ", ")}{p.show(t)}") }
+        to.write_fmt("): {p.show(info.result)}")
+    }
+
+    put_op(self, p: Program, facts: Facts, op: Op, edit to: String) {
+        when op {
+            Skip -> to.push_str("skip")
+            Use(a, b) -> to.write_fmt("use {p.show(a)} as {p.show(b)}")
+            Literal(l) -> when l {
+                UnitLit -> to.push_str("()")
+                IntLit(n) -> to.write_fmt("{self.numbers[usize(n)]}")
+                NegLit(n) -> to.write_fmt("-{self.numbers[usize(n)]}")
+                FloatLit(f) -> to.write_fmt("float {f:?}")
+                BoolLit(b) -> to.write_fmt("{b}")
+                CharLit(c) -> to.write_fmt("{c:?}")
+                StrLit(s) -> to.write_fmt("{p.text(s):?}")
+                BytesLit(s) -> {
+                    var bytes = Vec[u32].new()
+                    for c in p.text(s).chars() { bytes.push(u32(c) & 255) }
+                    to.write_fmt("bytes {bytes:?}")
+                }
+                NullLit -> to.push_str("null")
+            }
+            CopyOf(t) -> to.write_fmt("copy {p.show(t)}")
+            Allocate -> to.push_str("alloc")
+            FormatOf(l) -> {
+                to.push_str("format [")
+                for (i, x) in self.pieces[l.indices()].enumerate() {
+                    if i > 0 { to.push_str(", ") }
+                    when x { Text(s) -> to.write_fmt("{p.text(s):?}"), Value(t, f) -> to.write_fmt("{p.show(t)}:{p.text(f):?}") }
+                }
+                to.push(']')
+            }
+            BinaryOf(op, a, b, t) -> to.write_fmt("binary {p.show(a)} {op.symbol()} {p.show(b)}: {p.show(t)}")
+            UnaryOf(op, s, t) -> to.write_fmt("{op:?} {self.spot(s)}: {p.show(t)}")
+            Compound(op, s, a, b) -> to.write_fmt("change {p.show(a)} {op.symbol()}= {self.spot(s)} {p.show(b)}")
+            RangeOf(a, b, inclusive) -> to.write_fmt("range {self.maybe(a)}..{if inclusive { "=" } else { "<" }}{self.maybe(b)}")
+            Payload(option) -> to.write_fmt("payload{yes(option, "?")}")
+            PackOf(pack, slots, count) -> {
+                when pack {
+                    TuplePack -> to.push_str("tuple")
+                    ListPack -> to.push_str("list")
+                    RecordPack(t) -> to.write_fmt("record {t.n}")
+                    VariantPack(t, v) -> to.write_fmt("variant {t.n}.{v}")
+                }
+                to.push_str(" [")
+                for (i, s) in self.slots[slots.indices()].enumerate() {
+                    if i > 0 { to.push_str(", ") }
+                    if s.field is Some(n) { to.write_fmt("{n}") } else { to.push_str("..") }
+                    to.write_fmt(": {p.show(s.from)} as {p.show(s.to)}")
+                }
+                to.write_fmt("] of {count}")
+            }
+            Repeated(t) -> to.write_fmt("repeat {p.show(t)}")
+            Convert(a, b) -> to.write_fmt("convert {p.show(a)} to {p.show(b)}")
+            OptPart(part) -> {
+                to.push_str("part ?")
+                put_part(part, edit to)
+            }
+            Duration(s, n) -> to.write_fmt("duration {self.spot(s)} {n}")
+            GlobalOf(g) -> put_global(p, facts, g, edit to)
+            ClosureOf(_) -> to.push_str("closure")
+            SpawnOf(c, tasks) -> {
+                to.write_fmt("spawn _{c}")
+                if tasks is Some(t) { to.write_fmt(" in _{t}") }
+            }
+            DefaultOf(f, i) -> to.write_fmt("default {f.n}.{i}")
+            NextOf(l) -> to.write_fmt("next _{l}")
+        }
+    }
+
+    put_run(self, p: Program, facts: Facts, r: Run, edit to: String) {
+        when r {
+            Set(l, b) -> to.write_fmt("set _{l} {b}")
+            Load(l, s) -> to.write_fmt("load _{l} from {self.spot(s)}")
+            Subscript(l, s, args, info) -> {
+                to.write_fmt("subscript _{l} of {self.spot(s)}[")
+                for (i, a) in self.spots[args.indices()].enumerate() { to.write_fmt("{yes(i > 0, ", ")}{self.spot(a)}") }
+                to.push_str("] ")
+                self.put_info(p, facts, info, edit to)
+            }
+            Count(l, s, t) -> to.write_fmt("count _{l} through {self.spot(s)}: {p.show(t)}")
+            Start(l) -> to.write_fmt("start _{l}")
+            FailWith(l, a, b) -> to.write_fmt("fail _{l}: {p.show(a)} as {p.show(b)}")
+            EnterRegion(id, object) -> {
+                to.write_fmt("region {id}")
+                if object is Some(o) { to.write_fmt(" in _{o}") }
+            }
+            YieldIt(s) -> to.write_fmt("yield {self.maybe(s)}")
+            Cancel(l) -> to.write_fmt("cancel _{l}")
+        }
+    }
+
+    put_test(self, p: Program, facts: Facts, t: Test, edit to: String) {
+        when t {
+            IsTrue(s) -> to.push_str(self.spot(s))
+            Matches(s, pat, ty) -> {
+                to.write_fmt("{self.spot(s)} is ")
+                put_pattern(p, pat, edit to)
+                to.write_fmt(": {p.show(ty)}")
+            }
+            Failed(l, option) -> to.write_fmt("_{l} {if option { "is None" } else { "failed" }}")
+            Number(state, item) -> to.write_fmt("number _{item} from _{state}")
+            Element(s, l) -> to.write_fmt("element _{l} of {self.spot(s)}")
+            Has(l) -> to.write_fmt("has _{l}")
+            Choice(s, pats, ty) -> {
+                to.write_fmt("{self.spot(s)} is one of ")
+                put_patterns(p, facts.pat_list[pats.indices()], " | ", edit to)
+                to.write_fmt(": {p.show(ty)}")
+            }
+            NoSelect(span) -> to.write_fmt("unsupported `select` @{span.start}..{span.end}")
+        }
+    }
+}
+
+put_locals(ls: [Local], edit to: String) { for (i, l) in ls.enumerate() { to.write_fmt("{yes(i > 0, ", ")}_{l}") } }
+
+put_type_args(p: Program, facts: Facts, l: List, edit to: String) {
+    to.push('[')
+    for (i, a) in facts.type_args[l.indices()].enumerate() { to.write_fmt("{yes(i > 0, ", ")}{a.0.n} = {p.show(a.1)}") }
+    to.push(']')
+}
+
+put_global(p: Program, facts: Facts, g: Global, edit to: String) {
+    when g {
+        ConstUse(c, ts) -> {
+            to.write_fmt("const {c.n}")
+            put_type_args(p, facts, ts, edit to)
+        }
+        ParamUse(x) -> to.write_fmt("parameter {x.n}")
+        VariantUse(v) -> to.write_fmt("case {v}")
+        FnUse(f, ts) -> {
+            to.write_fmt("function {f.n} {p.text(p.fns[f.at()].name)}")
+            put_type_args(p, facts, ts, edit to)
+        }
+        LimitUse(max) -> to.push_str(if max { "MAX" } else { "MIN" })
+        AbilityConstUse(a, name, t) -> to.write_fmt("const {a.n}.{p.text(name)} of {p.show(t)}")
+    }
+}
+
+put_patterns(p: Program, pats: [Pat], between: str, edit to: String) {
+    for (i, x) in pats.enumerate() {
+        if i > 0 { to.push_str(between) }
+        put_pattern(p, x, edit to)
+    }
+}
+
+put_pattern(p: Program, x: Pat, edit to: String) {
+    when p.pats.kind(x) {
+        Wild -> to.push('_')
+        Case(i, l) -> {
+            to.write_fmt("#{i}(")
+            put_patterns(p, p.pats.items(l), ", ", edit to)
+            to.push(')')
+        }
+        Range(a, b) -> to.write_fmt("{a}..={b}")
+        Exact(s) -> to.write_fmt("{p.text(s):?}")
+        Items(before, after) -> {
+            to.push('[')
+            put_patterns(p, p.pats.items(before), ", ", edit to)
+            if after is Some(l) {
+                to.push_str(" .. ")
+                put_patterns(p, p.pats.items(l), ", ", edit to)
+            }
+            to.push(']')
+        }
+        Either(l) -> {
+            to.push('(')
+            put_patterns(p, p.pats.items(l), " | ", edit to)
+            to.push(')')
+        }
+    }
+}

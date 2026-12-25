@@ -1,0 +1,225 @@
+// The ownership checker. Each body is checked on its own; what its callers
+// must know is in a `Summary`. `build.ae` makes the graph of a body, and
+// `tracking.ae` follows the values in it.
+import core.mem
+import aetherc.{ast, build}
+import aetherc.ast.{ExprId, Span}
+import aetherc.build.Builder
+import aetherc.facts.Facts
+import aetherc.mir.{Graph, Graphs, Summary}
+import aetherc.program.{Env, FnInfo, Program, say}
+import aetherc.syntax.Diagnostic
+import aetherc.types.{ConstId, FnId, ModId, NeverTy, Ty, TypeId, UnitTy}
+
+// Where a value outside of functions is written
+export type Place = OfFn(FnId) | OfConst(ConstId) | OfField(TypeId, u32) | OfParam(FnId, u32) can Trivial
+
+// The graphs of a checked program
+export type Code { export g: Graphs, export bodies: Vec[(Place, Graph)] }
+
+export type Owned { export program: Program, export facts: Vec[Facts], export code: Code }
+
+// Checks all functions of the given modules. What is wrong is added to
+// `program.errors`. With `keep`, their graphs are kept.
+export check(move p: Program, move facts: Vec[Facts], move results: Vec[(Ty, Ty)?], modules: [ModId], keep: bool): Owned {
+    var b = build.new(move p, move facts, move results)
+    var functions = Vec[FnId].new()
+    for i in 0..<b.p.fns.len {
+        let f = FnId(u32(i))
+        if modules.contains(b.p.fns[i].env.module) and b.has_body(f) { functions.push(f) }
+    }
+    var bodies = Vec[(Place, Graph)].new()
+    b.check_functions(functions, keep, edit bodies)
+    for f in functions { b.check_promise(f) }
+    b.check_values(modules, functions, keep, edit bodies)
+    let Builder(program, facts, _, g, _, _, _, _, _, _, _, _, _, _, _) = move b
+    Owned(move program, move facts, Code(move g, move bodies))
+}
+
+Builder has {
+    export has_body(self, f: FnId): bool = if self.p.fn_decl(f).body is NoBody { false } else { true }
+
+    check_functions(edit self, functions: [FnId], keep: bool, edit bodies: Vec[(Place, Graph)]) {
+        let count = self.p.fns.len
+        var callers = Vec[Vec[FnId]].new()
+        var errors = Vec[Vec[Diagnostic]].new()
+        var graphs = Vec[Graph?].new()
+        for _ in 0..<count {
+            callers.push(Vec[FnId].new())
+            errors.push(Vec[Diagnostic].new())
+            graphs.push(None)
+        }
+        // Summaries only grow, so this ends, for recursive functions as well.
+        var queue = Vec[FnId].from(functions)
+        var queued = Vec[bool].filled(false, len: count)
+        for f in functions { queued[f.at()] = true }
+        var i = 0usize
+        while i < queue.len {
+            let f = queue[i]
+            i += 1
+            queued[f.at()] = false
+            let (graph, summary) = self.check_function(f)
+            for g in self.used { if not callers[g.at()].contains(f) { callers[g.at()].push(f) } }
+            errors[f.at()] = copy self.found
+            let old = self.summaries[f.at()]
+            var flows = Vec.from(self.g.summary_flows(old))
+            flows.extend_from(self.g.summary_flows(summary))
+            let new = Summary(
+                old.is_view or summary.is_view, self.g.union(old.from, summary.from), self.g.flow_set(edit flows), summary.params
+            )
+            if new != old {
+                self.summaries[f.at()] = new
+                for c in callers[f.at()] {
+                    if queued[c.at()] { continue }
+                    queued[c.at()] = true
+                    queue.push(c)
+                }
+            }
+            // The last one of a recursive function is the final one.
+            if keep { graphs[f.at()] = Some(move graph) }
+        }
+        for f in functions {
+            let m = self.p.fns[f.at()].env.module
+            for d in errors[f.at()] { self.p.report(m, copy d) }
+            var graph: Graph? = None
+            mem.swap(edit graph, edit graphs[f.at()])
+            if move graph is Some(g) { bodies.push((OfFn(f), move g)) }
+        }
+    }
+
+    check_function(edit self, f: FnId): (Graph, Summary) {
+        let (info, d) = (self.p.fns[f.at()], self.p.fn_decl(f))
+        let (result, fails) = if self.results[f.at()] is Some(r) { r } else { (info.ret else UnitTy, info.errors else NeverTy) }
+        self.prepare(info.env)
+        let end = when d.body { Braced(b) -> b.span, Short(e) -> self.span(e), NoBody -> Span(0, 0) }
+        let graph = self.function(info, d, result, fails, end)
+        let (graph, summary) = self.analyze(move graph)
+        if d.is_subscript and not always_yields(graph) {
+            // It may be at the same place as another error.
+            let help = say("`yield` the place that `x[...]` stands for, or call `panic` if there is none")
+            self.found.push(Diagnostic(
+                d.name.span.start, d.name.span.end, say("not every way through this `subscript` comes to a `yield`"), move help, Vec.new()
+            ))
+        }
+        (move graph, summary)
+    }
+
+    // Values outside of functions: constants and defaults
+    check_values(edit self, modules: [ModId], functions: [FnId], keep: bool, edit bodies: Vec[(Place, Graph)]) {
+        for i in 0..<self.p.consts.len {
+            let c = ConstId(u32(i))
+            if self.p.const_decl(c).value is Some(e) { self.check_value(OfConst(c), self.p.consts[i].env, e, modules, keep, edit bodies) }
+        }
+        for i in 0..<self.p.adts.len {
+            let (id, env) = (TypeId(u32(i)), self.p.adts[i].env)
+            let Record(fields) = self.p.type_decl(id).def else { continue }
+            for k in 0..<fields.count {
+                if self.p.ast(env.module).fields[usize(fields.from + k)].default is Some(e) {
+                    self.check_value(OfField(id, k), env, e, modules, keep, edit bodies)
+                }
+            }
+        }
+        for f in functions {
+            let env = self.p.fns[f.at()].env
+            var k = 0u32
+            for i in self.p.fn_decl(f).params.indices() {
+                let q = self.p.ast(env.module).params[i]
+                if q.ty.is_none() { continue }
+                if q.default is Some(e) { self.check_value(OfParam(f, k), env, e, modules, keep, edit bodies) }
+                k += 1
+            }
+        }
+    }
+
+    check_value(edit self, place: Place, env: Env, e: ExprId, modules: [ModId], keep: bool, edit bodies: Vec[(Place, Graph)]) {
+        if not modules.contains(env.module) { return }
+        self.prepare(env)
+        let graph = self.initializer(e)
+        let (graph, _) = self.analyze(move graph)
+        for d in self.found { self.p.report(env.module, copy d) }
+        if keep { bodies.push((place, move graph)) }
+    }
+
+    // ---- Promises ----
+
+    // Compares what a function returns with what its signature, or the
+    // ability that it is for, tells its callers.
+    check_promise(edit self, f: FnId) {
+        let (info, d, s) = (self.p.fns[f.at()], self.p.fn_decl(f), self.summaries[f.at()])
+        let (m, span) = (info.env.module, d.name.span)
+        let own: u32 = if info.self_convention.is_some() { 1 } else { 0 }
+        var names = Vec[String].new()
+        if own == 1 { names.push(say("self")) }
+        for p in self.p.param_sigs[info.params.indices()] { names.push(String.from(self.text(p.name))) }
+        var sources = Vec[u32].new()
+        for o in self.g.summary_from(s) { if o is Storage(i) | Content(i) and not sources.contains(i) { sources.push(i) } }
+        sources.sort()
+        if d.from is Some(paths) {
+            var written = Vec[ast.Name].new()
+            for l in self.p.ast(m).paths[paths.indices()] { written.push(self.p.ast(m).names[usize(l.from)]) }
+            for i in sources {
+                let name = name_at(names, i)
+                if written.any(n => self.text(n.text) == name) { continue }
+                self.p.error(m, span, "the result also depends on `{name}`, which `from` doesn't list")
+                break
+            }
+            for n in written {
+                if not names.any(name => name == self.text(n.text)) {
+                    self.p.error(m, n.span, "there is no parameter `{self.text(n.text)}`")
+                }
+            }
+        }
+        if d.is_subscript and sources.any(i => i != 0) { self.p.error(m, span, say("a subscript can only give a part of `self`")) }
+        let OfImpl(i) = info.owner else { return }
+        let Some(bound) = self.p.impls[i.at()].bound else { return }
+        let Some(promised) = self.p.abilities[bound.id.at()].fns.get(info.name) else { return }
+        let promiser = String.from(self.text(self.p.abilities[bound.id.at()].name))
+        self.check_kept(s, info, names, promiser, span)
+        let stored = self.g.summary_from(s).any(o => if o is Storage(_) { true } else { false })
+        if self.p.fn_decl(promised).from.is_some() or not s.is_view and not stored { return }
+        let source = if sources.first() is Some(i) { String.from(name_at(names, i)) } else { say("self") }
+        self.p.error(
+            m, span, "this returns a view of `{source}`, but `{promiser}` promises a value of its own",
+            "return a `copy`, or declare the method in `{promiser}` with `from {source}`"
+        )
+    }
+
+    // Callers don't expect that a method keeps what it is only shown.
+    check_kept(edit self, s: Summary, info: FnInfo, names: [String], promiser: str, span: Span) {
+        let own: u32 = if info.self_convention.is_some() { 1 } else { 0 }
+        for x in self.g.summary_flows(s) {
+            let (i, stored) = when x.from { Storage(i) -> (i, true), Content(i) -> (i, false), _ -> { continue } }
+            if i < own or i - own >= info.params.count { continue }
+            let q = self.p.param_sigs[usize(info.params.from + i - own)]
+            let holds = stored or self.p.types.contains(q.ty, k => when k {
+                Str | Slice(_) | Function(_, _) | RegionPtr(_) | Param(_) -> true
+                _ -> false
+            })
+            if q.convention != Read or not holds { continue }
+            self.p.error(
+                info.env.module, span,
+                "this keeps a view of `{name_at(names, i)}` in `{name_at(names, x.to)}`, which `{promiser}` doesn't announce",
+                say("keep a `copy`, or take the value with `move` in the ability")
+            )
+            return
+        }
+    }
+}
+
+name_at(names: [String], i: u32): str from names = if usize(i) < names.len { names[usize(i)] } else { "" }
+
+// Whether a `subscript` can't end without giving a place
+always_yields(graph: Graph): bool {
+    var seen = Vec[bool].filled(false, len: graph.blocks.len)
+    var waiting = Vec[u32].from([0])
+    while waiting.pop() is Some(b) {
+        if seen[usize(b)] { continue }
+        seen[usize(b)] = true
+        let block = graph.blocks[usize(b)]
+        // What follows a `yield` doesn't run.
+        if block.stmts.any(s => if s.kind is RunIt(YieldIt(_)) { true } else { false }) { continue }
+        if block.returns { return false }
+        waiting.extend_from(block.next)
+    }
+    true
+}

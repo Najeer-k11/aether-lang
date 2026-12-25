@@ -100,7 +100,12 @@ export type Checker {
 // A body that has to wait for another one
 type Waiting { work: Work, infer: program.Infer }
 
-export type Checked { export program: Program, export facts: Vec[Facts], export locals: Vec[LocalInfo] }
+export type Checked {
+    export program: Program
+    export facts: Vec[Facts]
+    export locals: Vec[LocalInfo]
+    export results: Vec[(Ty, Ty)?]       // of each function whose body was checked, with its errors
+}
 
 // Checks some modules. What is wrong is added to `program.errors`.
 export check(move p: Program, modules: [ModId]): Checked {
@@ -113,8 +118,10 @@ export check(move p: Program, modules: [ModId]): Checked {
     let busy = Vec[bool].filled(false, len: p.consts.len)
     var c = Checker(move p, move facts, new_work(0), self_name, move progress, move busy, Vec[LocalInfo].new())
     c.check_all(modules)
-    let Checker(program, facts, _, _, _, _, found) = move c
-    Checked(move program, move facts, move found)
+    let Checker(program, facts, _, _, progress, _, found) = move c
+    var results = Vec[(Ty, Ty)?].new()
+    for p in progress { results.push(if p is Done(ret, errors) { Some((ret, errors)) } else { None }) }
+    Checked(move program, move facts, move found, move results)
 }
 
 export plural(n: usize, what: str): String {
