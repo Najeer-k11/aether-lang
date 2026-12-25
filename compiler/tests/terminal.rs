@@ -40,6 +40,10 @@ fn app_compiles() {
 
 /// Builds the app, if there are a C compiler and all libraries.
 fn built() -> Option<PathBuf> {
+    // Windows of the desktop only work on Linux so far.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let code = app();
     let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("terminal-{}", std::process::id()));
     let mut command = Command::new("clang");

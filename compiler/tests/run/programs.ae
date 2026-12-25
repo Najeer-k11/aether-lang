@@ -1084,7 +1084,7 @@ main() ! io.Error {
     try fs.write(path, "".bytes())
     print("[{try fs.read_text(path)}] {(try fs.read(path)).len}")
     try fs.remove(path)
-    let d = try fs.File.open("/", Read)
+    let d = try fs.File.open(".", Read)
     print(try fs.read_text("still nothing"))
 }
 //> not found NotFound
