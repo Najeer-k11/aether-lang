@@ -23,6 +23,7 @@ BUILD = {
     "Rust checked": ["rustc", "--edition=2024", "-Copt-level=3", "-Ccodegen-units=1", "-Coverflow-checks=on", "-o", "{out}", "{src}.rs"],
     "Zig safe": ["zig", "build-exe", "-OReleaseSafe", "-mcpu=x86_64", "-femit-bin={out}", "{src}.zig"],
     "Zig fast": ["zig", "build-exe", "-OReleaseFast", "-mcpu=x86_64", "-femit-bin={out}", "{src}.zig"],
+    "Go": ["go", "build", "-o", "{out}", "{src}.go"],
     "Dart": ["dart", "compile", "exe", "-o", "{out}", "{src}.dart"],
     "Node": None,
 }
