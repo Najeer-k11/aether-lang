@@ -1,5 +1,7 @@
 # First benchmarks
 
+The language compared with others. There is also [the terminal compared with kitty](terminals.md).
+
 Nine small programs, each written the usual way in six languages, with the same algorithm and the same output. Measured on 2026-12-22 with `python3 benchmarks/run.py 15`.
 
 ## Where AETHER loses

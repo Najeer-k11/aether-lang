@@ -1,0 +1,198 @@
+# Getting started
+
+## 1. Install
+
+AETHER runs on **Linux**. You need a recent [Rust](https://rustup.rs) (tested with 1.99) to build its compiler, and `clang` or `gcc`, which turn your programs into native ones.
+
+```sh
+git clone https://github.com/Najeer-k11/aether-lang.git
+cd aether-lang/compiler
+cargo build --release
+```
+
+The compiler is one file, `target/release/aetherc`. Put it where your shell finds it:
+
+```sh
+mkdir -p ~/.local/bin
+cp target/release/aetherc ~/.local/bin/
+aetherc            # shows what it can do
+```
+
+If the shell says "command not found", add `~/.local/bin` to your `PATH`.
+
+## 2. The first program
+
+Write this into `hello.ae`:
+
+```aether
+greet(name: str) { print("Hello, {name}!") }
+
+main() {
+    greet("world")
+    var sum = 0
+    for i in 1..=10 { sum += i }
+    print("1 to 10 is {sum}")
+}
+```
+
+Then:
+
+```sh
+aetherc run hello.ae               # check it and run it at once
+aetherc build hello.ae -o hello    # make a native program
+./hello
+```
+
+Both print:
+
+```text
+Hello, world!
+1 to 10 is 55
+```
+
+`run` is good for trying things: it starts at once, but is slow at heavy work. `build` makes a small, fast program that needs nothing else to run.
+
+| Command | What it does |
+|---|---|
+| `aetherc check file.ae` | only looks for mistakes |
+| `aetherc run file.ae a b` | runs it, with the arguments `a` and `b` |
+| `aetherc build file.ae -o name` | makes a native program |
+| `aetherc build file.ae --emit-c` | writes the C code instead |
+| `aetherc types file.ae` | shows the type of every variable |
+
+Instead of a file, each of them takes the directory of a package (see below).
+
+## 3. When something is wrong
+
+The compiler says where and why, and often what to do. This program
+
+```
+main() {
+    let count = 1
+    count += 1
+}
+```
+
+gives
+
+```
+error: `count` can't be changed
+ --> hello.ae:3:5
+3 |     count += 1
+  |     ^^^^^
+  = help: declare it with `var` to change it
+```
+
+Some mistakes only show while a program runs, such as a number that gets too large or an index outside of a list. The program then stops and names the line, instead of going on with wrong data.
+
+## 4. The first app with a window
+
+Windows need a few libraries and a graphics driver with Vulkan:
+
+| System | Command |
+|---|---|
+| Arch | `sudo pacman -S clang sdl3 freetype2 harfbuzz fontconfig fribidi` |
+| Fedora | `sudo dnf install clang SDL3-devel freetype-devel harfbuzz-devel fontconfig-devel fribidi-devel` |
+| Debian 13, Ubuntu 25.04 | `sudo apt install clang libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev` |
+
+Only Arch has been tested so far.
+
+Write this into `counter.ae`:
+
+```aether
+import std.ui
+import std.ui.{Rect, Font, rgb}
+
+button(name: str, place: Rect): bool {
+    let over = ui.hovered(place)
+    ui.fill(place, if over { rgb(0x5B9BFF) } else { rgb(0x3B82F6) }, radius: 10)
+    ui.draw_label(name, place, ui.White, Font(weight: 600))
+    over and ui.input().pressed
+}
+
+main() ! ui.WindowError {
+    var count = 0
+    try ui.window("Counter", 320, 200) {
+        ui.background(rgb(0x16181F))
+        ui.draw_label("{count}", Rect(0, 20, 320, 80), ui.White, Font(size: 48))
+        if button("Less", Rect(40, 120, 110, 44)) { count -= 1 }
+        if button("More", Rect(170, 120, 110, 44)) { count += 1 }
+        if ui.key_pressed(Escape) { ui.close() }
+    }
+}
+```
+
+```sh
+aetherc build counter.ae -o counter
+./counter
+```
+
+The block after `ui.window` describes the window as it is **now**. It runs again whenever something happens, so there is nothing to keep up to date: draw what `count` says, and change `count` when a button is pressed.
+
+Where to go from here:
+
+- [`examples/`](../examples/): small programs, from `01_hello.ae` to `19_chat.ae`, a chat with a smooth list and a field for typing
+- [std.ui](../spec/07-stdlib.md#12a-user-interfaces): scrolling, lists, layout, text fields, images
+
+## 5. A program with several files
+
+A **package** is a directory with a file `aether.toml` and the code in `src/`:
+
+```
+shop/
+    aether.toml
+    src/
+        main.ae
+        prices.ae
+```
+
+`aether.toml`:
+
+```toml
+name = "shop"
+version = "0.1.0"
+```
+
+`src/prices.ae`. Only what has `export` can be used by other files:
+
+```
+export type Item { export name: String, export cents: i64 }
+
+export total(items: [Item]): i64 {
+    var sum = 0
+    for i in items { sum += i.cents }
+    sum
+}
+```
+
+`src/main.ae`. A module is called like the package and the file:
+
+```
+import shop.prices.{Item, total}
+
+main() {
+    let items = [Item(String.from("tea"), 350), Item(String.from("cake"), 420)]
+    print("{items.len} things for {f64(total(items)) / 100:.2}")
+}
+```
+
+```sh
+aetherc run shop
+aetherc build shop -o shop/shop
+```
+
+prints `2 things for 7.70`.
+
+[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines.
+
+## 6. Colors in the editor
+
+For VS Code there is an extension in [`editors/vscode`](../editors/vscode/), with a file icon for `.ae`:
+
+```sh
+cd editors/vscode
+python3 package.py
+code --install-extension aether.vsix
+```
+
+Next: [the language in ten minutes](language.md), and [all keywords](keywords.md).

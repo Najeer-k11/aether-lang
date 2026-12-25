@@ -1,6 +1,6 @@
 # A terminal in AETHER
 
-It runs your shell in a window. Everything about it is written in AETHER, on top of [`std.ui`](../../spec/07-stdlib.md#12a-user-interfaces); the graphics card draws it.
+It runs your shell in a window. Everything about it is written in AETHER, on top of [`std.ui`](../../spec/07-stdlib.md#12a-user-interfaces); the graphics card draws it. [How fast it is, compared with kitty](../../benchmarks/terminals.md).
 
 ```sh
 cd compiler && cargo build --release

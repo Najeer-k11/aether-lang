@@ -1,6 +1,6 @@
 # AETHER
 
-A design for a systems programming language built on **values, regions and effects**: native speed and memory safety, with no garbage collector and no lifetime annotations.
+A programming language for fast programs: native speed and memory safety, with no garbage collector and no lifetime annotations. Functions say in words what they do with your data: `edit` changes it, `move` takes it over, and everything else only reads.
 
 ```aether
 type Shape =
@@ -28,19 +28,55 @@ main() {
 }
 ```
 
-**Status: specification draft 0.2.** Programs are parsed, type-checked, checked for ownership, and then either run by an interpreter or compiled to a native program through C ([what is checked today](spec/04-types.md#11-what-the-compiler-checks-today), [the interpreter](spec/06-compiler.md#the-interpreter-today), [native code](spec/06-compiler.md#native-code-today)). Tasks still take turns on one thread. Performance statements in the specification are goals to be tested, not results; the [first benchmarks](benchmarks/README.md) compare AETHER with C, Rust, Zig, Dart and JavaScript.
+```text
+28.27
+```
+
+**[Get started](docs/getting-started.md)** · **[The language in ten minutes](docs/language.md)** · **[All keywords](docs/keywords.md)** · [Examples](examples/) · [Specification](#the-specification)
+
+## Try it
+
+You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`.
 
 ```sh
-cd compiler
-cargo run --release -- run ../examples/04_types.ae   # check a program, then run it
-cargo run --release -- build ../examples/10_threads.ae -o primes && ./primes   # native; needs clang or gcc
-cargo run --release -- run ../examples/18_counter.ae  # a window; needs SDL3, Vulkan, FreeType, HarfBuzz, fontconfig, FriBidi
-cargo run --release -- build ../apps/terminal -o target/terminal && ./target/terminal   # a whole app: a terminal
-cargo run -- check ../examples/*.ae          # report syntax, type and ownership errors
-cargo run -- types ../examples/02_variables.ae   # show the inferred types
-cargo run -- tree ../examples/01_hello.ae    # print the syntax tree
-cargo test
+git clone https://github.com/Najeer-k11/aether-lang.git
+cd aether-lang/compiler
+cargo build --release
+./target/release/aetherc run ../examples/01_hello.ae                 # check a program and run it
+./target/release/aetherc build ../examples/04_types.ae -o types      # make a native program
+./types
 ```
+
+[Getting started](docs/getting-started.md) goes on from here: your first program, your first app with a window, and programs with several files.
+
+## A real app: a terminal
+
+![The terminal, showing a picture made of letters](docs/terminal.png)
+
+[`apps/terminal`](apps/terminal/) is written in AETHER, about 5,000 lines on top of the language's own UI library. It has tabs, search, ligatures and pictures, and is drawn by the graphics card. [Compared with kitty](benchmarks/terminals.md), it is a little faster at plain text and needs less memory; kitty is much faster at text in other scripts, and starts a little sooner.
+
+## How fast is it?
+
+Nine small programs, each written the usual way in every language, compared with C (less is better):
+
+| C | AETHER | Rust | Zig, without checks | Dart | Node |
+|---:|---:|---:|---:|---:|---:|
+| 1.00x | 0.69x | 0.90x | 0.98x | 1.45x | 1.97x |
+
+Much of the lead comes from one program that sorts numbers; without it, it is 0.87x. AETHER loses to C in some of them. [All results, and why](benchmarks/README.md).
+
+## What works today
+
+This is young software. Expect changes and missing parts.
+
+- **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and [colors for VS Code](editors/vscode/).
+- **Not yet:** anything but Linux, tasks on several processor cores, a package manager, and some of the specification, such as checked effects.
+
+[What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
+
+## The specification
+
+It describes the whole design, also what isn't built yet. Statements about speed in it are goals, not results.
 
 | Chapter | Content |
 |---|---|
@@ -58,3 +94,13 @@ cargo test
 | [11 Innovations](spec/11-innovations.md) | Differences from Rust, with prior art |
 
 `AETHER.md` is the superseded first draft.
+
+## Working on it
+
+```sh
+cd compiler
+cargo test --release                       # also runs every program in docs/
+cargo clippy --release --all-targets
+```
+
+The tests need up to 6 GB of memory. The compiler has no dependencies; it is in [`compiler/src`](compiler/src/), and the parts of the library that are written in AETHER are in [`compiler/std`](compiler/std/).
