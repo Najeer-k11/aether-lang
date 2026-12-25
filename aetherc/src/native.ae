@@ -19,7 +19,7 @@
 // bodies of functions, and `lib_types.ae`, `lib_plain.ae`, `lib_items.ae` and
 // `lib_system.ae` the library.
 import aetherc.analysis.{Mistake, Source}
-import aetherc.ast
+import aetherc.{ast, steady}
 import aetherc.ast.{Convention, List, Span}
 import aetherc.facts.Facts
 import aetherc.frames.Environment
@@ -200,7 +200,11 @@ export generate(
         for l in g.libraries { note.write_fmt(" -l{l}") }
         note.push_str(" */\n")
     }
-    let all: String = if g.problems.is_empty() { "{note}{runtime}\n{g.structs}\n{g.heads}\n{g.text}" } else { String.new() }
+    var all = String.new()
+    if g.problems.is_empty() {
+        let (more, code) = steady.second_versions(g.text)
+        all = "{note}{runtime}\n{g.structs}\n{g.heads}{more}\n{code}"
+    }
     let Gen(
         _, _, _, _, _, _, _, _, _, sources, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, problems, libraries
     ) = move g

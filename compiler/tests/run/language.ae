@@ -1145,3 +1145,49 @@ main() {
 //> [2, 3, 4, 5] [4, 6]
 //! index 4 is out of bounds: the length is 4
 //? 101
+//// sums in loops, up to the largest number and past it
+// Sums in loops are checked once for the largest number, or each time.
+triangle(n: usize): usize = n * (n + 1) / 2
+scaled(i: i32, by: i32): i32 = (i + 3) * by / 7
+half(i: u64, x: f64): f64 = f64(i * i + 1) * x
+sums(n: usize, k: usize): usize {
+    var sum: usize = 0
+    for i in 0..<n { sum = triangle(i + k) ^ sum }
+    sum
+}
+signs(from: i32, to: i32, by: i32): i32 {
+    var all = 0
+    for i in from..<to { all = scaled(i, by) ^ all }
+    all
+}
+small(n: u8): u8 {
+    var last: u8 = 0
+    for i in 0..<n { last = i * 3 + 1 }
+    last
+}
+wide(xs: [f64], step: usize): f64 {
+    var sum = 0.0
+    for i in 0..<20 { sum += xs[i * step] }
+    sum
+}
+main() {
+    print("{sums(5, 1)} {sums(1000, 7)} {sums(0, 1)}")
+    // The largest number whose square fits, and what is just below the limit
+    print(sums(12, 4_294_967_280))
+    print("{signs(0, 100, 5)} {signs(-50, 50, 3)} {signs(0, 40, -9)} {signs(5, 5, 1)}")
+    print("{small(20)} {small(85)}")
+    var x = 0.0
+    for i in 0..<30u64 { x += half(i, 0.5) }
+    print(x)
+    let xs = Vec[f64].filled(0.25, len: 100)
+    print(wide(xs, 5))
+    print(signs(0, 1000, 3_000_000))
+}
+//> 1 346860 0
+//> 116
+//> 111 -23 32 0
+//> 58 253
+//> 4292.5
+//> 5
+//! 716 * 3000000 doesn't fit in `i32`
+//? 101
