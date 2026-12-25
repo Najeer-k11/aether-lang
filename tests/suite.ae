@@ -147,6 +147,8 @@ Suite has {
         // `09_files` counts the words of a file: its own source will do.
         let ran = if NotRun.contains(name) { Ended(String.new(), String.new(), 0) } else { self.start(program, [source.as_str()]) }
         fs.remove(program) catch { _ -> {} }
+        // What `09_files` writes
+        fs.remove("report.csv") catch { _ -> {} }
         if ran.status == 0 { self.pass() } else { self.fail(name, "status {ran.status}\n{ran.errors}") }
     }
 
