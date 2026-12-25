@@ -45,7 +45,7 @@ AETHER is one answer.
 - **For apps, not only for programs.** Some apps, like Telegram, feel so smooth that one wonders how they do it. AETHER should make that normal, so windows, text and smooth scrolling belong to the language's own library.
 - **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/) and [the code editor](apps/editor/).
 
-It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](benchmarks/README.md) say so.
+It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](docs/performance.md) say so.
 
 ## Get started
 
@@ -110,11 +110,11 @@ sh apps/editor/install.sh        # the same for the editor
 
 Nine small programs, each written the usual way in every language, compared with C (less is better):
 
-| C | AETHER | Rust | Zig, without checks | Dart | Node |
-|---:|---:|---:|---:|---:|---:|
-| 1.00x | 0.69x | 0.90x | 0.98x | 1.45x | 1.97x |
+| C | AETHER | Rust | Go |
+|---:|---:|---:|---:|
+| 1.00x | 0.80x | 1.06x | 1.33x |
 
-Much of the lead comes from one program that sorts numbers; without it, it is 0.87x. AETHER loses to C in some of them. [All results, and why](benchmarks/README.md).
+AETHER checks every index and every sum, and the others don't check all of that. Much of the lead comes from two programs, one with many small blocks of memory and one that calls itself. Rust is faster in three of the nine. [All results, and why](docs/performance.md). [Older ones](benchmarks/README.md) also have Zig, Dart and Node.
 
 ## A compiler written in its own language
 

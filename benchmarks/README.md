@@ -2,6 +2,8 @@
 
 The language compared with others. There is also [the terminal compared with kitty](terminals.md).
 
+**These are older results.** [`docs/performance.md`](../docs/performance.md) has the current ones, with C, Rust and Go. Since then, AETHER has become faster, Rust is built with fat LTO, and `sort` is the same quicksort in all languages. What is called `sort` on this page is `library_sort` now.
+
 Nine small programs, each written the usual way in six languages, with the same algorithm and the same output. Measured on 2026-12-22 with `python3 benchmarks/run.py 15`.
 
 ## Where AETHER loses
