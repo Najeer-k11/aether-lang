@@ -12,6 +12,8 @@ cd compiler && cargo build --release
 
 `./install.sh` builds it and adds it to the apps of the desktop, for the current user only.
 
+Besides [the libraries for windows](../../docs/getting-started.md#4-the-first-app-with-a-window), it needs those that read pictures: libpng, libdeflate, libturbojpeg and libwebp. On Debian and Ubuntu, libpng comes with the others, and the rest is `sudo apt install libdeflate-dev libturbojpeg0-dev libwebp-dev`.
+
 ## Keys and mouse
 
 | | |

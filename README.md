@@ -49,7 +49,7 @@ It doesn't claim to beat every language at everything. Where it is slower, [the 
 
 ## Get started
 
-You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`.
+You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`. On Windows, programs without a window work as well: [how to set it up there](docs/getting-started.md#on-windows).
 
 ```sh
 git clone https://github.com/Najeer-k11/aether-lang.git
@@ -137,9 +137,10 @@ The Rust one is still the one to install: the new one can't `run` programs witho
 This is young software. Expect changes and missing parts.
 
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
-- **Not yet:** anything but Linux, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
+- **Not yet:** macOS, apps with a window on Windows, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
 - **Only with `run`:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one.
-- **Tested on:** Linux with x86-64 only.
+- **On Windows:** `check`, `run` and `build` work for programs without a window, with the gcc or clang of MinGW-w64. Apps with a window and the compiler in [`aetherc`](aetherc/) still need Linux.
+- **Tested on:** Linux and Windows 11, with x86-64 only.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
 
@@ -186,7 +187,7 @@ cargo test --release                       # also runs every program in docs/
 cargo clippy --release --all-targets
 ```
 
-The tests need up to 6 GB of memory and a few minutes. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
+The tests need up to 6 GB of memory and a few minutes. They also run on Windows, where those that need Linux are left out. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
 
 ## License
 

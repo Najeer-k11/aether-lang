@@ -16,6 +16,8 @@ A program goes through these steps, from the first to the last:
 
 It writes exactly the same C code as the Rust one, also for itself. So it can build itself, and the result is the same program again.
 
+It only runs on Linux so far: to start the C compiler, `compile.ae` asks the system for things that Windows doesn't have. The programs that the Rust one builds do run on Windows.
+
 Before the Rust one can go, two of its commands have to follow: `run`, which runs a program without building it, and `check --lines`, which editors use. A C compiler will still be needed.
 
 ```sh
