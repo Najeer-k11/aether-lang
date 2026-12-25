@@ -1,21 +1,25 @@
-// The AETHER compiler, written in AETHER. It is on its way: so far it reads
-// source text, finds what all names mean, and checks types and ownership.
-// `compiler/` has the complete one, which is written in Rust.
+// The AETHER compiler, written in AETHER. It checks and builds programs, also
+// itself. `compiler/` has the one written in Rust, which can do a bit more:
+// `aetherc/README.md` says what is missing.
 import std.{env, fs}
-import aetherc.{analysis, ast_text, lower, mir_text, names_text, parser, report}
+import aetherc.{analysis, ast_text, compile, library, lower, mir_text, names_text, parser, report}
 import aetherc.analysis.Analysis
 import aetherc.names.Names
+import aetherc.native.Compiled
 import aetherc.parser.Parsed
 
 extern "c" {
     end_program(status: i32) = "exit"
     limit(what: i32, most: [u64]): i32 = "setrlimit"
     limits(what: i32, edit most: [u64]): i32 = "getrlimit"
+    whole_path(name: str, edit to: [u8]): *u8 = "realpath"
 }
 
 const Usage: str = """
     usage: aetherc <command> <file.ae | package directory>...
 
+      build    make a program; `-o FILE` says where, `--emit-c` writes C code
+               instead
       check    report syntax, type and ownership errors
       types    show the type of every variable, and all type errors
       names    print all declarations and what their names mean; with `--all`,
@@ -31,10 +35,11 @@ main() {
     more_stack()
     var words = Vec[String].new()
     for a in env.args().skip(1) { words.push(String.from(a)) }
-    if words.len < 2 or not ["check", "types", "names", "mir", "tree", "tokens", "ast"].any(c => words[0] == c) {
+    if words.len < 2 or not ["build", "check", "types", "names", "mir", "tree", "tokens", "ast"].any(c => words[0] == c) {
         eprint(Usage)
         return stop(2)
     }
+    if words[0] == "build" { return build(words[1..<words.len]) }
     let command = copy words[0]
     var (errors, files, option) = (0usize, 0usize, false)
     for path in words[1..<words.len] {
@@ -64,6 +69,74 @@ more_stack() {
     trust "both lists have the two numbers that C expects" {
         if limits(Stack, edit now) == 0 { limit(Stack, [now[1].min(1 << 30), now[1]]) }
     }
+}
+
+build(words: [String]) {
+    var (path, to, emit) = (String.new(), String.new(), false)
+    var i = 0usize
+    while i < words.len {
+        let w = words[i].as_str()
+        i += 1
+        if w == "--emit-c" { emit = true } else if w == "-o" {
+            if i < words.len { to = String.from(words[i]) }
+            i += 1
+        } else if path.is_empty() { path = String.from(w) } else {
+            eprint(Usage)
+            return stop(2)
+        }
+    }
+    if path.is_empty() {
+        eprint(Usage)
+        return stop(2)
+    }
+    let read = analysis.load(path) catch { e -> {
+        eprint("error: {path}: {e}")
+        return stop(2)
+    } }
+    let runtime_file: String = "{library.folder()}/runtime.h"
+    let runtime = fs.read_text(runtime_file) catch { e -> {
+        eprint("error: {runtime_file}: {e}")
+        return stop(2)
+    } }
+    let a = analysis.checked(move read, WithGraphs)
+    var errors = show_mistakes(a)
+    if analysis.compiled(move a, runtime) is Some(c) {
+        errors = show_problems(c)
+        if errors == 0 {
+            // `src/hello.ae` becomes `hello` in the current directory.
+            if to.is_empty() { to = "{program_name(path)}{if emit { ".c" } else { "" }}" }
+            let problem = if emit { written(to, c.code) } else { compile.compile(c, to) }
+            if problem is Some(e) {
+                eprint("error: {to}: {e}")
+                stop(2)
+            }
+            return
+        }
+    }
+    eprint("{errors} error{if errors == 1 { "" } else { "s" }}; nothing was built")
+    stop(2)
+}
+
+written(path: str, text: str): String? {
+    fs.write(path, text.bytes()) catch { e -> { return Some("{e}") } }
+    None
+}
+
+program_name(path: str): String {
+    var b = [0u8; 4096]
+    let found = trust "there is room for the longest path" { not whole_path(path, edit b).is_null() }
+    let end = b.as_slice().find([0]) else 0
+    let name = library.module_name(str.from_utf8(b[0..<end]) else "")
+    if found and not name.is_empty() { name } else { String.from("program") }
+}
+
+// What can't be compiled yet
+show_problems(c: Compiled): usize {
+    for p in c.problems {
+        let s = c.sources[p.file]
+        eprint(report.show(s.file.path, s.parsed.src, p.what))
+    }
+    c.problems.len
 }
 
 // These return the number of errors.

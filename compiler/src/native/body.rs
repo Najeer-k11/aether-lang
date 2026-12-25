@@ -1491,11 +1491,9 @@ impl Gen<'_> {
             },
             Global::AbilityConst(a, name, t) => {
                 let t = self.ty(f, *t);
-                match self.infer().find_impl(t, *a, &[]) {
-                    Some((i, map)) if self.p.impl_(i).consts.contains_key(name) => {
+                match self.infer().known_impl(t, *a, &[]) {
+                    Some((i, types)) if self.p.impl_(i).consts.contains_key(name) => {
                         let id = self.p.impl_(i).consts[name];
-                        let mut types: Vec<(ParamId, Ty)> = map.into_iter().collect();
-                        types.sort_unstable();
                         let (e, from) = self.constant(id, &types.into());
                         self.convert(e, from, to)
                     }

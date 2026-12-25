@@ -1,0 +1,468 @@
+// The types of the standard library in C, and how its functions are written.
+//
+// The library itself has only signatures, so each function is written here,
+// for the types that it is used with. In that code, `$0`, `$1` and so on are
+// the arguments, `$R` is the type of the result, and `at` is where the
+// program calls the function.
+import aetherc.ast.List
+import aetherc.native.{Func, Gen, Glue, Key, Sig, Std, flat, plain_name, replaced, wide}
+import aetherc.program.say
+import aetherc.types.{AbilityId, FnId, NeverTy, NoTy, Subst, Ty, TyKind, UnitTy}
+
+// There is no code for something yet.
+export type NotWritten = | NoCode can Debug, Eq, Trivial
+NotWritten can Error
+NotWritten can Display { fmt(self, edit w: Formatter) = w.write("this isn't written yet") }
+
+// A call of a library function
+export type Call {
+    export types: Vec[Ty]        // of the arguments
+    export result: Ty
+    export owned: bool           // the first argument belongs to the call
+    export is_view: bool         // nobody cleans up the result
+}
+
+export const Nothing: str = "return ($R){{}};"
+export const Failure: str = "return ($R){{.failed = true}};"
+
+export there(e: str): String = "{{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = {e}; return r_; }}"
+export good(e: str): String = "{{ $R r_ = {{}}; r_.u.ok = {e}; return r_; }}"
+
+Call has {
+    export first(self): Ty = if self.types.first() is Some(t) { t } else { self.result }
+}
+
+Gen has {
+    // What a call passes besides the arguments: where new `^` values go, and
+    // for library functions the position
+    export ambient(edit self, f: Func, place: str): String = if f.library { "{place}, {self.at()}" } else { say(place) }
+
+    export library(edit self, key: Key, f: FnId, map: Subst, owned: bool, is_view: bool): Func {
+        let sig = self.signature(f, map)
+        let (owner, name) = self.library_name(f)
+        let c_name = self.fresh("lib_{plain_name(name)}_")
+        let func = Func(self.sym(c_name), sig, true)
+        self.funcs.insert(key, func)
+
+        let result = if self.p.fn_decl(f).is_subscript { say("void*") } else { self.c(sig.result) }
+        var head: String = "static {result} {c_name}(ae_region* amb, const char* at"
+        var call = Call(Vec[Ty].new(), sig.result, owned, is_view)
+        var args = Vec[String].new()
+        for (i, p) in self.params(sig).enumerate() {
+            head.write_fmt(", {self.param_type(p)} a{i}")
+            args.push(if self.by_value(p) { "a{i}" } else { "(*a{i})" })
+            call.types.push(p.ty)
+        }
+        head.push(')')
+        let here = self.at()
+        let is_ability = if self.p.fns[f.at()].owner is OfAbility(_) { true } else { false }
+        var body = String.new()
+        if self.p.fn_decl(f).foreign.is_some() { body = self.foreign(f, name, sig, args) } else {
+            body = self.written(is_ability, owner, name, call, map) catch { _ -> {
+                self.missing("`{owner}.{name}`")
+                return func
+            } }
+        }
+        // From the last on, so that `$1` isn't found in `$10`
+        var i = args.len
+        while i > 0 {
+            i -= 1
+            body = replaced(body, "${i}", args[i])
+        }
+        body = replaced(replaced(body, "$R", result), here, "at")
+        self.put_head("{head};")
+        self.put_code("{head} {{\n    {body}\n}}")
+        func
+    }
+
+    written(edit self, is_ability: bool, owner: str, name: str, call: Call, map: Subst): String ! NotWritten =
+        if is_ability { try self.of_ability(owner, name, call) } else { try self.function_body(owner, name, call, map) }
+
+    // Calls a C function. It gets a name of its own here, because the runtime
+    // may already know it with other types.
+    foreign(edit self, f: FnId, name: str, sig: Sig, places: [String]): String {
+        let Some(foreign) = self.p.fn_decl(f).foreign else { return String.new() }
+        if foreign.library is Some(l) {
+            let l = self.name(l.text)
+            if not self.libraries.contains(l) { self.libraries.push(move l) }
+        }
+        var (types, args) = (String.new(), String.new())
+        var (before, after) = (String.new(), String.new())
+        for (i, p) in self.params(sig).enumerate() {
+            let a = places[i].as_str()
+            let edits = p.convention == Edit or p.convention == Out
+            if i > 0 {
+                types.push_str(", ")
+                args.push_str(", ")
+            }
+            when self.kind(p.ty) {
+                Str -> {
+                    before.write_fmt("char s{i}[256]; char* c{i} = ae_c_text({a}, s{i}, sizeof s{i}, at); ")
+                    after.write_fmt("if (c{i} != s{i}) ae_free(c{i}); ")
+                    types.push_str("const char*")
+                    args.write_fmt("c{i}")
+                }
+                Slice(_) -> {
+                    types.push_str("void*")
+                    args.write_fmt("{a}.ptr")
+                }
+                _ -> {
+                    types.push_str(self.c(p.ty))
+                    if edits { types.push('*') }
+                    args.write_fmt("{if edits { "&" } else { "" }}{a}")
+                }
+            }
+        }
+        let nothing = self.is_unit(sig.result) or sig.result == NeverTy
+        let result = if nothing { say("void") } else { self.c(sig.result) }
+        let own = self.fresh("c_")
+        let symbol = if foreign.symbol is Some(s) { self.name(s.text) } else { say(name) }
+        self.put_head("extern {result} {own}({if types.is_empty() { "void" } else { types.as_str() }}) __asm__(\"{symbol}\");")
+        if nothing { "{before}{own}({args}); {after}return ($R){{}};" } else { "{before}{result} r_ = {own}({args}); {after}return r_;" }
+    }
+
+    // The type or module that a function belongs to, and its name
+    export library_name(edit self, f: FnId): (String, String) {
+        let info = self.p.fns[f.at()]
+        let name = self.name(info.name)
+        let of = when info.owner {
+            OfAbility(a) -> { return (self.name(self.p.abilities[a.at()].name), move name) }
+            OfImpl(i) -> self.p.impls[i.at()].ty
+            _ -> NoTy
+        }
+        let owner = when self.kind(of) {
+            Unknown -> self.name(self.p.modules[info.env.module.at()].path)
+            Adt(id, _) -> self.name(self.p.adts[id.at()].name)
+            Param(p) -> {
+                let bounds = self.p.params[p.at()].bounds
+                if bounds.count == 0 { String.new() } else {
+                    self.name(self.p.abilities[self.p.bounds[usize(bounds.from)].id.at()].name)
+                }
+            }
+            Slice(_) -> say("slice")
+            RawPtr(_, _) -> say("pointer")
+            Simd(_, _) -> say("simd")
+            Mask(_) -> say("mask")
+            _ -> self.p.show(of)
+        }
+        (move owner, move name)
+    }
+
+    // An ability of the library that isn't in the prelude
+    export std_ability(self, name: str): AbilityId? {
+        for (i, a) in self.p.abilities.enumerate() {
+            if self.p.text(a.name) == name and self.p.is_interface(a.env.module) { return Some(AbilityId(u32(i))) }
+        }
+        None
+    }
+
+    // What the type of an argument has in its brackets
+    export inside(self, t: Ty): Ty ! NotWritten {
+        let Adt(_, args) = self.kind(t) else { fail NoCode }
+        if args.count == 0 { fail NoCode }
+        self.first_type(args)
+    }
+
+    second_inside(self, args: List): Ty = if args.count > 1 { self.types_in(args)[1] } else { UnitTy }
+
+    // ---- Types ----
+
+    export library_type(edit self, t: Ty, args: List): String? {
+        let c: str = when self.std(t) {
+            StdString | StdVec | StdFormat | StdFormatter -> "ae_vec"
+            StdFixedString -> {
+                let n = self.const_int(self.first_type(args))
+                return Some(self.define(t, "struct {{ size_t len; uint8_t a[{n}]; }}"))
+            }
+            StdOwn if self.is_any(self.first_type(args)) -> "ae_any"
+            StdOwn | StdRegionCell | StdAtomic -> "void*"
+            StdRange -> "ae_range"
+            StdHandle -> "ae_handle"
+            StdDuration | StdInstant -> "int64_t"
+            StdGenerator | StdStream -> "ae_gen*"
+            StdMap | StdSet -> "ae_map"
+            StdPool -> "ae_pool"
+            StdRegion -> "ae_region*"
+            StdVolatile -> { return Some(self.c(self.first_type(args))) }
+            StdUtf8Error -> "ae_unit"
+            StdFile | StdTcpStream | StdTcpListener -> "int"
+            StdTask -> "ae_task*"
+            StdSender | StdReceiver -> "ae_channel*"
+            StdMutex | StdRwLock -> {
+                let inner = self.c(self.first_type(args))
+                return Some(self.define(t, "struct {{ {inner} v; bool held; ae_queue waiting; }}"))
+            }
+            StdSpscRing -> {
+                let inner = self.c(self.first_type(args))
+                let n = self.const_int(self.types_in(args)[1])
+                return Some(self.define(t, "struct {{ size_t from, len; {inner} a[{n}]; }}"))
+            }
+            StdSocketAddr -> "ae_address"
+            StdBufReader | StdBufWriter -> {
+                let inner = self.c(self.first_type(args))
+                return Some(self.define(t, "struct {{ {inner} to; ae_vec buffer; size_t from; }}"))
+            }
+            _ -> { return None }
+        }
+        Some(say(c))
+    }
+
+    export library_drop(edit self, t: Ty): String? {
+        let c = self.drop_code(t) catch { _ -> { return None } }
+        Some(move c)
+    }
+
+    drop_code(edit self, t: Ty): String ! NotWritten {
+        when self.std(t) {
+            StdString | StdFormat | StdFormatter -> say("ae_free_vec(p);")
+            StdVec -> {
+                let e = self.element(t) else fail NoCode
+                let (c, d) = (self.c(e), self.drop_at("x[i]", e))
+                if d.is_empty() { say("ae_free_vec(p);") } else {
+                    "if (p->cap) {{ {c}* x = p->data; for (size_t i = 0; i < p->len; i++) {d} ae_free(x); }}"
+                }
+            }
+            StdOwn -> {
+                let of = try self.inside(t)
+                if self.is_any(of) {
+                    self.need_kinds()
+                    return say("if (ae_kinds[p->type].drop) ae_kinds[p->type].drop(p->ptr); ae_free(p->ptr);")
+                }
+                let c = self.c(of)
+                "{self.drop_at("(*({c}*)*p)", of)}ae_free(*p);"
+            }
+            StdRegionCell | StdAtomic -> say("ae_free(*p);")
+            StdFile | StdTcpStream | StdTcpListener -> say("close(*p);")
+            StdTask -> say("ae_release(*p, (*p)->at, false);")
+            StdSender | StdReceiver -> {
+                let of = try self.inside(t)
+                let (c, one) = (self.c(of), self.drop_at("x[i]", of))
+                let all: String = if one.is_empty() { String.new() } else {
+                    "{c}* x = (*p)->items.data; for (size_t i = (*p)->first; i < (*p)->items.len; i++) {{ {one}}} "
+                }
+                "if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);"
+            }
+            StdMutex | StdRwLock -> self.drop_at("p->v", try self.inside(t))
+            StdSpscRing -> {
+                let one = self.drop_at("p->a[(p->from + i) % (sizeof p->a / sizeof *p->a)]", try self.inside(t))
+                if one.is_empty() { one } else { "for (size_t i = 0; i < p->len; i++) {{ {one}}}" }
+            }
+            StdBufReader | StdBufWriter -> {
+                var last = String.new()
+                if self.std(t) == StdBufWriter {
+                    let write = try self.buffer_out(t)
+                    let error = self.io_error() else fail NoCode
+                    last = "{self.c(error)} e_; {write}(0, {self.at()}, p, &e_); "
+                }
+                "{last}{self.drop_at("p->to", try self.inside(t))}ae_free_vec(&p->buffer);"
+            }
+            StdGenerator | StdStream -> say("ae_drop_gen(p);")
+            StdRegion -> say("ae_region_end(*p); ae_free(*p);")
+            StdMap | StdSet -> {
+                let (e, k, v) = try self.entry(t)
+                var one = self.drop_at("e->k", k)
+                one.push_str(self.drop_at("e->v", v))
+                let each: String = if one.is_empty() { one } else { "AE_ENTRIES({e}, p, e) {{ {one}}} " }
+                "{each}ae_free_table(p->table);"
+            }
+            StdPool -> {
+                let (s, of) = try self.slot_of(t)
+                let one = self.drop_at("x[i].v", of)
+                let each: String = if one.is_empty() { String.new() } else {
+                    "struct {s}* x = p->slots.data; for (size_t i = 0; i < p->slots.len; i++) if (x[i].live) {{ {one}}} "
+                }
+                "{each}ae_free_vec(&p->slots); ae_free_vec(&p->free);"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    export library_copy(edit self, t: Ty): String? {
+        let c = self.copy_code(t) catch { _ -> { return None } }
+        Some(move c)
+    }
+
+    copy_code(edit self, t: Ty): String ! NotWritten {
+        when self.std(t) {
+            StdString | StdFormat | StdFormatter -> say("*to = ae_owned_text(ae_text(p));")
+            StdVec -> {
+                let e = self.element(t) else fail NoCode
+                let c = self.c(e)
+                let start: String =
+                    "*to = (ae_vec){{0}}; if (!p->len) return; ae_reserve(to, p->len, sizeof({c})); to->len = p->len;"
+                if not self.drops(e) { return "{start} memcpy(to->data, p->data, p->len * sizeof({c}));" }
+                let one = self.copy_at("x[i]", "y[i]", e)
+                "{start} {c} *x = to->data, *y = p->data; for (size_t i = 0; i < p->len; i++) {{ {one}}}"
+            }
+            StdOwn -> {
+                let of = try self.inside(t)
+                if self.is_any(of) {
+                    self.need_kinds()
+                    return flat("""
+                        const ae_kind* k = &ae_kinds[p->type]; to->type = p->type; to->ptr = ae_alloc(k->size);
+                        k->copy(to->ptr, p->ptr);
+                        """)
+                }
+                let c = self.c(of)
+                let one = self.copy_at("(*x)", "(*({c}*)*p)", of)
+                "{c}* x = ae_alloc(sizeof *x); {one}*to = x;"
+            }
+            StdRegionCell | StdAtomic -> "*to = ae_box(*p, sizeof({self.c(try self.inside(t))}));"
+            StdGenerator | StdStream -> say("*to = ae_keep_gen(*p);")
+            StdMap | StdSet -> {
+                let (e, k, v) = try self.entry(t)
+                var one = self.copy_at("n->k", "e->k", k)
+                one.push_str(self.copy_at("n->v", "e->v", v))
+                "*to = (ae_map){{0}}; AE_ENTRIES({e}, p, e) {{ struct {e}* n = ae_add_entry(to, e->hash, sizeof *n); {one}}}"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    export library_debug(edit self, t: Ty): String? {
+        let c = self.debug_code(t) catch { _ -> { return None } }
+        Some(move c)
+    }
+
+    debug_code(edit self, t: Ty): String ! NotWritten {
+        when self.std(t) {
+            StdDuration -> say("ae_put_duration(out, *p);")
+            StdInstant -> say("ae_put_int(out, *p);")
+            StdHandle -> say("ae_put(out, \"Handle(\", 7); ae_put_int(out, p->index); ae_put_byte(out, ')');")
+            StdRange -> say("if (p->has_lo) ae_put_int(out, p->lo); ae_put(out, \"..<\", 3); if (p->has_hi) ae_put_int(out, p->hi);")
+            StdMap | StdSet -> {
+                let (e, k, v) = try self.entry(t)
+                var one = self.debug_at("e->k", k, "out")
+                if self.std(t) == StdMap {
+                    one.push_str("ae_put(out, \": \", 2); ")
+                    one.push_str(self.debug_at("e->v", v, "out"))
+                }
+                flat("""
+                    bool more = false; ae_put_byte(out, '{{'); AE_ENTRIES({e}, p, e) {{ if (more) ae_put(out, ", ", 2); more = true; {one}}}
+                    ae_put_byte(out, '}}');
+                    """)
+            }
+            StdPool | StdRegion | StdRegionCell | StdAtomic | StdVolatile | StdGenerator | StdStream | StdFormatter -> {
+                let Adt(id, _) = self.kind(t) else { fail NoCode }
+                let shown = self.p.text(self.p.adts[id.at()].name)
+                "ae_put(out, \"<{shown}>\", {shown.len + 2});"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    // The entries of a map or set: the name of the struct, and the types
+    export entry(edit self, t: Ty): (String, Ty, Ty) ! NotWritten {
+        let Adt(_, args) = self.kind(t) else { fail NoCode }
+        let (k, v) = (self.first_type(args), self.second_inside(args))
+        let name: String = "Entry{k.n}_{v.n}"
+        if self.is_new(name) {
+            let (ck, cv) = (self.c(k), self.c(v))
+            self.put_type("struct {name} {{ uint64_t hash; {ck} k; {cv} v; }};")
+        }
+        (move name, k, v)
+    }
+
+    export slot_of(edit self, t: Ty): (String, Ty) ! NotWritten {
+        let of = try self.inside(t)
+        let name: String = "Slot{of.n}"
+        if self.is_new(name) {
+            let c = self.c(of)
+            self.put_type("struct {name} {{ uint32_t generation; bool live; {c} v; }};")
+        }
+        (move name, of)
+    }
+
+    // The function that looks for a key: it gives the entry or null.
+    export finder(edit self, t: Ty): (String, String, Ty, Ty) ! NotWritten {
+        let (e, k, v) = try self.entry(t)
+        let name: String = "find_{e}"
+        if self.is_new(name) {
+            let (c, equal) = (self.c(k), self.equal_at("e->k", "(*k)", k))
+            let hash = self.hash_at("(*k)", k, "0x51ed270b7a1fu")
+            let head: String = "static struct {e}* {name}(ae_map* m, {c}* k, uint64_t* hash)"
+            self.put_head("{head};")
+            self.put_code("""
+                {head} {{
+                    uint64_t h = {hash} | 1;
+                    *hash = h;
+                    ae_table* t = m->table;
+                    if (!t) return 0;
+                    for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {{
+                        uint32_t n = t->index[i];
+                        if (!n) return 0;
+                        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
+                        n &= (uint32_t)t->mask;
+                        struct {e}* e = (struct {e}*)t->entries + (n - 1);
+                        if (e->hash == h && {equal}) return e;
+                    }}
+                }}
+                """)
+        }
+        (move name, move e, k, v)
+    }
+
+    // ---- Generators ----
+
+    // Creates a generator that has some fields. `next` stores an item in
+    // `out`; both see the fields as `g->name`.
+    export new_generator(edit self, fields: str, start: str, next: str, end: str, owned: str): String {
+        let g = self.fresh("Gen")
+        self.put_type("struct {g} {{ ae_gen head; ae_region* amb; const char* at; {fields} }};")
+        self.put_head("static bool next_{g}(ae_gen* head, void* out);")
+        let next = replaced(next, self.at(), "at")
+        self.put_code("""
+            static bool next_{g}(ae_gen* head, void* out) {{
+                struct {g}* g = (void*)head;
+                ae_region* amb = g->amb; const char* at = g->at; (void)amb; (void)at;
+                {next}
+            }}
+            """)
+        var clean = say("0")
+        if not end.is_empty() {
+            clean = "end_{g}"
+            self.put_head("static void end_{g}(ae_gen* head);")
+            self.put_code("static void end_{g}(ae_gen* head) {{ struct {g}* g = (void*)head; {end} }}")
+        }
+        "struct {g}* g = ae_new_gen(sizeof *g, next_{g}, {clean}, {owned}); g->amb = amb; g->at = at; {start} return (ae_gen*)g;"
+    }
+
+    export elements(edit self, slice: str, elem: Ty): String {
+        let c = self.c(elem)
+        self.new_generator(
+            "ae_slice s; size_t i;", say("g->s = {slice};"),
+            say("if (g->i >= g->s.len) return false; *({c}*)out = (({c}*)g->s.ptr)[g->i++]; return true;"), "", "false"
+        )
+    }
+
+    // Turns a range or a sequence into a generator.
+    export generator_from(edit self, from: Ty): String? {
+        let (e, t) = self.peel("v", from)
+        if self.std(t) == StdRange {
+            let a = self.inside(t) else { return None }
+            let c = self.c(a)
+            let most = wide(if self.int(a) is Some(i) { i.max() } else { i128.MAX })
+            return Some("return ae_count_up({e}, sizeof({c}), {most}, at);")
+        }
+        if self.kind(t) is Array(_, _) { return None }
+        let Some(slice) = self.slice_of(e, t) else { return None }
+        let Some(elem) = self.element(t) else { return None }
+        Some("ae_region* amb = 0; {self.elements(slice, elem)}")
+    }
+
+    // Stores something that is only looked at. It is copied if someone will
+    // clean up the new one but not the old one.
+    export keep(edit self, to: str, e: str, t: Ty, owned: str, is_view: bool): String {
+        if is_view or owned == "true" or not self.drops(t) { return "{to} = {e}; " }
+        let one = self.copy_at(to, e, t)
+        if owned == "false" { one } else { "if ({owned}) {to} = {e}; else {{ {one}}} " }
+    }
+
+    // Cleans up an item that nobody wants.
+    export discard(edit self, e: str, t: Ty, owned: str): String {
+        let drop = self.drop_at(e, t)
+        if drop.is_empty() or owned == "false" { return String.new() }
+        if owned == "true" { drop } else { "if ({owned}) {{ {drop}}} " }
+    }
+}
+

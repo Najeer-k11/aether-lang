@@ -32,7 +32,7 @@ main() {
 28.27
 ```
 
-**[Why it was born](#why-aether-was-born)** · **[Get started](docs/getting-started.md)** · **[The language in ten minutes](docs/language.md)** · **[All keywords](docs/keywords.md)** · [Examples](examples/) · [Specification](#the-specification)
+**[Why it was born](#why-aether-was-born)** · **[Get started](#get-started)** · **[The language in ten minutes](docs/language.md)** · **[All keywords](docs/keywords.md)** · [Examples](examples/) · [Specification](#the-specification)
 
 ## Why AETHER was born
 
@@ -47,7 +47,7 @@ AETHER is one answer.
 
 It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](benchmarks/README.md) say so.
 
-## Try it
+## Get started
 
 You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`.
 
@@ -55,12 +55,37 @@ You need Linux, a recent [Rust](https://rustup.rs), and `clang` or `gcc`.
 git clone https://github.com/Najeer-k11/aether-lang.git
 cd aether-lang/compiler
 cargo build --release
-./target/release/aetherc run ../examples/01_hello.ae                 # check a program and run it
-./target/release/aetherc build ../examples/04_types.ae -o types      # make a native program
+mkdir -p ~/.local/bin && cp target/release/aetherc ~/.local/bin/     # so that `aetherc` works everywhere
+cd ..
+aetherc run examples/01_hello.ae                 # check a program and run it
+aetherc build examples/04_types.ae -o types      # make a native program
 ./types
 ```
 
-[Getting started](docs/getting-started.md) goes on from here: your first program, your first app with a window, and programs with several files.
+| Command | What it does |
+|---|---|
+| `aetherc check file.ae` | only looks for mistakes |
+| `aetherc run file.ae` | checks a program and runs it at once; good for trying things, slow at heavy work |
+| `aetherc build file.ae -o name` | makes a small, fast program that needs nothing else to run |
+| `aetherc build file.ae --emit-c` | shows the C code instead |
+
+Instead of a file, each can also get the directory of a program with several files.
+
+[Getting started](docs/getting-started.md) goes on from here: your first program, your first app with a window, and programs with several files. There are [colors for VS Code](editors/vscode/), and [AETHER's own editor](apps/editor/) shows mistakes while you type.
+
+### When something is wrong
+
+Mistakes are found before the program runs, and the message says what to do:
+
+```
+error: `names` was moved and can't be used any more
+ --> notes.ae:4:13
+4 |     print("{names.len}")
+  |             ^^^^^^^^^
+3 |     let kept = move names
+  |                     ----- moved here
+  = help: write `copy` where it is moved to keep it
+```
 
 ## Real apps: a terminal and a code editor
 
@@ -82,14 +107,45 @@ Nine small programs, each written the usual way in every language, compared with
 
 Much of the lead comes from one program that sorts numbers; without it, it is 0.87x. AETHER loses to C in some of them. [All results, and why](benchmarks/README.md).
 
+## A compiler written in its own language
+
+The first compiler is written in Rust. There is now a second one in [`aetherc`](aetherc/), written in AETHER. The two give the same C code, byte for byte, for all programs in this repository, and the same messages about mistakes in code. More than 100,000 randomly changed programs didn't show a difference either.
+
+So AETHER can build itself, and the result builds the same program again.
+
+It is also a fair test of the language, because both do the same work the same way. This is the time and memory to turn a program into C code, before the C compiler starts:
+
+| Program | Rust | AETHER |
+|---|---:|---:|
+| The AETHER compiler itself, 22,000 lines | 957 ms, 164 MB | 422 ms, 97 MB |
+| The code editor | 192 ms, 64 MB | 128 ms, 39 MB |
+| The terminal | 261 ms, 78 MB | 167 ms, 48 MB |
+| "Hello, world!" | 3.8 ms, 12 MB | 2.1 ms, 12 MB |
+
+The Rust one is still the one to install: the new one can't `run` programs without building them yet, and doesn't have the check for editors.
+
 ## What works today
 
 This is young software. Expect changes and missing parts.
 
-- **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and [colors for VS Code](editors/vscode/).
+- **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
 - **Not yet:** anything but Linux, tasks on several processor cores, a package manager, and some of the specification, such as checked effects.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
+
+## What is where
+
+| Directory | Content |
+|---|---|
+| [`docs`](docs/) | Getting started, the language in ten minutes, all keywords |
+| [`examples`](examples/) | 19 programs, from "Hello, world!" to a chat |
+| [`apps`](apps/) | The terminal and the code editor |
+| [`compiler`](compiler/) | The compiler in Rust, with all tests |
+| [`compiler/std`](compiler/std/) | The standard library, also for windows |
+| [`aetherc`](aetherc/) | The compiler in AETHER |
+| [`benchmarks`](benchmarks/) | Speed, compared with other languages and with kitty |
+| [`editors`](editors/) | Colors and icons for VS Code |
+| [`spec`](spec/) | The whole design |
 
 ## The specification
 
@@ -120,7 +176,7 @@ cargo test --release                       # also runs every program in docs/
 cargo clippy --release --all-targets
 ```
 
-The tests need up to 6 GB of memory. The compiler has no dependencies; it is in [`compiler/src`](compiler/src/), written in Rust. It is [being moved to AETHER](aetherc/), which can check whole programs so far, but not build them. The parts of the library that are written in AETHER are in [`compiler/std`](compiler/std/).
+The tests need up to 6 GB of memory and a few minutes. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
 
 ## License
 

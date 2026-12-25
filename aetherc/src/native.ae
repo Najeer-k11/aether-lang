@@ -1,0 +1,998 @@
+// Writes a checked program as C.
+//
+// Every function is written out once for each set of types that it is used
+// with. The C compiler then turns the result, together with `runtime.h`, into
+// a program.
+//
+// How values look in C:
+// - A variable that is a view, or a parameter that is only borrowed, is a
+//   pointer. Small values without parts are passed as they are.
+// - A view inside another value, such as in the `String?` that `get` gives,
+//   is a copy of the bits that nobody cleans up. The checker makes sure that
+//   it is only read, and only while the original is there.
+// - A variable that needs cleaning up has a flag that says whether it holds
+//   a value.
+//
+// This file has the program as a whole, its types and its functions.
+// `glue.ae` and `convert.ae` have what values of every type can need,
+// `frames.ae`, `stmts.ae`, `makes.ae`, `closures.ae` and `decide.ae` the
+// bodies of functions, and `lib_types.ae`, `lib_plain.ae`, `lib_items.ae` and
+// `lib_system.ae` the library.
+import aetherc.analysis.{Mistake, Source}
+import aetherc.ast
+import aetherc.ast.{Convention, List, Span}
+import aetherc.facts.Facts
+import aetherc.frames.Environment
+import aetherc.mir.Graph
+import aetherc.names.{Nameless, Sym}
+import aetherc.ownership.Code
+import aetherc.program.{Infer, Program, say}
+import aetherc.syntax.{Diagnostic, Note}
+import aetherc.types.{
+    AbilityId, ConstId, FnId, ImplId, IntTy, Lists, ModId, NeverTy, NoTy, ParamId, Passed, StrTy, Subst, Ty, TyKind, TypeId,
+    U8Ty, UnitTy, pair_up
+}
+
+// Functions that exist for each type that needs them
+export type Glue =
+    | Drop
+    | Parts                      // drops the parts, but doesn't call the type's own `drop`
+    | Copy | Equal | Compare | Hash | Display | Debug | Default
+Glue can Eq, Hash, Trivial
+
+Glue has {
+    export name(self): str = when self {
+        Drop -> "drop", Parts -> "parts", Copy -> "copy", Equal -> "equal", Compare -> "compare", Hash -> "hash"
+        Display -> "display", Debug -> "debug", Default -> "default"
+    }
+}
+
+export type Sig { export params: List, export result: Ty } can Trivial // Types.params
+
+// A C function that can be called. One of the library also gets the position
+// of the call.
+export type Func { export name: Sym, export sig: Sig, export library: bool } can Trivial
+
+// What a C function was made for. The lists are in `Gen.args`.
+export type Key =
+    | OfFunction(FnId, List)
+    // Whether its first argument belongs to the call, and whether its result
+    // is a view
+    | OfLibrary(FnId, List, bool, bool)
+    | OfDynamic(FnId, List)      // the method behind an `any`
+    | OfConstant(ConstId, List)
+    | OfField(TypeId, u32)
+    | OfParam(FnId, u32, List)
+    | OfValue(FnId, List)        // a function as a value
+    | OfConversion(Ty, Ty)
+    | OfCheck(Ty, Ty)
+Key can Eq, Hash, Trivial
+
+// Where the graph of a body is: in `Code.bodies`, or in `Graphs.closures`
+export type BodyRef = InBodies(u32) | InClosures(u32) can Eq, Trivial
+
+// A body that has to be written
+export type Job {
+    export name: Sym
+    export body: BodyRef
+    export types: List           // Gen.args
+    export title: Sym
+    export module: ModId
+    export sig: Sig
+    export is_drop: bool
+    export around: Environment?  // of a closure
+} can Copy
+
+// A method that is called through `any`
+type Dynamic {
+    name: Sym
+    f: FnId
+    types: List                  // apart from that of `self`; Gen.args
+    param: ParamId
+    done: usize
+} can Trivial
+
+// Types of the library that look different in C
+export type Std =
+    | NoStd | OtherStd | StdString | StdVec | StdFormat | StdFormatter | StdFixedString | StdOwn | StdRegionCell | StdAtomic
+    | StdRange | StdHandle | StdDuration | StdInstant | StdGenerator | StdStream | StdMap | StdSet | StdPool | StdRegion
+    | StdVolatile | StdUtf8Error | StdFile | StdTcpStream | StdTcpListener | StdTask | StdSender | StdReceiver | StdMutex
+    | StdRwLock | StdSpscRing | StdSocketAddr | StdBufReader | StdBufWriter | StdOption | StdErrno
+Std can Eq, Trivial
+
+std_type(name: str): Std = when name {
+    "String" -> StdString, "Vec" -> StdVec, "Format" -> StdFormat, "Formatter" -> StdFormatter
+    "FixedString" -> StdFixedString, "Own" -> StdOwn, "RegionCell" -> StdRegionCell, "Atomic" -> StdAtomic
+    "Range" -> StdRange, "Handle" -> StdHandle, "Duration" -> StdDuration, "Instant" -> StdInstant
+    "Generator" -> StdGenerator, "Stream" -> StdStream, "Map" -> StdMap, "Set" -> StdSet, "Pool" -> StdPool
+    "Region" -> StdRegion, "Volatile" -> StdVolatile, "Utf8Error" -> StdUtf8Error, "File" -> StdFile
+    "TcpStream" -> StdTcpStream, "TcpListener" -> StdTcpListener, "Task" -> StdTask, "Sender" -> StdSender
+    "Receiver" -> StdReceiver, "Mutex" -> StdMutex, "RwLock" -> StdRwLock, "SpscRing" -> StdSpscRing
+    "SocketAddr" -> StdSocketAddr, "BufReader" -> StdBufReader, "BufWriter" -> StdBufWriter, "Option" -> StdOption
+    "Errno" -> StdErrno, _ -> OtherStd
+}
+
+// Something that can't be compiled yet, and where it is
+type Problem { module: ModId, span: Span, message: String } can Eq
+
+// The C code of a program and the libraries that it needs. With problems,
+// there is no code.
+export type Compiled {
+    export code: String
+    export libraries: Vec[String]
+    export problems: Vec[Mistake]
+    export sources: Vec[Source]
+}
+
+export type Gen {
+    export p: Program
+    export facts: Vec[Facts]
+    export code: Code
+    export args: Lists[(ParamId, Ty)]    // what the parameters of functions stand for, sorted
+    stds: Vec[Std]                       // for each type of the program
+    fn_bodies: Vec[u32?]                 // for each function; Code.bodies
+    export const_bodies: Map[ConstId, u32]
+    export field_bodies: Map[(TypeId, u32), u32]
+    export param_bodies: Map[(FnId, u32), u32]
+
+    sources: Vec[Source]
+    files: Vec[ModId]
+    lines: Vec[Vec[usize]]               // where the lines of each file start
+
+    structs: String
+    heads: String
+    text: String
+    names: Map[Ty, String]
+    export glues: Map[(Glue, Ty), String]
+    export funcs: Map[Key, Func]
+    jobs: Vec[Job]
+    anys: Vec[Ty]                        // types that are used behind `any`
+    any_done: usize
+    dynamics: Vec[Dynamic]
+    export needs_drop: Map[Ty, bool]
+    written: Set[String]                 // helpers that are there already
+    count: usize
+
+    // Whether tasks can be stopped, so that every function on the way has to
+    // clean up and return
+    export stops: bool
+    export waits: Vec[bool]              // functions that may wait for something
+
+    export module: ModId
+    export span: Span
+    export title: Sym
+    here: String                         // the last answer of `at`, and for which place it was
+    here_for: (ModId, u32, Sym)
+    problems: Vec[Problem]
+    export libraries: Vec[String]        // from `extern "c" from "..."`, for the functions that are used
+}
+
+export generate(
+    move p: Program, move facts: Vec[Facts], move code: Code, move sources: Vec[Source], files: [ModId], runtime: str
+): Compiled {
+    var p = move p
+    let main = p.names.add("main")
+    var stds = Vec[Std].new()
+    for t in p.adts { stds.push(if p.is_interface(t.env.module) { std_type(p.text(t.name)) } else { NoStd }) }
+    var lines = Vec[Vec[usize]].new()
+    for s in sources {
+        var starts = Vec[usize].from([0])
+        for (i, b) in s.parsed.src.bytes().enumerate() { if b == b'\n' { starts.push(i + 1) } }
+        lines.push(move starts)
+    }
+    let functions = p.fns.len
+    let first = files.first() else ModId(0)
+    var g = Gen(
+        move p, move facts, move code, Lists[(ParamId, Ty)].new(), move stds, Vec[u32?].filled(None, len: functions),
+        Map[ConstId, u32].new(), Map[(TypeId, u32), u32].new(), Map[(FnId, u32), u32].new(), move sources, Vec[ModId].from(files),
+        move lines, String.new(), String.new(), String.new(), Map[Ty, String].new(), Map[(Glue, Ty), String].new(),
+        Map[Key, Func].new(), Vec[Job].new(), Vec[Ty].new(), 0, Vec[Dynamic].new(), Map[Ty, bool].new(), Set[String].new(), 0,
+        false, Vec[bool].filled(false, len: functions), first, Span(0, 0), main, String.new(), (first, u32.MAX, Nameless),
+        Vec[Problem].new(), Vec[String].new()
+    )
+    g.args.add([])
+    g.find_bodies()
+    g.find_waits()
+    g.program()
+    var note = String.new()
+    if not g.libraries.is_empty() {
+        note.push_str("/* Needs")
+        for l in g.libraries { note.write_fmt(" -l{l}") }
+        note.push_str(" */\n")
+    }
+    let all: String = if g.problems.is_empty() { "{note}{runtime}\n{g.structs}\n{g.heads}\n{g.text}" } else { String.new() }
+    let Gen(
+        _, _, _, _, _, _, _, _, _, sources, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, problems, libraries
+    ) = move g
+    var mistakes = Vec[Mistake].new()
+    for q in problems {
+        // Something in the library is shown in the first file.
+        var file = 0usize
+        for (i, m) in files.enumerate() { if m == q.module { file = i } }
+        mistakes.push(Mistake(file, Diagnostic(q.span.start, q.span.end, copy q.message, String.new(), Vec[Note].new())))
+    }
+    Compiled(move all, move libraries, move mistakes, move sources)
+}
+
+// A string literal of C
+export literal(bytes: [u8]): String {
+    var to = String.with_capacity(bytes.len + 2)
+    to.push('"')
+    for b in bytes {
+        when b {
+            b'"' | b'\\' -> {
+                to.push('\\')
+                to.push(char(b))
+            }
+            b'?' -> to.push_str("\\?")
+            32..=126 -> to.push(char(b))
+            // Always three digits, so that it can't run into what follows
+            _ -> to.write_fmt("\\{b:03o}")
+        }
+    }
+    to.push('"')
+    to
+}
+
+export wide(n: i128): String {
+    if n == i128.MIN { return say("(-(i128)1 << 126) * 2") }
+    if n > i128(i64.MIN) and n <= i128(i64.MAX) { return "{n}ll" }
+    if n < 0 { return "(-(i128){wide(-n)})" }
+    if n <= i128(u64.MAX) { return "{n}ull" }
+    "(((i128){(n >> 64).truncate[u64]()}ull << 64) | {n.truncate[u64]()}ull)"
+}
+
+export width_of(i: IntTy): u32 = if i.bits == 0 { 64 } else { u32(i.bits) }
+
+// How C rounds the number of bits up
+export stored_bits(i: IntTy): u32 {
+    var bits = 8u32
+    while bits < width_of(i) { bits *= 2 }
+    bits
+}
+
+// Code that is written in several lines here, but is one line in C
+export flat(text: str): String {
+    var to = String.with_capacity(text.len)
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 { to.push(' ') }
+        to.push_str(if i > 0 { line.trim_start() } else { line })
+    }
+    to
+}
+
+export replaced(text: str, from: str, by: str): String {
+    var to = String.with_capacity(text.len)
+    var rest = text
+    while rest.find(from) is Some(i) {
+        to.push_str(rest[0..<i])
+        to.push_str(by)
+        rest = rest[i + from.len..<rest.len]
+    }
+    to.push_str(rest)
+    to
+}
+
+// The letters and digits of a name
+export plain_name(name: str): String {
+    var to = String.new()
+    for b in name.bytes() { if b >= b'0' and b <= b'9' or b | 32 >= b'a' and b | 32 <= b'z' { to.push(char(b)) } }
+    to
+}
+
+Gen has {
+    // ---- The program ----
+
+    find_bodies(edit self) {
+        for i in self.code.bodies.indices() {
+            let n = u32(i)
+            when self.code.bodies[i].0 {
+                OfFn(f) -> { self.fn_bodies[f.at()] = Some(n) }
+                OfConst(c) -> { self.const_bodies.insert(c, n) }
+                OfField(t, k) -> { self.field_bodies.insert((t, k), n) }
+                OfParam(f, k) -> { self.param_bodies.insert((f, k), n) }
+            }
+        }
+    }
+
+    export fn_body(self, f: FnId): u32? = self.fn_bodies[f.at()]
+
+    export graph(self, b: BodyRef): Graph from self = when b {
+        InBodies(i) -> self.code.bodies[usize(i)].1
+        InClosures(i) -> self.code.g.closures[usize(i)].graph
+    }
+
+    main_function(self): FnId? {
+        for (i, f) in self.p.fns.enumerate() {
+            if f.owner == NoOwner and f.params.count == 0 and self.p.text(f.name) == "main" and not self.p.is_interface(f.env.module) {
+                return Some(FnId(u32(i)))
+            }
+        }
+        None
+    }
+
+    program(edit self) {
+        let Some(f) = self.main_function() else { return self.problem("the program has no function `main`") }
+        let main = self.function(f, self.args.add([]))
+        let result = self.c(main.sig.result)
+        var start: String = "static void ae_program(void) {{\n    {result} r = {self.name(main.name)}(0);\n"
+        if self.p.kind(main.sig.result) is Fallible(_, e) {
+            let debug = self.glue(Debug, e)
+            start.write_fmt("""
+                    if (r.failed) {{
+                        ae_vec text = {{0}};
+                        ae_put(&text, "error: ", 7);
+                        {debug}(&r.u.error, &text);
+                        ae_print_error(ae_text(&text));
+                        ae_status = 1;
+                    }}
+
+                """)
+        }
+        start.push_str("}}\nint main(int argc, char** argv) {{ return ae_start(argc, argv, ae_program); }}\n")
+        var next = 0usize
+        repeat {
+            if next < self.jobs.len {
+                let job = copy self.jobs[next]
+                next += 1
+                self.write_body(job)
+            } else if not self.behind_any() { break }
+            if self.count > 200_000 {
+                self.problem("this program needs too many copies of its generic functions")
+                break
+            }
+        }
+        self.any_tables()
+        self.text.push_str(start)
+    }
+
+    // Functions for the types that turned up behind `any` since the last
+    // time. Says whether there were any.
+    behind_any(edit self): bool {
+        var more = false
+        while self.any_done < self.anys.len {
+            let t = self.anys[self.any_done]
+            self.any_done += 1
+            more = true
+            for g in BehindAny { if self.has_glue(g, t) { self.glue(g, t) } }
+        }
+        for d in 0..<self.dynamics.len {
+            while self.dynamics[d].done < self.anys.len {
+                let t = self.anys[self.dynamics[d].done]
+                self.dynamics[d].done += 1
+                more = true
+                self.method_behind(d, t)
+            }
+        }
+        more
+    }
+
+    // The function that `any` calls for this type. It takes a pointer.
+    method_behind(edit self, d: usize, t: Ty): String? {
+        let d = self.dynamics[d]
+        let OfAbility(a) = self.p.fns[d.f.at()].owner else { return None }
+        var types = Vec[(ParamId, Ty)].from(self.args.items(d.types))
+        var args = Vec[Ty].new()
+        for p in self.p.params_in(self.p.abilities[a.at()].params) {
+            for (q, u) in types { if q == p { args.push(u) } }
+        }
+        let args = self.p.types.lists.add(args)
+        self.start_over()
+        if not self.p.implements(t, a, args) { return None }
+        types.push((d.param, t))
+        types.sort()
+        let func = self.function(d.f, self.args.add(types))
+        let target = self.name(func.name)
+        let params = self.params(func.sig)
+        let small = not params.is_empty() and params[0].convention == Read and self.is_small(params[0].ty)
+        if not func.library and not small { return Some(move target) }
+        let name: String = "{target}_by_pointer"
+        if self.is_new(name) {
+            let (result, c) = (self.c(func.sig.result), self.c(t))
+            var head = say("ae_region* amb, void* a0")
+            var list: String = "{self.ambient(func, "amb")}, {if small { "*({c}*)a0" } else { say("a0") }}"
+            for i in 1..<params.len {
+                head.write_fmt(", {self.param_type(params[i])} a{i}")
+                list.write_fmt(", a{i}")
+            }
+            self.put_head("static {result} {name}({head});")
+            self.put_code("static {result} {name}({head}) {{ return {target}({list}); }}")
+        }
+        Some(move name)
+    }
+
+    any_tables(edit self) {
+        if self.anys.is_empty() { return }
+        var to = say("const ae_kind ae_kinds[] = {{\n")
+        for i in 0..<self.anys.len {
+            let t = self.anys[i]
+            to.write_fmt("    {{sizeof({self.c(t)})")
+            for g in BehindAny {
+                if self.has_glue(g, t) { to.write_fmt(", (void*){self.glue(g, t)}") } else { to.push_str(", 0") }
+            }
+            to.push_str("}},\n")
+        }
+        to.push_str("}};\n")
+        for d in 0..<self.dynamics.len {
+            to.write_fmt("void* const {self.name(self.dynamics[d].name)}_table[] = {{")
+            for i in 0..<self.anys.len {
+                if i > 0 { to.push_str(", ") }
+                if self.method_behind(d, self.anys[i]) is Some(f) { to.write_fmt("(void*){f}") } else { to.push('0') }
+            }
+            to.push_str("}};\n")
+        }
+        self.text.push_str(to)
+    }
+
+    // ---- Helpers ----
+
+    export put_type(edit self, line: str) {
+        self.structs.push_str(line)
+        self.structs.push('\n')
+    }
+
+    export put_head(edit self, line: str) {
+        self.heads.push_str(line)
+        self.heads.push('\n')
+    }
+
+    export put_code(edit self, line: str) {
+        self.text.push_str(line)
+        self.text.push('\n')
+    }
+
+    export put_text(edit self, text: str) { self.text.push_str(text) }
+
+    // Whether a helper with this name isn't there yet. From now on, it is.
+    export is_new(edit self, name: str): bool = self.written.insert(String.from(name))
+
+    // Nothing is said twice.
+    export problem(edit self, message: str) {
+        let (module, span) = (self.module, self.span)
+        if self.problems.any(p => p.module == module and p.span.start == span.start and p.message == message) { return }
+        self.problems.push(Problem(module, span, String.from(message)))
+    }
+
+    export missing(edit self, what: str) { self.problem("{what} isn't available in native code yet") }
+
+    export fresh(edit self, prefix: str): String {
+        self.count += 1
+        "{prefix}{self.count}"
+    }
+
+    export name(self, s: Sym): String = String.from(self.p.text(s))
+    export sym(edit self, name: str): Sym = self.p.names.add(name)
+
+    // The current position as a C string
+    export at(edit self): String {
+        let now = (self.module, self.span.start, self.title)
+        if self.here_for != now {
+            self.here_for = now
+            self.here = self.place()
+        }
+        copy self.here
+    }
+
+    place(self): String {
+        var place = String.new()
+        for (i, m) in self.files.enumerate() {
+            if m != self.module { continue }
+            let src = self.sources[i].parsed.src.as_str()
+            let start = usize(self.span.start).min(src.len)
+            let lines = self.lines[i].as_slice()
+            // The last line that starts before
+            var (lo, hi) = (0usize, lines.len)
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if lines[mid] <= start { lo = mid } else { hi = mid }
+            }
+            place.write_fmt("{self.sources[i].file.path}:{lo + 1}:{src[lines[lo]..<start].chars().count() + 1}")
+            break
+        }
+        if place.is_empty() { place.push_str(self.p.text(self.p.modules[self.module.at()].path)) }
+        place.write_fmt(" in `{self.p.text(self.title)}`")
+        literal(place.bytes())
+    }
+
+    // Forgets what the last question about types has found out.
+    export start_over(edit self) {
+        self.p.i.vars.clear()
+        self.p.i.log.clear()
+    }
+
+    export kind(self, t: Ty): TyKind = self.p.types.kind(t)
+    export types_in(self, l: List): [Ty] from self = self.p.types.lists.items(l)
+    export first_type(self, l: List): Ty = self.p.types.lists.items(l)[0]
+    export params(self, s: Sig): Vec[Passed] = Vec.from(self.p.types.params.items(s.params))
+    export std(self, t: Ty): Std = if self.kind(t) is Adt(id, _) { self.stds[id.at()] } else { NoStd }
+
+    export has_ability(edit self, t: Ty, name: str): bool {
+        self.start_over()
+        self.p.has_ability(t, name)
+    }
+
+    // The block that gives a type an ability, and what its parameters stand for
+    export known_impl(edit self, t: Ty, a: AbilityId, args: List): (ImplId, Vec[(ParamId, Ty)])? {
+        self.start_over()
+        let Some((i, map)) = self.p.find_impl(t, a, args) else { return None }
+        var types = copy map.pairs
+        types.sort_by((x, y) => x.0.cmp(y.0))
+        for k in types.indices() { types[k].1 = self.p.full(types[k].1) }
+        Some((i, move types))
+    }
+
+    export subst(edit self, t: Ty, map: Subst): Ty {
+        let t = self.p.types.subst(t, map)
+        self.start_over()
+        self.p.full(t)
+    }
+
+    export map_of(self, types: List): Subst = Subst(Vec.from(self.args.items(types)))
+    export is_generator(self, t: Ty): bool = when self.std(t) { StdGenerator | StdStream -> true, _ -> false }
+    export is_unit(self, t: Ty): bool = t == UnitTy or t == NeverTy or t == NoTy
+    export is_any(self, t: Ty): bool = if self.kind(t) is Any(_, _) { true } else { false }
+
+    // What an `Own` holds
+    export owned(edit self, t: Ty): Ty? = self.p.first_of(t, OwnType)
+
+    export const_int(edit self, t: Ty): i128 {
+        if self.kind(t) is ConstInt(n) { return n }
+        self.problem("the size of this array isn't known")
+        0
+    }
+
+    // The names and types of the fields of a record or variant
+    export parts_of(edit self, id: TypeId, args: List, variant: u32?): Vec[(Sym, Ty)] {
+        let map = pair_up(self.p.params_in(self.p.adts[id.at()].env.params), self.types_in(args))
+        let fields = when (self.p.shape(id), variant) {
+            (Record(l), _) -> l
+            (Variants(l), Some(v)) -> self.p.variants[usize(l.from + v)].fields
+            _ -> ast.Empty
+        }
+        var found = Vec[(Sym, Ty)].with_capacity(usize(fields.count))
+        for i in fields.indices() {
+            let f = self.p.fields[i]
+            let t = self.subst(f.ty, map)
+            found.push((f.name, t))
+        }
+        found
+    }
+
+    // Program.variants
+    export variants(edit self, id: TypeId): List? = if self.p.shape(id) is Variants(l) { Some(l) } else { None }
+
+    // Whether a value of the type says which variant it is
+    export has_variants(edit self, t: Ty): bool =
+        if self.kind(t) is Adt(id, _) { self.variants(id).is_some() } else { false }
+
+    export distinct(edit self, t: Ty): Ty? {
+        let Adt(id, args) = self.kind(t) else { return None }
+        let Distinct(base) = self.p.shape(id) else { return None }
+        let map = pair_up(self.p.params_in(self.p.adts[id.at()].env.params), self.types_in(args))
+        Some(self.subst(base, map))
+    }
+
+    // The type that is left without limits and new names
+    export base(edit self, t: Ty): Ty {
+        var t = t
+        repeat {
+            if self.kind(t) is Refined(b, _, _) { t = b } else {
+                let Some(b) = self.distinct(t) else { return t }
+                t = b
+            }
+        }
+    }
+
+    // What a sequence consists of
+    export element(self, t: Ty): Ty? = when self.kind(t) {
+        Slice(e) | Array(e, _) -> Some(e)
+        Str -> Some(U8Ty)
+        Adt(_, args) -> when self.std(t) {
+            StdVec -> Some(self.first_type(args))
+            StdString | StdFixedString | StdFormat | StdSocketAddr -> Some(U8Ty)
+            _ -> None
+        }
+        _ -> None
+    }
+
+    export is_text(self, t: Ty): bool =
+        t == StrTy or (when self.std(t) { StdString | StdFixedString | StdFormat | StdSocketAddr -> true, _ -> false })
+
+    // A sequence as an `ae_slice`
+    export slice_of(edit self, e: str, t: Ty): String? = when self.kind(t) {
+        Str | Slice(_) -> Some(String.from(e))
+        Array(_, n) -> Some("(ae_slice){{(void*)({e}).a, {self.const_int(n)}}}")
+        _ -> when self.std(t) {
+            StdVec | StdString | StdFormat -> Some("(ae_slice){{({e}).data, ({e}).len}}")
+            StdFixedString | StdSocketAddr -> Some("(ae_slice){{(void*)({e}).a, ({e}).len}}")
+            _ -> None
+        }
+    }
+
+    // Follows the pointers in front of a value.
+    export peel(edit self, e: str, t: Ty): (String, Ty) {
+        var (e, t) = (String.from(e), t)
+        repeat {
+            let to = when self.kind(t) {
+                Refined(b, _, _) -> {
+                    t = b
+                    continue
+                }
+                RegionPtr(to) -> to
+                _ -> {
+                    let Some(to) = self.owned(t) else { return (move e, t) }
+                    to
+                }
+            }
+            if not self.is_any(to) { e = "(*({self.c(to)}*){e})" }
+            t = to
+        }
+    }
+
+    // ---- Types ----
+
+    // Small values that are passed as they are instead of by a pointer
+    export is_small(self, t: Ty): bool = self.is_unit(t) or (when self.kind(t) {
+        Bool | Char | Int(_) | Float(_) | Refined(_, _, _) | RawPtr(_, _) | RegionPtr(_) | Str | Slice(_) | Function(_, _)
+            | Any(_, _) -> true
+        _ -> false
+    })
+
+    export by_value(self, p: Passed): bool = p.convention == Move or p.convention == Read and self.is_small(p.ty)
+
+    export param_type(edit self, p: Passed): String {
+        let name = self.c(p.ty)
+        if self.by_value(p) { name } else { "{name}*" }
+    }
+
+    export int(self, t: Ty): IntTy? = when self.kind(t) {
+        Int(i) -> Some(i)
+        Refined(t, _, _) -> self.int(t)
+        _ -> None
+    }
+
+    // The C type of a type. Its definition is written when it is first used.
+    export c(edit self, t: Ty): String {
+        if self.names.get(t) is Some(n) { return copy n }
+        let name = self.new_type(t)
+        self.names.insert(t, copy name)
+        name
+    }
+
+    // Whether this is an optional pointer that is never null. It needs no tag:
+    // in C, `tag` is the pointer itself, and 0 is `None`.
+    is_bare(edit self, t: Ty): bool {
+        let Some(inner) = self.p.in_option(t) else { return false }
+        let to = if self.kind(inner) is RegionPtr(to) { Some(to) } else { self.owned(inner) }
+        if to is Some(to) { not self.is_any(to) } else { false }
+    }
+
+    // The number of the variant that `e` has
+    export tag(edit self, e: str, t: Ty): String = if self.is_bare(t) { "({e}.tag != 0)" } else { "{e}.tag" }
+
+    record(edit self, parts: [Ty]): String {
+        var to = say("struct {{ ")
+        for (i, t) in parts.enumerate() { to.write_fmt("{self.c(t)} f{i}; ") }
+        to.push('}')
+        to
+    }
+
+    export define(edit self, t: Ty, definition: str): String {
+        let shown = replaced(replaced(self.p.show(t), "*/", "* /"), "\n", " ")
+        self.put_type("typedef {definition} T{t.n}; /* {shown} */")
+        "T{t.n}"
+    }
+
+    new_type(edit self, t: Ty): String = when self.kind(t) {
+        Unknown | Never -> say("ae_unit")
+        Bool -> say("bool")
+        Char -> say("uint32_t")
+        Str | Slice(_) -> say("ae_slice")
+        Int(i) -> when stored_bits(i) {
+            128 -> say(if i.signed { "i128" } else { "u128" })
+            n -> if i.signed { "int{n}_t" } else { "uint{n}_t" }
+        }
+        Float(16) -> say("_Float16")
+        Float(32) -> say("float")
+        Float(_) -> say("double")
+        Refined(b, _, _) -> self.c(b)
+        Simd(e, n) -> self.define(t, "struct {{ {self.c(e)} a[{n}]; }}")
+        Mask(n) -> self.define(t, "struct {{ bool a[{n}]; }}")
+        Tuple(l) if l.count == 0 -> say("ae_unit")
+        Tuple(l) -> self.define(t, self.record(Vec.from(self.types_in(l))))
+        Array(e, n) -> self.define(t, "struct {{ {self.c(e)} a[{self.const_int(n)}]; }}")
+        Function(_, _) -> say("ae_fn")
+        RegionPtr(to) | RawPtr(_, to) -> say(if self.is_any(to) { "ae_any" } else { "void*" })
+        Any(_, _) -> say("ae_any")
+        Fallible(ok, error) ->
+            self.define(t, "struct {{ bool failed; union {{ {self.c(ok)} ok; {self.c(error)} error; }} u; }}")
+        ErrorSet(l) -> {
+            var r = say("struct {{ uint8_t tag; union {{ ")
+            for i in 0..<l.count {
+                let m = self.types_in(l)[usize(i)]
+                r.write_fmt("{self.c(m)} m{i}; ")
+            }
+            r.push_str("}} u; }}")
+            self.define(t, r)
+        }
+        Adt(id, args) -> {
+            if self.library_type(t, args) is Some(c) { return c }
+            self.own_type(t, id, args)
+        }
+        _ -> {
+            self.problem("the size of `{self.p.show(t)}` isn't known")
+            say("ae_unit")
+        }
+    }
+
+    own_type(edit self, t: Ty, id: TypeId, args: List): String {
+        when self.p.shape(id) {
+            Distinct(_) -> {
+                let base = self.distinct(t) else t
+                return self.c(base)
+            }
+            Record(_) -> {
+                var parts = Vec[Ty].new()
+                for (_, u) in self.parts_of(id, args, None) { parts.push(u) }
+                if parts.is_empty() { return say("ae_unit") }
+                let r = self.record(parts)
+                self.define(t, r)
+            }
+            Variants(_) if self.is_bare(t) -> self.define(t, "union {{ uintptr_t tag; union {{ struct {{ void* f0; }} v1; }} u; }}")
+            Variants(vs) -> {
+                var r: String = "struct {{ {if vs.count > 256 { "uint32_t" } else { "uint8_t" }} tag; union {{ "
+                for v in 0..<vs.count {
+                    var parts = Vec[Ty].new()
+                    for (_, u) in self.parts_of(id, args, Some(v)) { parts.push(u) }
+                    if not parts.is_empty() { r.write_fmt("{self.record(parts)} v{v}; ") }
+                }
+                r.push_str("}} u; }}")
+                self.define(t, r)
+            }
+            _ if self.p.type_decl(id).like_c -> {
+                self.problem("only C knows what is in a `{self.p.show(t)}`, so it can only be used through a pointer")
+                say("ae_unit")
+            }
+            _ -> {
+                self.missing("the type `{self.p.show(t)}`")
+                say("ae_unit")
+            }
+        }
+    }
+
+    // The number that an `any` with a value of this type has
+    export any_id(edit self, t: Ty): usize {
+        for (i, x) in self.anys.enumerate() { if x == t { return i } }
+        self.need_kinds()
+        self.anys.push(t)
+        self.anys.len - 1
+    }
+
+    export need_kinds(edit self) {
+        if not self.is_new("kinds") { return }
+        self.put_type(flat("""
+            typedef struct {{ size_t size; void (*drop)(void*); void (*copy)(void*, const void*);
+            void (*display)(const void*, ae_vec*); void (*debug)(const void*, ae_vec*); }} ae_kind;
+            """))
+        self.put_type("extern const ae_kind ae_kinds[];")
+    }
+
+    // ---- Which function a call reaches ----
+
+    export signature(edit self, f: FnId, map: Subst): Sig {
+        let info = self.p.fns[f.at()]
+        let (ret, errors) = if self.code.results[f.at()] is Some(r) { r } else { (info.ret else UnitTy, info.errors else NeverTy) }
+        var params = Vec[Passed].new()
+        if info.self_convention is Some(c) {
+            let c: Convention = if self.p.fn_decl(f).is_subscript { Edit } else { c }
+            params.push(Passed(c, self.subst(info.env.self_ty else NoTy, map)))
+        }
+        for i in info.params.indices() {
+            let p = self.p.param_sigs[i]
+            params.push(Passed(p.convention, self.subst(p.ty, map)))
+        }
+        var result = self.subst(ret, map)
+        let errors = self.subst(errors, map)
+        let fallible = if self.kind(result) is Fallible(_, _) { true } else { false }
+        if errors != NeverTy and not fallible { result = self.p.types.make(Fallible(result, errors)) }
+        Sig(self.p.types.params.add(params), result)
+    }
+
+    // The implementation of an ability's method for a type
+    export method(edit self, f: FnId, a: AbilityId, map: Subst): (FnId, List)? {
+        let info = self.p.fns[f.at()]
+        let Some(self_ty) = map.get(self.p.abilities[a.at()].self_param) else { return None }
+        var args = Vec[Ty].new()
+        for p in self.p.params_in(self.p.abilities[a.at()].params) { args.push(map.get(p) else NoTy) }
+        let Some((i, types)) = self.known_impl(self_ty, a, self.p.types.lists.add(args)) else { return None }
+        let Some(g) = self.p.impls[i.at()].fns.get(info.name) else { return None }
+        // The method's own parameters are the same, in this order.
+        let other = self.p.fns[g.at()]
+        var types = move types
+        let own = (info.generics.count - info.outer).min(other.generics.count - other.outer)
+        for k in 0..<own {
+            let from = self.p.param_ids[usize(info.generics.from + info.outer + k)]
+            let to = self.p.param_ids[usize(other.generics.from + other.outer + k)]
+            types.push((to, map.get(from) else NoTy))
+        }
+        types.sort()
+        Some((g, self.args.add(types)))
+    }
+
+    export function(edit self, f: FnId, types: List): Func = self.function_for(f, types, false, true)
+
+    // `owned`: the first argument belongs to the call. `is_view`: nobody
+    // cleans up the result.
+    export function_for(edit self, f: FnId, types: List, owned: bool, is_view: bool): Func {
+        if self.funcs.get(OfFunction(f, types)) is Some(found) { return found }
+        let map = self.map_of(types)
+        let info = self.p.fns[f.at()]
+        if info.owner is OfAbility(a) and self.method(f, a, map) is Some((g, types)) {
+            return self.function_for(g, types, owned, is_view)
+        }
+        let Some(body) = self.fn_body(f) else {
+            let key: Key = OfLibrary(f, types, owned, is_view)
+            if self.funcs.get(key) is Some(found) { return found }
+            return self.library(key, f, map, owned, is_view)
+        }
+        var is_drop = false
+        if info.owner is OfImpl(i) and self.p.impls[i.at()].bound is Some(b) { is_drop = b.id == self.p.lang_ability("Drop") }
+        let name = self.fresh("f_{plain_name(self.p.text(info.name))}_")
+        let sig = self.signature(f, map)
+        let func = Func(self.sym(name), sig, false)
+        self.funcs.insert(OfFunction(f, types), func)
+        self.declare(name, sig, self.p.fn_decl(f).is_subscript)
+        self.jobs.push(Job(func.name, InBodies(body), types, info.name, info.env.module, sig, is_drop, None))
+        func
+    }
+
+    export add_job(edit self, move job: Job) { self.jobs.push(move job) }
+
+    // Calls the method that belongs to what is behind an `any`.
+    export dynamic(edit self, f: FnId, types: List, param: ParamId): Func {
+        var others = Vec[(ParamId, Ty)].new()
+        for x in self.args.items(types) { if x.0 != param { others.push(x) } }
+        let others = self.args.add(others)
+        if self.funcs.get(OfDynamic(f, others)) is Some(found) { return found }
+        let sig = self.signature(f, self.map_of(types))
+        let name = self.fresh("dyn")
+        self.need_kinds()
+        let result = self.c(sig.result)
+        var (head, list, args) = (say("ae_region* amb"), say("ae_region*"), say("amb"))
+        let params = self.params(sig)
+        let reads = not params.is_empty() and params[0].convention == Read
+        for (i, x) in params.enumerate() {
+            let c = self.param_type(x)
+            head.write_fmt(", {c} a{i}")
+            if i == 0 {
+                list.push_str(", void*")
+                args.push_str(if reads { ", a0.ptr" } else { ", a0->ptr" })
+            } else {
+                list.write_fmt(", {c}")
+                args.write_fmt(", a{i}")
+            }
+        }
+        // A small value is passed as it is, so it is unpacked in between.
+        let kind = if reads { "a0.type" } else { "a0->type" }
+        self.put_head("extern void* const {name}_table[];")
+        self.put_head("static {result} {name}({head});")
+        self.put_code("static {result} {name}({head}) {{ return (({result}(*)({list})){name}_table[{kind}])({args}); }}")
+        let func = Func(self.sym(name), sig, false)
+        self.funcs.insert(OfDynamic(f, others), func)
+        if params.is_empty() or params[0].convention == Move { self.missing("a method that takes over an `any` value") }
+        self.dynamics.push(Dynamic(func.name, f, others, param, 0))
+        func
+    }
+
+    // A function as a value: it takes an environment that it ignores.
+    export function_value(edit self, f: FnId, types: List): String {
+        if self.funcs.get(OfValue(f, types)) is Some(found) { return self.name(found.name) }
+        let target = self.function(f, types)
+        let name = self.fresh("value")
+        let result = self.c(target.sig.result)
+        var (head, args) = (say("ae_env* env, ae_region* amb"), self.ambient(target, "amb"))
+        for (i, x) in self.params(target.sig).enumerate() {
+            head.write_fmt(", {self.param_type(x)} a{i}")
+            args.write_fmt(", a{i}")
+        }
+        self.put_head("static {result} {name}({head});")
+        self.put_code("static {result} {name}({head}) {{ (void)env; return {self.name(target.name)}({args}); }}")
+        self.funcs.insert(OfValue(f, types), Func(self.sym(name), target.sig, false))
+        name
+    }
+
+    // The memory of a constant or static, which gets its value when it is
+    // first used
+    export constant(edit self, c: ConstId, types: List): (String, Ty) {
+        if self.funcs.get(OfConstant(c, types)) is Some(found) { return ("(*{self.name(found.name)}())", found.sig.result) }
+        let map = self.map_of(types)
+        let Some(body) = self.const_bodies.get(c) else {
+            self.missing("this constant of the library")
+            return (say("(*(ae_unit*)0)"), UnitTy)
+        }
+        let info = self.p.consts[c.at()]
+        let from = self.subst(self.graph(InBodies(body)).locals[0].ty, map)
+        let to = if info.ty is Some(t) { self.subst(t, map) } else { from }
+        let name = self.fresh("const")
+        let ctype = self.c(to)
+        let sig = Sig(self.p.types.params.add([]), to)
+        self.funcs.insert(OfConstant(c, types), Func(self.sym(name), sig, false))
+        self.put_head("static {ctype}* {name}(void);")
+        if self.simple_constant(InBodies(body), to) is Some(simple) {
+            self.put_code("static inline {ctype}* {name}(void) {{ static {ctype} v = {simple}; return &v; }}")
+            return ("(*{name}())", to)
+        }
+        let init = self.initializer(body, types, info.env.module, from)
+        let value = self.convert("{init}(0)", from, to)
+        self.put_code("""
+            static inline {ctype}* {name}(void) {{
+                static {ctype} v;
+                static bool done;
+                if (AE_UNLIKELY(!done)) {{ v = {value}; done = true; }}
+                return &v;
+            }}
+            """)
+        ("(*{name}())", to)
+    }
+
+    // The function that computes a constant or default
+    export initializer(edit self, body: u32, types: List, module: ModId, result: Ty): String {
+        let name = self.fresh("init")
+        let sig = Sig(self.p.types.params.add([]), result)
+        self.declare(name, sig, false)
+        let title = self.sym("constant")
+        self.jobs.push(Job(self.sym(name), InBodies(body), types, title, module, sig, false, None))
+        name
+    }
+
+    // The first line of a function. A `subscript` gives a pointer.
+    export head(edit self, name: str, sig: Sig, is_subscript: bool): String {
+        let result = if is_subscript { say("void*") } else { self.c(sig.result) }
+        var to: String = "static {result} {name}(ae_region* amb"
+        for (i, x) in self.params(sig).enumerate() { to.write_fmt(", {self.param_type(x)} l{i + 1}") }
+        to.push(')')
+        to
+    }
+
+    declare(edit self, name: str, sig: Sig, is_subscript: bool) { self.put_head("{self.head(name, sig, is_subscript)};") }
+
+    // The type of a function with the environment in front
+    export code_type(edit self, f: Ty): (String, Sig) {
+        let Function(params, result) = self.kind(f) else {
+            self.problem("this isn't a function")
+            return (say("ae_unit(*)(void)"), Sig(self.p.types.params.add([]), UnitTy))
+        }
+        let sig = Sig(params, result)
+        var to: String = "{self.c(result)}(*)(ae_env*, ae_region*"
+        for x in self.params(sig) { to.write_fmt(", {self.param_type(x)}") }
+        to.push(')')
+        (move to, sig)
+    }
+
+    // Calls a function value from inside the library, which can't be stopped
+    // halfway.
+    export call_value(edit self, f: str, ty: Ty, args: [str]): String {
+        let call = self.call_directly(f, ty, args)
+        if not self.stops { return call }
+        let Function(_, r) = self.kind(ty) else { return call }
+        "({{ ae_current->shield++; {self.c(r)} o__ = {call}; ae_current->shield--; o__; }})"
+    }
+
+    // Calls a function value. The arguments are places.
+    export call_directly(edit self, f: str, ty: Ty, args: [str]): String {
+        let (cast, sig) = self.code_type(ty)
+        var to: String = "(({cast})({f}).code)(({f}).env, amb"
+        self.put_args(sig, args, edit to)
+        to
+    }
+
+    // Adds places as the arguments of a call, and ends it.
+    export put_args(self, sig: Sig, args: [str], edit to: String) {
+        let params = self.p.types.params.items(sig.params)
+        for i in 0..<params.len.min(args.len) { to.write_fmt(", {if self.by_value(params[i]) { "" } else { "&" }}{args[i]}") }
+        to.push(')')
+    }
+}
+
+// What `any` needs of the type behind it
+const BehindAny: [Glue; 4] = [Drop, Copy, Display, Debug]

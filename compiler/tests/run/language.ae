@@ -1011,3 +1011,61 @@ main() {
 }
 //> 0
 //> 2
+
+//// abilities of generic types
+ability Named {
+    const KIND: str
+    name(self): String
+}
+type Box[T] { x: T }
+[T: Display] Box[T] can Named {
+    const KIND: str = "box"
+    name(self): String = "box {self.x}"
+}
+[T: Display] Box[T] can Display { fmt(self, edit f: Formatter) { f.write("<{self.x}>") } }
+type Pair[A, B] { a: A, b: B }
+[A: Ord, B: Ord] Pair[A, B] can Eq { eq(self, other: Pair[A, B]): bool = self.b == other.b and self.a == other.a }
+[A, B] Pair[A, B] can Drop { drop(move self) { print("gone") } }
+show[N: Named](n: N) { print("{N.KIND}: {n.name()}") }
+main() {
+    show(Box(3))
+    show(Box(Box("deep")))
+    print(Box("a").name())
+    print("{Box(2.5)}")
+    let one = Pair(1, String.from("x"))
+    let two = Pair(1, String.from("x"))
+    print(one == two)
+}
+//> box: box 3
+//> box: box <deep>
+//> box a
+//> <2.5>
+//> true
+//> gone
+//> gone
+
+//// values that a branch gives and nobody uses
+type Loud { name: String }
+Loud can Drop { drop(move self) { print("drop {self.name}") } }
+make(n: i32): Loud = Loud("number {n}")
+find(n: i32): Loud ! String = make(n)
+main() {
+    let kept = make(0)
+    for a in 1..<4 {
+        when a { 1 -> print("one"), 2 -> make(a), _ -> kept }
+        if a == 3 { make(a) } else { print("other") }
+    }
+    let more: Loud? = Some(make(7))
+    if more.is_some() { more else make(8) }
+    if kept.name.is_empty() { print("empty") } else { find(4) else make(9) }
+    print("end")
+}
+//> one
+//> other
+//> drop number 2
+//> other
+//> drop number 3
+//> drop number 4
+//> end
+//> drop number 7
+//> drop number 0

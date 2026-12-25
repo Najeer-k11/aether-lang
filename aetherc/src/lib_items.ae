@@ -1,0 +1,452 @@
+// Functions of the library in C that go through items: those of slices,
+// generators and collections.
+import aetherc.lib_types.{Call, NotWritten, Nothing, there}
+import aetherc.native.{Gen, Glue, flat}
+import aetherc.program.say
+import aetherc.types.{CharTy, IntTy, Ty, TyKind, U8Ty}
+
+// What a function goes through: a slice or a generator
+type Items {
+    ty: Ty
+    export c: String
+    start: String
+    generates: bool
+}
+
+Items has {
+    head(self): str = if self.generates { "while (ae_next(g, &v_))" } else { "for (; p_ < end_; p_++)" }
+    // The current item
+    item(self): str = if self.generates { "v_" } else { "(*p_)" }
+    // Whether the item belongs to whoever gets it
+    owned(self): str = if self.generates { "g->owned" } else { "false" }
+}
+
+const End: str = "ae_drop_gen(&g->from);"
+
+Gen has {
+    export items(edit self, e: str, t: Ty): Items ! NotWritten {
+        if self.is_generator(t) {
+            let ty = try self.inside(t)
+            let c = self.c(ty)
+            let start: String = "ae_gen* g = {e}; {c} v_; "
+            return Items(ty, move c, move start, true)
+        }
+        let ty = self.element(t) else fail NoCode
+        let c = self.c(ty)
+        let s = self.slice_of(e, t) else fail NoCode
+        let start: String = "ae_slice s = {s}; {c} *p_ = s.ptr, *end_ = p_ + s.len; "
+        Items(ty, move c, move start, false)
+    }
+
+    // What slices and generators have in common
+    sequence(edit self, name: str, call: Call): String ! NotWritten {
+        let it = try self.items("$0", call.first())
+        let (ty, head, v, owned) = (it.ty, it.head(), it.item(), it.owned())
+        let (c, start) = (it.c.as_str(), it.start.as_str())
+        let drop = self.discard(v, ty, owned)
+        when name {
+            "any" | "all" -> {
+                let test = self.call_value("$1", call.types[1], [v])
+                let (not_, answer) = if name == "any" { ("", "true") } else { ("!", "false") }
+                "{start}{head} {{ bool yes = {test}; {drop}if ({not_}yes) return {answer}; }} return {name == "all"};"
+            }
+            "count" -> {
+                let one: String = if call.types.len > 1 { "n += {self.call_value("$1", call.types[1], [v])}; " } else { say("n++; ") }
+                "size_t n = 0; {start}{head} {{ {one}{drop}}} return n;"
+            }
+            "fold" -> {
+                let next = self.call_value("$2", call.types[2], ["acc_", v])
+                let old = self.drop_at("acc_", call.result)
+                "{start}$R acc_ = $1; {head} {{ $R n_ = {next}; {old}{drop}acc_ = n_; }} return acc_;"
+            }
+            "reduce" -> {
+                let next = self.call_value("$1", call.types[1], ["acc_", v])
+                let first = self.keep("acc_", v, ty, owned, call.is_view)
+                // The result may be one of the two, or a view of them.
+                let new = self.keep("n_", "o_", ty, "!ae_views($1)", call.is_view)
+                let old = if call.is_view { String.new() } else { self.drop_at("acc_", ty) }
+                let drop = if call.is_view { String.new() } else { drop }
+                flat("""
+                    {start}{c} acc_; bool any = false; {head} {{ if (!any) {{ any = true; {first}continue; }}
+                    {c} o_ = {next}, n_; {new}{old}{drop}acc_ = n_; }} if (!any) {Nothing} {there("acc_")}
+                    """)
+            }
+            "sum" -> {
+                let next = self.binary(Add, "acc_", v, ty, ty, ty)
+                let (first, old) = (self.keep("acc_", v, ty, owned, false), self.drop_at("acc_", ty))
+                let is_number = when self.kind(ty) { Int(_) | Float(_) -> true, _ -> self.std(ty) == StdDuration }
+                let nothing = if is_number { "return 0;" } else { "ae_trap(at, \"the sum of no elements isn't known for this type\");" }
+                flat("""
+                    {start}$R acc_; bool any = false; {head} {{ if (!any) {{ any = true; {first}continue; }}
+                    $R n_ = {next}; {old}{drop}acc_ = n_; }} if (!any) {nothing} return acc_;
+                    """)
+            }
+            "max" | "min" -> {
+                let test = if name == "max" { ">" } else { "<" }
+                let compare = self.compare_at(v, "best_", ty)
+                let loser = self.discard("best_", ty, owned)
+                let last = self.keep("n_", "best_", ty, owned, call.is_view)
+                flat("""
+                    {start}{c} best_; bool any = false; {head} {{ if (!any || {compare} {test} 0) {{ if (any) {{ {loser}}}
+                    best_ = {v}; any = true; }} else {{ {drop}}} }} if (!any) {Nothing} {c} n_; {last}{there("n_")}
+                    """)
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    // A generator that gets its items from another one
+    adapter(edit self, name: str, call: Call, from: str, ty: Ty): String ! NotWritten {
+        let c = self.c(ty)
+        let o = self.c(try self.inside(call.result))
+        let drop = self.discard("v_", ty, "g->from->owned")
+        let made: String = when name {
+            "map" -> {
+                let value = self.call_value("g->f", call.types[1], ["v_"])
+                let drop = self.discard("v_", ty, "g->from->owned && !ae_views(g->f)")
+                self.new_generator(
+                    "ae_gen* from; ae_fn f;", "g->from = from; g->f = ae_keep_fn($1);",
+                    say("{c} v_; if (!ae_next(g->from, &v_)) return false; *({o}*)out = {value}; {drop}return true;"),
+                    say("{End} ae_drop_fn(&g->f);"), "!ae_views($1)"
+                )
+            }
+            "filter" -> {
+                let test = self.call_value("g->f", call.types[1], ["v_"])
+                self.new_generator(
+                    "ae_gen* from; ae_fn f;", "g->from = g->head.from = from; g->head.kind = AE_SAME; g->f = ae_keep_fn($1);",
+                    say("{c} v_; while (ae_next(g->from, &v_)) {{ if ({test}) {{ *({o}*)out = v_; return true; }} {drop}}} return false;"),
+                    say("{End} ae_drop_fn(&g->f);"), "from->owned"
+                )
+            }
+            "enumerate" -> self.new_generator(
+                "ae_gen* from; size_t i;", "g->from = g->head.from = from; g->head.kind = AE_SECOND;",
+                say("{c} v_; if (!ae_next(g->from, &v_)) return false; {o}* o = out; o->f0 = g->i++; o->f1 = v_; return true;"),
+                End, "from->owned"
+            )
+            "take" -> self.new_generator(
+                "ae_gen* from; size_t left;", "g->from = g->head.from = from; g->head.kind = AE_SAME; g->left = $1;",
+                "if (!g->left) return false; g->left--; return ae_next(g->from, out);", End, "from->owned"
+            )
+            "skip" -> self.new_generator(
+                "ae_gen* from; size_t left;", "g->from = g->head.from = from; g->head.kind = AE_SAME; g->left = $1;",
+                say("for (; g->left; g->left--) {{ {c} v_; if (!ae_next(g->from, &v_)) return false; {drop}}} return ae_next(g->from, out);"),
+                End, "from->owned"
+            )
+            "step_by" -> {
+                let next = flat("""
+                    if (g->more) for (size_t i = 1; i < g->step; i++) {{ {c} v_; if (!ae_next(g->from, &v_)) return false; {drop}}}
+                    g->more = true; return ae_next(g->from, out);
+                    """)
+                let made = self.new_generator(
+                    "ae_gen* from; size_t step; bool more;", "g->from = g->head.from = from; g->head.kind = AE_SAME; g->step = $1;",
+                    next, End, "from->owned"
+                )
+                "if ($1 == 0) ae_trap(at, \"the step must be at least 1\"); {made}"
+            }
+            "rev" -> {
+                let left = self.discard("(*v_)", ty, "g->head.owned")
+                let clean: String = if left.is_empty() { String.new() } else {
+                    "while (g->all.len) {{ {c}* v_ = ({c}*)g->all.data + --g->all.len; {left}}} "
+                }
+                let start = flat("""
+                    {c} v_; while (ae_next(from, &v_)) {{ ae_reserve(&g->all, 1, sizeof({c})); (({c}*)g->all.data)[g->all.len++] = v_; }}
+                    ae_drop_gen(&from);
+                    """)
+                let made = self.new_generator(
+                    "ae_vec all;", start,
+                    say("if (!g->all.len) return false; *({c}*)out = (({c}*)g->all.data)[--g->all.len]; return true;"),
+                    say("{clean}ae_free_vec(&g->all);"), "from->owned"
+                )
+                flat("""
+                    if (ae_turn(from, at)) return from;
+                    if (ae_can_edit(from)) ae_trap(at, "changing elements from the last to the first isn't available in native code yet"); {made}
+                    """)
+            }
+            _ -> fail NoCode
+        }
+        "ae_gen* from = {from}; {made}"
+    }
+
+    export generator(edit self, name: str, call: Call): String ! NotWritten {
+        let it = try self.items("$0", call.first())
+        let ty = it.ty
+        if call.owned {
+            when name {
+                "map" | "filter" | "enumerate" | "take" | "skip" | "step_by" | "rev" -> { return try self.adapter(name, call, "$0", ty) }
+                _ -> {}
+            }
+        }
+        let (c, start) = (it.c.as_str(), it.start.as_str())
+        let drop = self.discard("v_", ty, "g->owned")
+        let give = self.keep("n_", "v_", ty, "g->owned", call.is_view)
+        let next: String = "if (!ae_next(g, &v_)) {Nothing} {c} n_; {give}{there("n_")}"
+        when name {
+            "next" -> "{start}{next}"
+            "nth" -> "{start}for (size_t i = 0; i < $1; i++) {{ if (!ae_next(g, &v_)) {Nothing} {drop}}} {next}"
+            "last" -> {
+                let old = self.discard("last_", ty, "g->owned")
+                let give = self.keep("n_", "last_", ty, "g->owned", call.is_view)
+                flat("""
+                    {start}{c} last_, n_; bool any = false; while (ae_next(g, &v_)) {{ if (any) {{ {old}}} last_ = v_; any = true; }}
+                    if (!any) {Nothing} {give}{there("n_")}
+                    """)
+            }
+            "collect" -> {
+                let one = self.keep("(*n_)", "v_", ty, "g->owned", call.is_view)
+                flat("""
+                    {start}ae_vec all = {{0}}; while (ae_next(g, &v_)) {{ ae_reserve(&all, 1, sizeof({c}));
+                    {c}* n_ = ({c}*)all.data + all.len++; {one}}} return all;
+                    """)
+            }
+            _ -> try self.sequence(name, call)
+        }
+    }
+
+    export slice(edit self, name: str, call: Call): String ! NotWritten {
+        let ty = self.element(call.first()) else fail NoCode
+        let c = self.c(ty)
+        let x: String = "{c}* x = $0.ptr; "
+        when name {
+            "is_empty" -> say("return $0.len == 0;")
+            "as_slice" -> say("return $0;")
+            "first" | "last" | "get" -> {
+                let (test, i) = when name {
+                    "first" -> ("!$0.len", "0")
+                    "last" -> ("!$0.len", "$0.len - 1")
+                    _ -> ("$1 >= $0.len", "$1")
+                }
+                let give = self.keep("n_", say("x[{i}]"), ty, "false", call.is_view)
+                "if ({test}) {Nothing} {x}{c} n_; {give}{there("n_")}"
+            }
+            "each" -> self.elements("$0", ty)
+            "indices" -> say("return ($R){{0, (i128)$0.len, true, true}};")
+            "enumerate" | "map" | "filter" -> {
+                let f = self.fresh("each")
+                let made = self.elements("s", ty)
+                self.put_head("static ae_gen* {f}(ae_region* amb, const char* at, ae_slice s);")
+                self.put_code("static ae_gen* {f}(ae_region* amb, const char* at, ae_slice s) {{ {made} }}")
+                try self.adapter(name, call, say("{f}(amb, at, $0)"), ty)
+            }
+            "split_at" -> flat("""
+                if (AE_UNLIKELY($1 > $0.len)) ae_trap(at, "position %zu is out of bounds: the length is %zu", $1, $0.len);
+                return ($R){{{{$0.ptr, $1}}, {{({c}*)$0.ptr + $1, $0.len - $1}}}};
+                """)
+            "windows" | "chunks" -> {
+                let next = if name == "windows" {
+                    flat("""
+                        if (g->s.len < g->n || g->i > g->s.len - g->n) return false;
+                        *(ae_slice*)out = (ae_slice){{({c}*)g->s.ptr + g->i++, g->n}}; return true;
+                        """)
+                } else {
+                    flat("""
+                        size_t left = g->s.len - g->i; if (!left) return false; if (left > g->n) left = g->n;
+                        *(ae_slice*)out = (ae_slice){{({c}*)g->s.ptr + g->i, left}}; g->i += left; return true;
+                        """)
+                }
+                let made = self.new_generator("ae_slice s; size_t n, i;", "g->s = $0; g->n = $1;", next, "", "false")
+                "if (AE_UNLIKELY($1 == 0)) ae_trap(at, \"the size must be at least 1\"); {made}"
+            }
+            "swap" -> flat("""
+                size_t far = $1 > $2 ? $1 : $2; if (AE_UNLIKELY(far >= $0.len))
+                ae_trap(at, "index %zu is out of bounds: the length is %zu", far, $0.len);
+                {x}{c} t_ = x[$1]; x[$1] = x[$2]; x[$2] = t_; return ($R){{}};
+                """)
+            "reverse" -> flat("""
+                {x}for (size_t i = 0; i < $0.len / 2; i++) {{ {c} t_ = x[i]; x[i] = x[$0.len - 1 - i]; x[$0.len - 1 - i] = t_; }} return ($R){{}};
+                """)
+            "fill" -> {
+                let (one, old) = (self.copy_at("n_", "$1", ty), self.drop_at("x[i]", ty))
+                "{x}for (size_t i = 0; i < $0.len; i++) {{ {c} n_; {one}{old}x[i] = n_; }} return ($R){{}};"
+            }
+            "sort" | "sort_by" -> try self.sort(name == "sort", call, ty, c, x)
+            "contains" -> {
+                let same = self.equal_at("x[i]", "$1", ty)
+                "{x}for (size_t i = 0; i < $0.len; i++) if ({same}) return true; return false;"
+            }
+            "find" if ty == U8Ty -> "size_t i = ae_find($0, $1, 0); if (i == AE_NONE) {Nothing} {there("i")}"
+            "find" -> {
+                let same = self.equal_at("x[i + j]", "y_[j]", ty)
+                flat("""
+                    {x}{c}* y_ = $1.ptr; for (size_t i = 0; $1.len <= $0.len && i <= $0.len - $1.len; i++) {{ size_t j = 0;
+                    while (j < $1.len && {same}) j++; if (j == $1.len) {there("i")} }} {Nothing}
+                    """)
+            }
+            "starts_with" -> {
+                let same = self.equal_at("x[i]", "y_[i]", ty)
+                flat("""
+                    {x}{c}* y_ = $1.ptr; if ($1.len > $0.len) return false;
+                    for (size_t i = 0; i < $1.len; i++) if (!({same})) return false; return true;
+                    """)
+            }
+            "binary_search" -> {
+                let compare = self.compare_at("x[mid]", "$1", ty)
+                flat("""
+                    {x}size_t lo = 0, hi = $0.len; while (lo < hi) {{ size_t mid = (lo + hi) / 2; int o = {compare};
+                    if (!o) {there("mid")} if (o < 0) lo = mid + 1; else hi = mid; }} {Nothing}
+                    """)
+            }
+            "copy_within" -> flat("""
+                i128 from = $1.has_lo ? $1.lo : 0, end = $1.has_hi ? $1.hi : (i128)$0.len, n = $0.len;
+                if (AE_UNLIKELY(from < 0 || from > end || end > n || (i128)$2 + end - from > n))
+                ae_trap(at, "copying %s..<%s to %zu goes out of bounds: the length is %zu", AE_SHOW(from, true), AE_SHOW(end, true), $2, $0.len);
+                {x}memmove(x + $2, x + from, (size_t)(end - from) * sizeof *x); return ($R){{}};
+                """)
+            "copy_from" -> flat("""
+                if (AE_UNLIKELY($0.len != $1.len)) ae_trap(at, "the lengths differ: %zu and %zu", $0.len, $1.len);
+                if ($0.len) memmove($0.ptr, $1.ptr, $0.len * sizeof({c})); return ($R){{}};
+                """)
+            _ -> try self.sequence(name, call)
+        }
+    }
+
+    sort(edit self, plain: bool, call: Call, ty: Ty, c: str, x: str): String ! NotWritten {
+        let i = if ty == CharTy { Some(IntTy(false, 32, Trap)) } else { self.int(ty) }
+        if plain and i is Some(i) and i.bits <= 64 {
+            let bits: u32 = if i.bits == 0 { 64 } else { u32(i.bits) }
+            let sign = if i.signed { 1u64 << (bits - 1) } else { 0 }
+            return "ae_sort_{bits}($0.ptr, $0.len, {sign}u); return ($R){{}};"
+        }
+        let small = self.is_less(plain, call, ty, "t_", "x[j - 1]")
+        let next = self.is_less(plain, call, ty, "from[mid]", "from[mid - 1]")
+        let less = self.is_less(plain, call, ty, "from[j]", "from[i]")
+        // Runs of 8 are sorted by moving each item to its place. Then pairs
+        // of runs are merged until there is only one.
+        flat("""
+            {x}size_t n = $0.len; if (n < 2) return ($R){{}};
+            for (size_t i = 1; i < n; i++) {{ {c} t_ = x[i]; size_t j = i;
+            for (; j > (i & ~(size_t)7) && {small}; j--) x[j] = x[j - 1]; x[j] = t_; }}
+            if (n <= 8) return ($R){{}}; {c}* from = x; {c}* other = ae_alloc(n * sizeof *x); {c}* to = other;
+            for (size_t w = 8; w < n; w = w > n / 2 ? n : w * 2) {{ for (size_t a = 0; a < n;) {{
+            size_t mid = n - a < w ? n : a + w, end = n - mid < w ? n : mid + w, i = a, j = mid, k = a;
+            if (mid == end || !({next})) {{ memcpy(to + a, from + a, (end - a) * sizeof *x); a = end; continue; }}
+            while (i < mid && j < end) {{ if ({less}) to[k++] = from[j++]; else to[k++] = from[i++]; }}
+            if (i < mid) memcpy(to + k, from + i, (mid - i) * sizeof *x);
+            if (j < end) memcpy(to + k, from + j, (end - j) * sizeof *x); a = end; }}
+            {c}* t_ = from; from = to; to = t_; }}
+            if (from != x) memcpy(x, from, n * sizeof *x); ae_free(other); return ($R){{}};
+            """)
+    }
+
+    is_less(edit self, plain: bool, call: Call, ty: Ty, a: str, b: str): String =
+        if plain { "{self.compare_at(a, b, ty)} < 0" } else { "{self.call_value("$1", call.types[1], [a, b])}.tag == 0" }
+
+    // ---- Collections ----
+
+    // Adds copies of the elements of the slice `s` to the end of `to`.
+    add_copies(edit self, to: str, ty: Ty, c: str): String {
+        let one = self.copy_at("n_[i]", "f_[i]", ty)
+        flat("""
+            ae_reserve(&{to}, s.len, sizeof({c})); {c} *n_ = ({c}*){to}.data + {to}.len, *f_ = s.ptr;
+            for (size_t i = 0; i < s.len; i++) {{ {one}}} {to}.len += s.len;
+            """)
+    }
+
+    export vector(edit self, name: str, call: Call): String ! NotWritten {
+        let ty = try self.inside(if self.std(call.first()) == StdVec { call.first() } else { call.result })
+        let c = self.c(ty)
+        let x: String = "{c}* x = $0.data; "
+        when name {
+            "new" -> say("return ($R){{0}};")
+            "with_capacity" -> "$R r_ = {{0}}; ae_reserve(&r_, $0, sizeof({c})); return r_;"
+            "reserve" -> "ae_reserve(&$0, $1, sizeof({c})); return ($R){{}};"
+            "push" -> "ae_reserve(&$0, 1, sizeof({c})); (({c}*)$0.data)[$0.len++] = $1; return ($R){{}};"
+            "pop" -> "if (!$0.len) {Nothing} {x}{there("x[--$0.len]")}"
+            "insert" -> flat("""
+                {bounds(">")}ae_reserve(&$0, 1, sizeof({c}));
+                {x}memmove(x + $1 + 1, x + $1, ($0.len - $1) * sizeof *x); x[$1] = $2; $0.len++; return ($R){{}};
+                """)
+            "remove" -> "{bounds(">=")}{x}{c} r_ = x[$1]; memmove(x + $1, x + $1 + 1, ($0.len - $1 - 1) * sizeof *x); $0.len--; return r_;"
+            "clear" | "truncate" -> {
+                let keep = if name == "clear" { "0" } else { "$1" }
+                let old = self.drop_at("x[i]", ty)
+                let clean: String = if old.is_empty() { String.new() } else { "{x}for (size_t i = {keep}; i < n; i++) {{ {old}}} " }
+                "size_t n = $0.len; if ({keep} < n) {{ $0.len = {keep}; {clean}}} return ($R){{}};"
+            }
+            "filled" -> {
+                let one = self.copy_at("x[i]", "$0", ty)
+                flat("""
+                    $R r_ = {{0}}; ae_reserve(&r_, $1, sizeof({c})); {c}* x = r_.data; for (size_t i = 0; i < $1; i++) {{ {one}}} r_.len = $1; return r_;
+                    """)
+            }
+            "from" -> "$R r_ = {{0}}; ae_slice s = $0; {self.add_copies("r_", ty, c)} return r_;"
+            "extend_from" -> "ae_slice s = $1; {self.add_copies("$0", ty, c)} return ($R){{}};"
+            _ -> fail NoCode
+        }
+    }
+
+    export table(edit self, owner: str, name: str, call: Call): String ! NotWritten {
+        if name == "new" { return say("return ($R){{0}};") }
+        let (find, e, k, v) = try self.finder(call.first())
+        let look: String = "uint64_t h; struct {e}* e = {find}(&$0, &$1, &h); "
+        let (cv, same) = (self.c(v), self.drop_at("$1", k))
+        when name {
+            "contains" -> "{look}return e != 0;"
+            "get" -> {
+                let give = self.keep("n_", "e->v", v, "false", call.is_view)
+                "{look}if (!e) {Nothing} {cv} n_; {give}{there("n_")}"
+            }
+            "subscript" -> {
+                let put = self.debug_at("$1", k, "&b_")
+                flat("""
+                    {look}if (AE_UNLIKELY(!e)) {{ ae_vec b_ = {{0}};
+                    {put}ae_trap(at, "the map has no key %.*s", (int)b_.len, (char*)b_.data); }} return &e->v;
+                    """)
+            }
+            "insert" if owner == "Map" -> flat("""
+                {look}if (e) {{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = e->v; e->v = $2; {same}return r_; }}
+                e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; e->v = $2; {Nothing}
+                """)
+            "insert" -> "{look}if (e) {{ {same}return false; }} e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; return true;"
+            "remove" -> {
+                let key = self.drop_at("k_", k)
+                let ck = self.c(k)
+                let nothing = if owner == "Map" { Nothing } else { "return false;" }
+                let give = if owner == "Map" { there("v_") } else { say("return true;") }
+                "{look}if (!e) {nothing} {ck} k_ = e->k; {cv} v_ = e->v; (void)v_; ae_remove_entry(&$0, e, sizeof *e); {key}{give}"
+            }
+            "keys" | "values" | "each" -> {
+                let c = self.c(try self.inside(call.result))
+                let store: String = if owner == "Set" or name == "keys" { "*({c}*)out = e->k;" } else if name == "values" {
+                    "*({c}*)out = e->v;"
+                } else { "(({c}*)out)->f0 = e->k; (({c}*)out)->f1 = e->v;" }
+                self.new_generator("ae_table* t; size_t i;", "g->t = $0.table;", flat("""
+                    while (g->t && g->i < g->t->used) {{ struct {e}* e = (struct {e}*)g->t->entries + g->i++;
+                    if (!e->hash) continue; {store} return true; }} return false;
+                    """), "", "false")
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    export pool(edit self, name: str, call: Call): String ! NotWritten {
+        if name == "new" { return say("return ($R){{0}};") }
+        let (s, of) = try self.slot_of(call.first())
+        let look = flat("""
+            struct {s}* e = $1.index < $0.slots.len ? (struct {s}*)$0.slots.data + $1.index : 0;
+            if (e && (!e->live || e->generation != $1.generation)) e = 0;
+            """)
+        // `insert` has a value where the others have a handle.
+        when name {
+            "insert" -> flat("""
+                uint32_t i; if ($0.free.len) i = ((uint32_t*)$0.free.data)[--$0.free.len]; else {{ ae_reserve(&$0.slots, 1, sizeof(struct {s}));
+                i = (uint32_t)$0.slots.len++; ((struct {s}*)$0.slots.data)[i].generation = 0; }}
+                struct {s}* e = (struct {s}*)$0.slots.data + i; e->live = true; e->v = $1; $0.len++; return ($R){{i, e->generation}};
+                """)
+            "get" -> {
+                let (c, give) = (self.c(of), self.keep("n_", "e->v", of, "false", call.is_view))
+                "{look} if (!e) {Nothing} {c} n_; {give}{there("n_")}"
+            }
+            "subscript" -> flat("""
+                {look} if (AE_UNLIKELY(!e)) ae_trap(at, "this handle is stale: its value was removed from the pool"); return &e->v;
+                """)
+            "remove" -> flat("""
+                {look} if (!e) {Nothing} e->live = false; e->generation++; $0.len--; ae_reserve(&$0.free, 1, 4);
+                ((uint32_t*)$0.free.data)[$0.free.len++] = $1.index; {there("e->v")}
+                """)
+            _ -> fail NoCode
+        }
+    }
+}
+
+bounds(test: str): String =
+    "if (AE_UNLIKELY($1 {test} $0.len)) ae_trap(at, \"index %zu is out of bounds: the length is %zu\", $1, $0.len); "

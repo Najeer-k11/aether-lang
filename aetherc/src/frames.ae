@@ -1,0 +1,439 @@
+// Writes the bodies of functions: every block becomes a label, and every
+// statement a block of C.
+import aetherc.ast.{Convention, List}
+import aetherc.facts.Callee
+import aetherc.mir.{Capture, Graph, Graphs, Local, LocalDecl, LocalKind, Op, Operand, Origin, Run, Rvalue, StmtKind, Viewed}
+import aetherc.names.Sym
+import aetherc.native.{BodyRef, Gen, Job, Sig, replaced}
+import aetherc.program.say
+import aetherc.types.{FnId, Passed, Subst, Ty, TyKind}
+
+// How the environment of a closure holds a variable
+export type Held =
+    | ByPointer                  // the variable itself, which outlives the closure
+    | AsView                     // a view, which may have been in the memory of the variable
+    | AsCopy                     // a copy that each call starts with
+    | AsOwner                    // the closure owns it now
+Held can Eq, Trivial
+
+// A variable in the environment of a closure
+export type Field {
+    export inner: Local
+    export held: Held
+    export given: bool           // the closure owns it, but gives it or a part of it away
+    export tasks: bool           // it is where a `scope` keeps its tasks
+} can Trivial
+
+// `name` is that of the C struct, if the closure needs one.
+export type Environment { export name: String?, export fields: Vec[Field], export regions: Vec[u32] } can Copy
+
+// Temporaries whose type in the graph is only a placeholder
+export type Special =
+    | Ordinary
+    | IndexOf(Ty)                // the value of an index expression
+    | ElementOf(Ty)              // what a `subscript` gave
+    // Counts through a range of these numbers. `true` if it ends before the
+    // last number of the type.
+    | CountOf(Ty, bool)
+    | Starting                   // counts elements
+    | TaskList
+Special can Eq, Trivial
+
+export type Slot {
+    export ty: Ty
+    export c: String
+    export pointer: bool
+    export storage: bool         // a view that can hold the bits of a value itself
+    export is_view: bool
+    export of_views: bool        // whether the graph calls it a view, even if it is a generator
+    export flag: bool            // it is cleaned up here if it has a value
+    export is_out: bool          // the caller tells whether there is an old value
+    export is_param: bool
+    export has: bool             // whether a generator had another item
+    export special: Special
+    export moved: Vec[List]      // Graphs.paths: parts that are moved out on their own
+}
+
+export type Frame {
+    export body: BodyRef
+    export types: List           // Gen.args
+    export map: Subst
+    export slots: Vec[Slot]
+    front: String                // the regions, which outlive their C block
+    text: String
+    export line: String          // the statement that is being written
+    export is_drop: bool
+    // The result can lead to other data, so it must not lead into this frame.
+    export gives_views: bool
+    export stops: bool           // something that is called here may be stopped
+    export ends: String          // what happens right before the function returns
+    export plain: Set[Local]     // temporaries with a range `a..<b`
+}
+
+Frame has {
+    export slot(self, l: Local): Slot from self = self.slots[usize(l)]
+
+    export add_front(edit self, line: str) { self.front = "{line}\n{self.front}" }
+
+    // Ends a statement. `before` is how long `front` was at its start.
+    end_line(edit self, before: usize) {
+        if self.line.is_empty() and self.front.len == before { return }
+        self.text.write_fmt("    {{ {self.line}}}\n")
+        self.line.clear()
+    }
+}
+
+reachable(g: Graph): Vec[bool] {
+    var seen = Vec[bool].filled(false, len: g.blocks.len)
+    var queue = Vec[u32].from([0])
+    while queue.pop() is Some(b) {
+        let b = usize(b)
+        if seen[b] { continue }
+        seen[b] = true
+        if not g.blocks[b].returns { queue.extend_from(g.blocks[b].next) }
+    }
+    seen
+}
+
+// Library functions that wait, and so can be stopped
+library_waits(owner: str, name: str): bool = when owner {
+    "Task" -> name == "join"
+    "Sender" -> name == "send"
+    "Receiver" -> name == "recv"
+    "Mutex" -> name == "with"
+    "RwLock" -> name != "new"
+    "ThreadPerCore" | "WorkStealing" | "Local" -> name == "run"
+    "TcpStream" -> name != "shutdown"
+    "TcpListener" -> name == "accept"
+    "std.time" -> name == "sleep" or name == "with_timeout"
+    "std.task" -> name == "join_all"
+    "std.os.posix" -> name == "wait_readable"
+    "core.arch" -> name == "spin_hint"
+    _ -> false
+}
+
+Graphs has {
+    // Adds the regions that a closure uses but doesn't start. Says whether it
+    // allocates.
+    export regions_of(self, body: Graph, edit used: Vec[u32]): bool {
+        var allocates = false
+        var (own, found) = (Vec[u32].new(), Vec[u32].new())
+        for b in body.blocks {
+            for s in b.stmts {
+                let origin: Origin? = when s.kind {
+                    Assign(_, Make(_, _, ClosureOf(c))) -> {
+                        allocates = true
+                        self.regions_of(self.closures[usize(c)].graph, edit found)
+                        None
+                    }
+                    Assign(_, Make(_, into, _)) -> into
+                    Assign(_, Call(_, _, into, _, _)) -> Some(into)
+                    RunIt(EnterRegion(id, _)) -> {
+                        own.push(id)
+                        None
+                    }
+                    RunIt(Subscript(_, _, _, _)) -> Some(Ambient)
+                    _ -> None
+                }
+                if origin is Some(o) {
+                    if o != Heap { allocates = true }
+                    if o is InRegion(id) { found.push(id) }
+                }
+            }
+        }
+        for id in found { if not own.contains(id) and not used.contains(id) { used.push(id) } }
+        allocates
+    }
+
+    // Whether tasks are started in a body
+    starts_tasks(self, body: Graph): bool = body.blocks.any(b => b.stmts.any(s => when s.kind {
+        Assign(_, Make(_, _, SpawnOf(_, _))) -> true
+        Assign(_, Make(_, _, ClosureOf(c))) -> self.starts_tasks(self.closures[usize(c)].graph)
+        _ -> false
+    }))
+}
+
+Gen has {
+    // ---- Waiting ----
+
+    // Finds the functions that may wait, and whether anything can be stopped
+    // while it does.
+    export find_waits(edit self) {
+        let count = self.p.fns.len
+        for i in 0..<count {
+            let f = FnId(u32(i))
+            let has_body = if self.p.fn_decl(f).body is NoBody { false } else { true }
+            if has_body { continue }
+            let (owner, name) = self.library_name(f)
+            if library_waits(owner, name) {
+                self.waits[i] = true
+                if name == "with_timeout" and self.p.is_interface(self.p.fns[i].env.module) { self.stops = true }
+            }
+        }
+        // Who calls whom. A method of an ability waits if one of its
+        // implementations does.
+        var calls = Vec[(FnId, FnId)].new()
+        for i in 0..<count {
+            let f = FnId(u32(i))
+            if self.fn_body(f) is Some(b) {
+                if not self.stops and self.code.g.starts_tasks(self.graph(InBodies(b))) { self.stops = true }
+                if self.body_waits(self.graph(InBodies(b))) { self.waits[i] = true }
+                for b in self.graph(InBodies(b)).blocks {
+                    for s in b.stmts {
+                        let info = when s.kind { Assign(_, Call(_, _, _, _, n)) | RunIt(Subscript(_, _, _, n)) -> n, _ -> { continue } }
+                        if self.code.g.infos[usize(info)].callee is CallsFn(g) { calls.push((f, g)) }
+                    }
+                }
+            }
+            if self.p.fns[i].owner is OfAbility(a) and self.p.impls_of.get(a) is Some(all) {
+                for k in all { if self.p.impls[k.at()].fns.get(self.p.fns[i].name) is Some(g) { calls.push((f, g)) } }
+            }
+        }
+        var more = true
+        while more {
+            more = false
+            for (f, g) in calls {
+                if self.waits[g.at()] and not self.waits[f.at()] {
+                    self.waits[f.at()] = true
+                    more = true
+                }
+            }
+        }
+    }
+
+    body_waits(self, body: Graph): bool = body.blocks.any(b => b.stmts.any(s => when s.kind {
+        Read(p) -> body.locals[usize(p.local)].kind == Tasks
+        Assign(_, Call(_, _, _, _, info)) | RunIt(Subscript(_, _, _, info)) -> self.call_waits(info)
+        _ -> false
+    }))
+
+    // Graphs.infos
+    call_waits(self, info: u32): bool = if self.code.g.infos[usize(info)].callee is CallsFn(f) { self.waits[f.at()] } else { true }
+
+    // After a call that may have been stopped
+    export check_stop(self, edit f: Frame, info: u32) {
+        if f.stops and self.call_waits(info) { f.line.push_str("if (AE_UNLIKELY(ae_unwinding)) goto stop; ") }
+    }
+
+    // ---- Functions ----
+
+    export write_body(edit self, job: Job) {
+        self.module = job.module
+        self.title = job.title
+        let name = self.name(job.name)
+        if job.around is Some(e) { return self.closure_body(job, name, e) }
+        let head = self.head(name, job.sig, self.graph(job.body).is_subscript)
+        var f = self.frame(job.body, job.types, job.sig, [], job.is_drop)
+        self.blocks(edit f)
+        let rest = self.finish(f, "")
+        self.unroll(name, head, rest)
+    }
+
+    // A small function that calls itself more than once gets copies of itself
+    // put into it, so that there are fewer calls. C compilers do that for
+    // other functions only.
+    unroll(edit self, name: str, head: str, rest: str) {
+        const Most: usize = 900  // statements in all copies together
+        let call: String = "{name}("
+        let calls = rest.split(call).count() - 1
+        if calls < 2 {
+            self.put_text(head)
+            return self.put_text(rest)
+        }
+        let size = rest.lines().filter(l => l.starts_with("    {{")).count()
+        var (levels, copies, all) = (0usize, 1usize, size)
+        while levels < 4 and all + copies * calls * size <= Most {
+            copies *= calls
+            all += copies * size
+            levels += 1
+        }
+        var level = levels + 1
+        while level > 0 {
+            level -= 1
+            // The innermost copy calls the function itself.
+            let own: String = if level == 0 { copy call } else { "{name}_{level}(" }
+            let next: String = if level == levels { copy call } else { "{name}_{level + 1}(" }
+            if level > 0 { self.put_text("__attribute__((always_inline)) inline ") }
+            self.put_text(replaced(head, call, own))
+            self.put_text(replaced(rest, call, next))
+        }
+    }
+
+    closure_body(edit self, job: Job, name: str, around: Environment) {
+        let head = self.closure_head(name, job.sig)
+        var f = self.frame(job.body, job.types, job.sig, around.fields, false)
+        var start = String.new()
+        if around.name is Some(env) {
+            start.write_fmt("    struct {env}* e = (void*)env;\n    amb = e->amb;\n")
+            for r in around.regions { start.write_fmt("    ae_region* r{r} = e->r{r};\n") }
+            for (i, x) in around.fields.enumerate() {
+                let l = x.inner
+                if x.given {
+                    start.write_fmt("    a{l} = e->h{i};\n")
+                    let count = f.slot(l).moved.len
+                    if count > 0 {
+                        let rest = self.drop_rest(f, l, "(*l{l})", f.slot(l).ty, [])
+                        f.ends.write_fmt("if (a{l} && (")
+                        for k in 0..<count { f.ends.write_fmt("{if k > 0 { " || " } else { "" }}m{l}_{k}") }
+                        f.ends.write_fmt(")) {{ {rest}a{l} = false; }} ")
+                    }
+                    f.ends.write_fmt("e->h{i} = a{l}; ")
+                }
+                when x.held {
+                    ByPointer | AsCopy -> start.write_fmt("    l{l} = e->c{i};\n")
+                    AsOwner -> start.write_fmt("    l{l} = &e->c{i};\n")
+                    AsView -> start.write_fmt("    l{l} = e->c{i}; if (l{l} == &e->s{i}) {{ s{l} = e->s{i}; l{l} = &s{l}; }}\n")
+                }
+            }
+        }
+        self.blocks(edit f)
+        self.put_text(head)
+        self.put_text(self.finish(f, start))
+    }
+
+    export closure_head(edit self, name: str, sig: Sig): String {
+        var to: String = "static {self.c(sig.result)} {name}(ae_env* env, ae_region* amb"
+        for (i, x) in self.params(sig).enumerate() { to.write_fmt(", {self.param_type(x)} l{i + 1}") }
+        to.push(')')
+        to
+    }
+
+    frame(edit self, body: BodyRef, types: List, sig: Sig, held: [Field], is_drop: bool): Frame {
+        let map = self.map_of(types)
+        let count = self.graph(body).locals.len
+        let stops = self.stops and not is_drop and self.body_waits(self.graph(body))
+        var moved = Vec[(Local, List)].new()
+        var dead = Vec[bool].filled(false, len: count)
+        for b in self.graph(body).blocks {
+            for s in b.stmts {
+                when s.kind {
+                    Assign(_, Make(from, _, _)) -> for o in self.code.g.operands[from.indices()] {
+                        if o is Taken(p) and p.path.count > 0 and not moved.contains((p.local, p.path)) { moved.push((p.local, p.path)) }
+                    }
+                    Dead(l) -> { dead[usize(l)] = true }
+                    _ -> {}
+                }
+            }
+        }
+        let params = self.params(sig)
+        var slots = Vec[Slot].with_capacity(count)
+        for i in 0..<count {
+            let l = self.graph(body).locals[i]
+            let is_param = i > 0 and i <= params.len
+            let passed = if is_param { Some(params[i - 1]) } else { None }
+            let ty = if i == 0 { sig.result } else if passed is Some(p) { p.ty } else { self.in_map(l.ty, map) }
+            let of_views = l.seen.is_some()
+            let is_view = of_views and not self.is_generator(ty)
+            var field: Field? = None
+            for h in held { if usize(h.inner) == i { field = Some(h) } }
+            let pointer = if field is Some(h) { h.held != AsCopy } else if passed is Some(p) { not self.by_value(p) } else {
+                is_view and i != 0
+            }
+            let is_own = when l.kind { Variable | Temp | Moved(_) -> true, _ -> false }
+            let owned = not is_view and not pointer and field.is_none() and i != 0 and is_own
+            let given = if field is Some(h) { h.given } else { false }
+            let flag = owned and self.drops(ty) and dead[i] or i == 0 and stops and not is_view and self.drops(ty) or given
+            let tasks = l.kind == Tasks or (if field is Some(h) { h.tasks } else { false })
+            let c = if tasks { say("ae_scope") } else { self.c(ty) }
+            let in_view = if field is Some(h) { h.held == AsView } else { true }
+            var parts = Vec[List].new()
+            if flag { for (m, path) in moved { if usize(m) == i { parts.push(path) } } }
+            slots.push(Slot(
+                ty, move c, pointer, is_view and pointer and not is_param and in_view, is_view, of_views, flag,
+                (if passed is Some(p) { p.convention == Out } else { false }) and self.drops(ty), is_param, false,
+                if tasks { TaskList } else { Ordinary }, move parts
+            ))
+        }
+        let is_view = slots[0].is_view
+        let gives_views = is_view or self.graph(body).is_subscript or self.p.types.contains(slots[0].ty, k => when k {
+            Str | Slice(_) | RegionPtr(_) -> true
+            _ -> false
+        })
+        Frame(
+            body, types, move map, move slots, String.new(), String.new(), String.new(), is_drop, gives_views, stops, String.new(),
+            Set[Local].new()
+        )
+    }
+
+    in_map(edit self, t: Ty, map: Subst): Ty = if map.pairs.is_empty() { t } else { self.subst(t, map) }
+
+    // A type of the graph with the types that the function is written for
+    export ty(edit self, f: Frame, t: Ty): Ty = self.in_map(t, f.map)
+
+    // Everything after the head of a function
+    finish(edit self, f: Frame, start: str): String {
+        var to = say(" {{\n")
+        for (i, l) in f.slots.enumerate() {
+            let c: String = when l.special {
+                Ordinary -> copy l.c
+                IndexOf(t) -> self.c(t)
+                ElementOf(_) -> say("void*")
+                CountOf(t, true) -> "struct {{ {self.c(t)} next, end; }}"
+                CountOf(t, false) -> "struct {{ {self.c(t)} next, end; bool more; }}"
+                Starting -> say("size_t")
+                TaskList -> say("ae_scope")
+            }
+            if i == 0 {
+                to.write_fmt("    {c} l0 = {if has_parts(c) { "{{}}" } else { "0" }};\n")
+            } else if not l.is_param { to.write_fmt("    {c}{if l.pointer { "*" } else { "" }} l{i};\n") }
+            if l.storage { to.write_fmt("    {c} s{i};\n") }
+            if l.flag { to.write_fmt("    bool a{i} = {l.is_param};\n") }
+            if l.is_out { to.write_fmt("    bool o{i} = !(ae_without >> {i} & 1);\n") }
+            if l.has { to.write_fmt("    bool h{i} = false; ae_gen* n{i} = 0;\n") }
+            for k in 0..<l.moved.len { to.write_fmt("    bool m{i}_{k} = false;\n") }
+        }
+        if f.slots.any(l => l.is_out) { to.push_str("    ae_without = 0;\n") }
+        to.push_str(start)
+        to.push_str(f.front)
+        to.push_str(f.text)
+        to.push_str("}}\n\n")
+        to
+    }
+
+    blocks(edit self, edit f: Frame) {
+        let seen = reachable(self.graph(f.body))
+        for b in seen.indices() {
+            if not seen[b] { continue }
+            f.text.write_fmt("b{b}:;\n")
+            for k in 0..<self.graph(f.body).blocks[b].stmts.len {
+                let s = self.graph(f.body).blocks[b].stmts[k]
+                self.span = s.span
+                let before = f.front.len
+                self.statement(edit f, s.kind)
+                f.end_line(before)
+            }
+            if self.graph(f.body).blocks[b].returns {
+                f.text.write_fmt("    {f.ends}return {if self.graph(f.body).is_subscript { "0" } else { "l0" }};\n")
+                continue
+            }
+            self.choose(edit f, b)
+            f.text.write_fmt("    {{ {f.line}}}\n")
+            f.line.clear()
+        }
+        if f.stops { self.stopped(edit f) }
+    }
+
+    // Cleans up everything when something that was called here had to stop.
+    stopped(edit self, edit f: Frame) {
+        f.text.push_str("stop:;\n    ae_unwinding = false; ae_current->shield++;\n")
+        var l = u32(f.slots.len)
+        while l > 0 {
+            l -= 1
+            if self.graph(f.body).locals[usize(l)].kind == Tasks {
+                f.line.write_fmt("if (ae_current->scopes == &l{l}) ae_let_go(&l{l}, {self.at()}, true); ")
+            } else if not f.slot(l).pointer { self.statement(edit f, Dead(l)) }
+            let before = f.front.len
+            f.end_line(before)
+        }
+        var regions = Vec[u32].new()
+        for b in self.graph(f.body).blocks { for s in b.stmts { if s.kind is RunIt(EnterRegion(id, None)) { regions.push(id) } } }
+        while regions.pop() is Some(id) { f.text.write_fmt("    ae_region_end(r{id});\n") }
+        let nothing: String = if self.is_unit(f.slots[0].ty) { say("(ae_unit){{}}") } else if self.graph(f.body).is_subscript {
+            say("0")
+        } else { "({f.slots[0].c}){{0}}" }
+        f.text.write_fmt("    {f.ends}ae_current->shield--; ae_unwinding = true;\n    return {nothing};\n")
+    }
+}
+
+// Whether a C type is a struct, which starts with `{}` instead of 0
+export has_parts(c: str): bool = c.starts_with('T') or c.starts_with("ae_")

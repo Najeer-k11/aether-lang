@@ -1,0 +1,616 @@
+// Writes the functions that every type can have: cleaning up, copying,
+// comparing, hashing and printing.
+import aetherc.ast
+import aetherc.ast.List
+import aetherc.names.{Nameless, Sym}
+import aetherc.native.{Gen, Glue, flat, literal}
+import aetherc.program.say
+import aetherc.types.{BoolTy, FnId, NeverTy, StrTy, Ty, TyKind}
+
+put(text: str): String = if text.is_empty() { String.new() } else { "ae_put(out, {literal(text.bytes())}, {text.len}); " }
+
+// The name of a variant in words: `NotFound` is `not found`.
+in_words(name: str): String {
+    var words = String.new()
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() and i > 0 { words.push(' ') }
+        words.push(c)
+    }
+    words.to_lowercase()
+}
+
+Gen has {
+    // ---- Which types need what ----
+
+    // The type's own `drop`
+    user_drop(edit self, t: Ty): FnId? {
+        let Adt(_, _) = self.kind(t) else { return None }
+        let a = self.p.lang_ability("Drop")
+        let drop = self.sym("drop")
+        let Some((i, _)) = self.known_impl(t, a, ast.Empty) else { return None }
+        let Some(f) = self.p.impls[i.at()].fns.get(drop) else { return None }
+        if self.fn_body(f).is_none() { return None }
+        self.p.abilities[a.at()].fns.get(drop)
+    }
+
+    any_drops(edit self, l: List): bool {
+        for i in 0..<usize(l.count) { if self.drops(self.types_in(l)[i]) { return true } }
+        false
+    }
+
+    export drops(edit self, t: Ty): bool {
+        if self.needs_drop.get(t) is Some(b) { return b }
+        self.needs_drop.insert(t, false)
+        let b = when self.kind(t) {
+            Tuple(l) | ErrorSet(l) -> self.any_drops(l)
+            Array(e, _) -> self.drops(e)
+            Fallible(a, b) -> self.drops(a) or self.drops(b)
+            Function(_, _) -> true
+            Adt(_, args) -> self.adt_drops(t, args)
+            _ -> false
+        }
+        self.needs_drop.insert(t, b)
+        b
+    }
+
+    adt_drops(edit self, t: Ty, args: List): bool {
+        let Adt(id, _) = self.kind(t) else { return false }
+        let base = self.distinct(t)
+        when self.std(t) {
+            StdString | StdVec | StdMap | StdSet | StdPool | StdOwn | StdGenerator | StdStream | StdFormat | StdFormatter
+                | StdRegionCell | StdAtomic | StdRegion | StdFile | StdBufReader | StdBufWriter | StdTask | StdSender
+                | StdReceiver | StdTcpStream | StdTcpListener -> { return true }
+            StdMutex | StdRwLock | StdSpscRing -> { if self.drops(self.first_type(args)) { return true } }
+            _ -> {}
+        }
+        if self.user_drop(t).is_some() { return true }
+        if base is Some(b) and self.drops(b) { return true }
+        for (_, u) in self.parts_of(id, args, None) { if self.drops(u) { return true } }
+        if self.variants(id) is Some(vs) {
+            for v in 0..<vs.count { for (_, u) in self.parts_of(id, args, Some(v)) { if self.drops(u) { return true } } }
+        }
+        false
+    }
+
+    export has_glue(edit self, g: Glue, t: Ty): bool = when g {
+        Drop | Parts -> self.drops(t)
+        Copy -> self.has_ability(t, "Copy")
+        Display -> self.has_ability(t, "Display")
+        Debug -> self.has_ability(t, "Debug")
+        _ -> true
+    }
+
+    // The name of the function, which is written out if it is new
+    export glue(edit self, g: Glue, t: Ty): String {
+        if self.glues.get((g, t)) is Some(n) { return copy n }
+        let name: String = "{g.name()}_{t.n}"
+        self.glues.insert((g, t), copy name)
+        let c = self.c(t)
+        let head: String = when g {
+            Drop | Parts -> "static void {name}({c}* p)"
+            Copy -> "static void {name}({c}* to, {c}* p)"
+            Default -> "static void {name}({c}* to)"
+            Equal -> "static bool {name}({c}* p, {c}* q)"
+            Compare -> "static int {name}({c}* p, {c}* q)"
+            Hash -> "static uint64_t {name}({c}* p, uint64_t h)"
+            Display | Debug -> "static void {name}({c}* p, ae_vec* out)"
+        }
+        self.put_head("{head};")
+        let body: String = when g {
+            Drop -> if self.user_drop(t) is Some(f) { "{self.method_call(f, t, ["(*p)"])};" } else { self.drop_parts(t) }
+            Parts -> self.drop_parts(t)
+            Copy -> self.copy_body(t)
+            Default -> self.default_body(t)
+            Equal -> self.equal_body(t)
+            Compare -> self.compare_body(t)
+            Hash -> self.hash_body(t)
+            Display -> self.display_body(t)
+            Debug -> self.debug_body(t)
+        }
+        self.put_code("{head} {{\n    {body}\n}}")
+        name
+    }
+
+    // Calls the method of an ability for a type. The arguments are places.
+    export method_call(edit self, f: FnId, t: Ty, args: [str]): String {
+        let OfAbility(a) = self.p.fns[f.at()].owner else { panic("this is a method of an ability") }
+        let func = self.function(f, self.args.add([(self.p.abilities[a.at()].self_param, t)]))
+        var to: String = "{self.name(func.name)}({self.ambient(func, "0")}"
+        self.put_args(func.sig, args, edit to)
+        to
+    }
+
+    export ability_call(edit self, ability_name: str, method: str, t: Ty, args: [str]): String {
+        let a = self.p.lang_ability(ability_name)
+        if self.p.abilities[a.at()].fns.get(self.sym(method)) is Some(f) { return self.method_call(f, t, args) }
+        self.missing("`{ability_name}.{method}`")
+        say("0")
+    }
+
+    // Whether the program itself says how a method works for this type
+    written_for(edit self, t: Ty, ability_name: str, method: str): bool {
+        let Adt(_, _) = self.kind(t) else { return false }
+        let Some((i, _)) = self.known_impl(t, self.p.lang_ability(ability_name), ast.Empty) else { return false }
+        let Some(f) = self.p.impls[i.at()].fns.get(self.sym(method)) else { return false }
+        if self.p.fn_decl(f).body is NoBody { false } else { true }
+    }
+
+    // Runs `each` for the parts of a record or tuple, or for those of each
+    // variant. It gets the way to the part and its type.
+    each_part(edit self, t: Ty, each: (edit Gen, str, Ty) -> String): String? {
+        var to = String.new()
+        when self.kind(t) {
+            Tuple(l) -> for i in 0..<l.count {
+                let u = self.types_in(l)[usize(i)]
+                to.push_str(each(edit self, "f{i}", u))
+            }
+            Adt(id, args) -> when self.p.shape(id) {
+                Record(_) -> for (i, (_, u)) in self.parts_of(id, args, None).enumerate() { to.push_str(each(edit self, "f{i}", u)) }
+                Variants(vs) -> {
+                    var cases = String.new()
+                    for v in 0..<vs.count {
+                        var one = String.new()
+                        for (i, (_, u)) in self.parts_of(id, args, Some(v)).enumerate() {
+                            one.push_str(each(edit self, "u.v{v}.f{i}", u))
+                        }
+                        if not one.is_empty() { cases.write_fmt("case {v}: {one} break; ") }
+                    }
+                    if not cases.is_empty() { to.write_fmt("switch ({self.tag("(*p)", t)}) {{ {cases}default: break; }}") }
+                }
+                _ -> { return None }
+            }
+            _ -> { return None }
+        }
+        Some(move to)
+    }
+
+    // ---- Cleaning up ----
+
+    export drop_at(edit self, e: str, t: Ty): String =
+        if self.drops(t) { "{self.glue(Drop, t)}(&{e}); " } else { String.new() }
+
+    drop_parts(edit self, t: Ty): String {
+        when self.kind(t) {
+            Array(e, _) -> {
+                return "for (size_t i = 0; i < sizeof p->a / sizeof *p->a; i++) {self.drop_at("p->a[i]", e)}"
+            }
+            Fallible(a, b) -> {
+                let (a, b) = (self.drop_at("p->u.ok", a), self.drop_at("p->u.error", b))
+                return "if (p->failed) {{ {b}}} else {{ {a}}}"
+            }
+            ErrorSet(l) -> {
+                return self.each_error(l, "switch (p->tag) {{ ", (edit g, i, u) => "case {i}: {g.drop_at("p->u.m{i}", u)}break; ")
+            }
+            Function(_, _) -> { return say("ae_drop_fn(p);") }
+            _ -> {}
+        }
+        if self.library_drop(t) is Some(body) { return body }
+        if self.distinct(t) is Some(b) { return self.drop_at("(*p)", b) }
+        self.each_part(t, (edit g, path, u) => g.drop_at("p->{path}", u)) else String.new()
+    }
+
+    // A `switch` with a case for each kind of error
+    each_error(edit self, l: List, start: str, one: (edit Gen, u32, Ty) -> String): String {
+        var to = say(start)
+        for i in 0..<l.count {
+            let u = self.types_in(l)[usize(i)]
+            to.push_str(one(edit self, i, u))
+        }
+        to.push('}')
+        to
+    }
+
+    // ---- Copying ----
+
+    // Copies from one place to another.
+    export copy_at(edit self, to: str, from: str, t: Ty): String =
+        if self.drops(t) { "{self.glue(Copy, t)}(&{to}, &{from}); " } else { "{to} = {from}; " }
+
+    copy_body(edit self, t: Ty): String {
+        if not self.drops(t) { return say("*to = *p;") }
+        when self.kind(t) {
+            Array(e, _) -> {
+                return "for (size_t i = 0; i < sizeof p->a / sizeof *p->a; i++) {{ {self.copy_at("to->a[i]", "p->a[i]", e)}}}"
+            }
+            Fallible(a, b) -> {
+                let (a, b) = (self.copy_at("to->u.ok", "p->u.ok", a), self.copy_at("to->u.error", "p->u.error", b))
+                return "to->failed = p->failed; if (p->failed) {{ {b}}} else {{ {a}}}"
+            }
+            ErrorSet(l) -> {
+                return self.each_error(l, "to->tag = p->tag; switch (p->tag) {{ ") { (edit g, i, u) =>
+                    "case {i}: {g.copy_at("to->u.m{i}", "p->u.m{i}", u)}break; "
+                }
+            }
+            Function(_, _) -> { return say("*to = ae_keep_fn(*p);") }
+            _ -> {}
+        }
+        if self.library_copy(t) is Some(body) { return body }
+        if self.distinct(t) is Some(b) { return self.copy_at("(*to)", "(*p)", b) }
+        let parts = self.each_part(t, (edit g, path, u) => g.copy_at("to->{path}", "p->{path}", u)) else String.new()
+        "{if self.has_variants(t) { "to->tag = p->tag; " } else { "" }}{parts}"
+    }
+
+    default_body(edit self, t: Ty): String {
+        let zero = say("memset(to, 0, sizeof *to);")
+        when self.kind(t) {
+            Int(_) | Float(_) | Bool | Char | Str -> zero
+            Array(e, _) -> "for (size_t i = 0; i < sizeof to->a / sizeof *to->a; i++) {self.glue(Default, e)}(&to->a[i]);"
+            Tuple(l) -> {
+                var to = String.new()
+                for i in 0..<l.count {
+                    let u = self.types_in(l)[usize(i)]
+                    to.write_fmt("{self.glue(Default, u)}(&to->f{i}); ")
+                }
+                to
+            }
+            Adt(id, args) -> {
+                when self.std(t) { StdString | StdVec | StdMap | StdSet | StdOption -> { return zero }, _ -> {} }
+                let a = self.p.lang_ability("Default")
+                if self.known_impl(t, a, ast.Empty) is Some((i, _)) and self.p.impls[i.at()].fns.get(self.sym("default")).is_some() {
+                    return "*to = {self.ability_call("Default", "default", t, [])};"
+                }
+                var to = String.new()
+                for (i, (_, u)) in self.parts_of(id, args, None).enumerate() {
+                    to.write_fmt("{self.glue(Default, u)}(&to->f{i}); ")
+                }
+                to
+            }
+            _ -> {
+                self.missing("the default value of `{self.p.show(t)}`")
+                zero
+            }
+        }
+    }
+
+    // ---- Comparing ----
+
+    export equal_at(edit self, a: str, b: str, t: Ty): String = when self.kind(t) {
+        Int(_) | Float(_) | Bool | Char | Refined(_, _, _) | RawPtr(_, _) -> "{a} == {b}"
+        Str -> "ae_same({a}, {b})"
+        _ -> "{self.glue(Equal, t)}(&{a}, &{b})"
+    }
+
+    // Both sides of a comparison as slices
+    slices(edit self, t: Ty): (String, String) {
+        let a = self.slice_of("(*p)", t) else String.new()
+        (move a, self.slice_of("(*q)", t) else String.new())
+    }
+
+    equal_body(edit self, t: Ty): String {
+        let (e, inner) = self.peel("(*p)", t)
+        if inner != t {
+            let (f, _) = self.peel("(*q)", t)
+            return "return {self.equal_at(e, f, inner)};"
+        }
+        if self.written_for(t, "Eq", "eq") { return "return {self.ability_call("Eq", "eq", t, ["(*p)", "(*q)"])};" }
+        if self.is_unit(t) { return say("return true;") }
+        if self.is_text(t) {
+            let (a, b) = self.slices(t)
+            return "return ae_same({a}, {b});"
+        }
+        if self.element(t) is Some(elem) {
+            let (a, b) = self.slices(t)
+            let (c, one) = (self.c(elem), self.equal_at("x[i]", "y[i]", elem))
+            return flat("""
+                ae_slice a = {a}, b = {b}; if (a.len != b.len) return false; {c}* x = a.ptr; {c}* y = b.ptr;
+                for (size_t i = 0; i < a.len; i++) if (!({one})) return false; return true;
+                """)
+        }
+        if self.kind(t) is ErrorSet(l) {
+            var to = self.each_error(l, "if (p->tag != q->tag) return false; switch (p->tag) {{ ") { (edit g, i, u) =>
+                "case {i}: return {g.equal_at("p->u.m{i}", "q->u.m{i}", u)}; "
+            }
+            to.push_str(" return true;")
+            return to
+        }
+        if self.distinct(t) is Some(b) { return "return {self.equal_at("(*p)", "(*q)", b)};" }
+        when self.std(t) {
+            StdDuration | StdInstant -> { return say("return *p == *q;") }
+            StdHandle -> { return say("return p->index == q->index && p->generation == q->generation;") }
+            StdRange -> {
+                return flat("""
+                    return p->has_lo == q->has_lo && p->has_hi == q->has_hi && (!p->has_lo || p->lo == q->lo)
+                    && (!p->has_hi || p->hi == q->hi);
+                    """)
+            }
+            _ -> {}
+        }
+        let parts = self.each_part(t, (edit g, path, u) => "if (!({g.equal_at("p->{path}", "q->{path}", u)})) return false; ")
+        if parts is Some(parts) {
+            let tag: String = if self.has_variants(t) {
+                "if ({self.tag("(*p)", t)} != {self.tag("(*q)", t)}) return false; "
+            } else { String.new() }
+            return "{tag}{parts} return true;"
+        }
+        self.missing("comparing `{self.p.show(t)}`")
+        say("return false;")
+    }
+
+    export compare_at(edit self, a: str, b: str, t: Ty): String = when self.kind(t) {
+        Int(_) | Bool | Char -> "(({a} > {b}) - ({a} < {b}))"
+        Str -> "ae_order({a}, {b})"
+        _ -> "{self.glue(Compare, t)}(&{a}, &{b})"
+    }
+
+    compare_body(edit self, t: Ty): String {
+        let (e, inner) = self.peel("(*p)", t)
+        if inner != t {
+            let (f, _) = self.peel("(*q)", t)
+            return "return {self.compare_at(e, f, inner)};"
+        }
+        if self.written_for(t, "Ord", "cmp") { return "return (int){self.ability_call("Ord", "cmp", t, ["(*p)", "(*q)"])}.tag - 1;" }
+        if self.is_unit(t) { return say("return 0;") }
+        if self.kind(t) is Float(_) {
+            return flat("""
+                double x = *p, y = *q; int64_t a, b; memcpy(&a, &x, 8); memcpy(&b, &y, 8);
+                if (a < 0) a ^= INT64_MAX; if (b < 0) b ^= INT64_MAX; return (a > b) - (a < b);
+                """)
+        }
+        if self.is_text(t) {
+            let (a, b) = self.slices(t)
+            return "return ae_order({a}, {b});"
+        }
+        if self.element(t) is Some(elem) {
+            let (a, b) = self.slices(t)
+            let (c, one) = (self.c(elem), self.compare_at("x[i]", "y[i]", elem))
+            return flat("""
+                ae_slice a = {a}, b = {b}; {c}* x = a.ptr; {c}* y = b.ptr;
+                for (size_t i = 0; i < a.len && i < b.len; i++) {{ int o = {one}; if (o) return o; }}
+                return (a.len > b.len) - (a.len < b.len);
+                """)
+        }
+        if self.distinct(t) is Some(b) { return "return {self.compare_at("(*p)", "(*q)", b)};" }
+        when self.std(t) { StdDuration | StdInstant -> { return say("return (*p > *q) - (*p < *q);") }, _ -> {} }
+        let parts = self.each_part(t) { (edit g, path, u) =>
+            "{{ int o = {g.compare_at("p->{path}", "q->{path}", u)}; if (o) return o; }} "
+        }
+        if parts is Some(parts) {
+            var tag = String.new()
+            if self.has_variants(t) {
+                let (p, q) = (self.tag("(*p)", t), self.tag("(*q)", t))
+                tag = "if ({p} != {q}) return {p} < {q} ? -1 : 1; "
+            }
+            return "{tag}{parts} return 0;"
+        }
+        self.missing("ordering `{self.p.show(t)}`")
+        say("return 0;")
+    }
+
+    export hash_at(edit self, e: str, t: Ty, h: str): String = when self.kind(t) {
+        Int(i) if i.bits == 128 -> "ae_mix(ae_mix({h}, (uint64_t){e}), (uint64_t)({e} >> 64))"
+        Int(_) | Bool | Char -> "ae_mix({h}, (uint64_t){e})"
+        Str -> "ae_mix_bytes({h}, {e})"
+        _ -> "{self.glue(Hash, t)}(&{e}, {h})"
+    }
+
+    hash_body(edit self, t: Ty): String {
+        let (e, inner) = self.peel("(*p)", t)
+        if inner != t { return "return {self.hash_at(e, inner, "h")};" }
+        if self.is_unit(t) { return say("return h;") }
+        if self.is_text(t) { return "return ae_mix_bytes(h, {self.slice_of("(*p)", t) else String.new()});" }
+        if self.element(t) is Some(elem) {
+            let (a, c) = (self.slice_of("(*p)", t) else String.new(), self.c(elem))
+            let one = self.hash_at("x[i]", elem, "h")
+            return flat("""
+                ae_slice a = {a}; {c}* x = a.ptr; h = ae_mix(h, a.len);
+                for (size_t i = 0; i < a.len; i++) h = {one}; return h;
+                """)
+        }
+        if self.distinct(t) is Some(b) { return "return {self.hash_at("(*p)", b, "h")};" }
+        when self.std(t) {
+            StdDuration | StdInstant -> { return say("return ae_mix(h, (uint64_t)*p);") }
+            StdHandle -> { return say("return ae_mix(h, p->index ^ (uint64_t)p->generation << 32);") }
+            _ -> {}
+        }
+        if self.kind(t) is RawPtr(_, _) { return say("return ae_mix(h, (uint64_t)*p);") }
+        let parts = self.each_part(t, (edit g, path, u) => "h = {g.hash_at("p->{path}", u, "h")}; ")
+        if parts is Some(parts) {
+            let tag: String = if self.has_variants(t) { "h = ae_mix(h, {self.tag("(*p)", t)}); " } else { String.new() }
+            return "{tag}{parts} return h;"
+        }
+        self.missing("a key of type `{self.p.show(t)}`")
+        say("return h;")
+    }
+
+    // ---- Printing ----
+
+    // Adds a value to the text that `to` points to.
+    export display_at(edit self, e: str, t: Ty, to: str): String = when self.kind(t) {
+        Str -> "ae_put({to}, ({e}).ptr, ({e}).len); "
+        Int(i) if i.is_huge() -> "ae_put_big({to}, {e}); "
+        Int(_) -> "ae_put_int({to}, {e}); "
+        Refined(b, _, _) -> self.display_at(e, b, to)
+        _ -> "{self.glue(Display, t)}(&{e}, {to}); "
+    }
+
+    export debug_at(edit self, e: str, t: Ty, to: str): String = when self.kind(t) {
+        Int(_) -> self.display_at(e, t, to)
+        Refined(b, _, _) -> self.debug_at(e, b, to)
+        _ -> "{self.glue(Debug, t)}(&{e}, {to}); "
+    }
+
+    display_body(edit self, t: Ty): String {
+        when self.kind(t) {
+            Int(_) | Str | Refined(_, _, _) -> { return self.display_at("(*p)", t, "out") }
+            _ -> {}
+        }
+        let (e, inner) = self.peel("(*p)", t)
+        if inner != t { return self.display_at(e, inner, "out") }
+        if self.written_for(t, "Display", "fmt") { return "{self.ability_call("Display", "fmt", t, ["(*p)", "(*out)"])};" }
+        if self.is_text(t) { return "ae_slice s = {self.slice_of("(*p)", t) else String.new()}; ae_put(out, s.ptr, s.len);" }
+        when self.kind(t) {
+            Any(_, _) -> {
+                self.need_kinds()
+                return say("ae_kinds[p->type].display(p->ptr, out);")
+            }
+            Float(bits) -> { return "ae_put_float(out, *p, {bits == 32}, 0);" }
+            Bool -> { return say("ae_put(out, *p ? \"true\" : \"false\", *p ? 4 : 5);") }
+            Char -> { return say("ae_put_char(out, *p);") }
+            Fallible(a, b) -> {
+                let (a, b) = (self.display_at("p->u.ok", a, "out"), self.display_at("p->u.error", b, "out"))
+                return "if (p->failed) {{ {b}}} else {{ {a}}}"
+            }
+            ErrorSet(l) -> {
+                return self.each_error(l, "switch (p->tag) {{ ") { (edit g, i, u) =>
+                    "case {i}: {g.display_at("p->u.m{i}", u, "out")}break; "
+                }
+            }
+            Adt(id, _) -> {
+                when self.std(t) {
+                    StdDuration -> { return say("ae_put_duration(out, *p);") }
+                    StdErrno -> { return say("ae_put(out, \"system error \", 13); ae_put_int(out, p->f0);") }
+                    _ -> {}
+                }
+                if self.distinct(t) is Some(b) { return self.display_at("(*p)", b, "out") }
+                // Errors of the library: the name in words
+                if self.variants(id) is Some(vs) { return self.names_of_errors(vs) }
+            }
+            _ -> {}
+        }
+        self.missing("printing `{self.p.show(t)}`")
+        String.new()
+    }
+
+    names_of_errors(self, vs: List): String {
+        var to = say("switch (p->tag) {{ ")
+        for (v, info) in self.p.variants[vs.indices()].enumerate() {
+            let name = self.p.text(info.name)
+            to.write_fmt("case {v}: ")
+            if name == "Other" and info.fields.count == 1 {
+                to.write_fmt("{put("system error ")}ae_put_int(out, p->u.v{v}.f0); ")
+            } else { to.push_str(put(in_words(name))) }
+            to.push_str("break; ")
+        }
+        to.push('}')
+        to
+    }
+
+    // Which characters `{x:?}` writes as numbers
+    export need_hidden(edit self) {
+        if not self.is_new("hidden") { return }
+        var shown = String.new()
+        self.ranges("ae_hidden") { c =>
+            shown.clear()
+            if c >= '\u{7f}' { shown.write_fmt("{c:?}") }
+            shown.starts_with("'\\")
+        }
+    }
+
+    // A function that tells whether a character has some property
+    export ranges(edit self, name: str, test: (char) -> bool) {
+        var list = String.new()
+        var count = 0usize
+        var first: u32? = None
+        for n in 0..=0x110000u32 {
+            let yes = n < 0x110000 and (n < 0xD800 or n >= 0xE000) and test(char(n))
+            if first is Some(from) {
+                if yes { continue }
+                list.write_fmt("{if count > 0 { "," } else { "" }}{{{from},{n - 1}}}")
+                count += 1
+                first = None
+            } else if yes { first = Some(n) }
+        }
+        self.put_head("static bool {name}(uint32_t c);")
+        self.put_code("""
+            static bool {name}(uint32_t c) {{
+                static const uint32_t ranges[][2] = {{{list}}};
+                return ae_in_ranges(c, ranges, {count});
+            }}
+            """)
+    }
+
+    debug_body(edit self, t: Ty): String {
+        when self.kind(t) {
+            Int(_) | Refined(_, _, _) -> { return self.debug_at("(*p)", t, "out") }
+            _ -> {}
+        }
+        let (e, inner) = self.peel("(*p)", t)
+        if inner != t { return self.debug_at(e, inner, "out") }
+        let name = if self.kind(t) is Adt(id, _) { self.name(self.p.adts[id.at()].name) } else { String.new() }
+        if self.distinct(t) is Some(b) { return "{put("{name}(")}{self.debug_at("(*p)", b, "out")}ae_put_byte(out, ')');" }
+        if self.is_unit(t) { return put("()") }
+        if self.is_text(t) {
+            self.need_hidden()
+            return "ae_put_quoted(out, {self.slice_of("(*p)", t) else String.new()}, ae_hidden);"
+        }
+        if self.element(t) is Some(elem) {
+            let (a, c) = (self.slice_of("(*p)", t) else String.new(), self.c(elem))
+            let one = self.debug_at("x[i]", elem, "out")
+            return flat("""
+                ae_slice a = {a}; {c}* x = a.ptr; ae_put_byte(out, '['); for (size_t i = 0; i < a.len; i++) {{
+                if (i) ae_put(out, ", ", 2); {one}}} ae_put_byte(out, ']');
+                """)
+        }
+        when self.kind(t) {
+            Any(_, _) -> {
+                self.need_kinds()
+                return say("ae_kinds[p->type].debug(p->ptr, out);")
+            }
+            Bool -> { return self.display_body(t) }
+            Float(bits) -> { return "ae_put_float(out, *p, {bits == 32}, 1);" }
+            Char -> {
+                self.need_hidden()
+                return say("ae_put_byte(out, '\\''); ae_put_escaped(out, *p, '\\'', ae_hidden); ae_put_byte(out, '\\'');")
+            }
+            RawPtr(_, _) -> { return say("if (*p) ae_put(out, \"<pointer>\", 9); else ae_put(out, \"null\", 4);") }
+            Function(_, _) -> { return put("<function>") }
+            Simd(e, n) -> { return self.debug_lanes(e, n) }
+            Mask(n) -> { return self.debug_lanes(BoolTy, n) }
+            Fallible(a, b) -> {
+                let (a, b) = (self.debug_at("p->u.ok", a, "out"), self.debug_at("p->u.error", b, "out"))
+                return "if (p->failed) {{ {b}}} else {{ {a}}}"
+            }
+            ErrorSet(l) -> {
+                return self.each_error(l, "switch (p->tag) {{ ") { (edit g, i, u) =>
+                    "case {i}: {g.debug_at("p->u.m{i}", u, "out")}break; "
+                }
+            }
+            _ -> {}
+        }
+        if self.library_debug(t) is Some(body) { return body }
+        let Adt(id, args) = self.kind(t) else { return self.debug_fields(t, "") }
+        let Some(vs) = self.variants(id) else { return self.debug_fields(t, name) }
+        var to: String = "switch ({self.tag("(*p)", t)}) {{ "
+        for v in 0..<vs.count {
+            let parts = self.parts_of(id, args, Some(v))
+            let info = self.p.variants[usize(vs.from + v)]
+            to.write_fmt("case {v}: {self.debug_list(self.name(info.name), "p->u.v{v}.", parts)}break; ")
+        }
+        to.push('}')
+        to
+    }
+
+    debug_lanes(edit self, of: Ty, count: u8): String = flat("""
+        ae_put_byte(out, '['); for (int i = 0; i < {count}; i++) {{ if (i) ae_put(out, ", ", 2);
+        {self.debug_at("p->a[i]", of, "out")}}} ae_put_byte(out, ']');
+        """)
+
+    debug_fields(edit self, t: Ty, name: str): String {
+        var parts = Vec[(Sym, Ty)].new()
+        when self.kind(t) {
+            Tuple(l) -> for u in self.types_in(l) { parts.push((Nameless, u)) }
+            Adt(id, args) -> {
+                let Record(_) = self.p.shape(id) else { return put("<{name}>") }
+                parts = self.parts_of(id, args, None)
+            }
+            _ -> self.missing("printing `{self.p.show(t)}`")
+        }
+        self.debug_list(name, "p->", parts)
+    }
+
+    debug_list(edit self, name: str, path: str, parts: [(Sym, Ty)]): String {
+        if parts.is_empty() { return put(name) }
+        var to = String.new()
+        var text: String = "{name}("
+        for (i, (n, t)) in parts.enumerate() {
+            if i > 0 { text.push_str(", ") }
+            let label = self.p.text(n)
+            if label.chars().next() is Some(c) and (c.is_alphabetic() or c == '_') { text.write_fmt("{label}: ") }
+            to.push_str(put(text))
+            text.clear()
+            to.push_str(self.debug_at("{path}f{i}", t, "out"))
+        }
+        to.push_str(put(")"))
+        to
+    }
+}

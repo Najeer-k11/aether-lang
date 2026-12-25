@@ -467,16 +467,10 @@ impl Interp {
             let self_ty = map.get(&self.p.ability(a).self_param).copied().unwrap_or(Ty::ERROR);
             let params = self.p.ability(a).params.clone();
             let args: Vec<Ty> = params.iter().map(|p| map.get(p).copied().unwrap_or(Ty::ERROR)).collect();
-            let found = self.infer().find_impl(self_ty, a, &args);
-            let method = found.and_then(|(i, types)| {
-                let types: Vec<(ParamId, Ty)> = types.into_iter().collect();
-                Some((*self.p.impl_(i).fns.get(&sig.name)?, types))
-            });
+            let found = self.infer().known_impl(self_ty, a, &args);
+            let method = found.and_then(|(i, types)| Some((*self.p.impl_(i).fns.get(&sig.name)?, types)));
             if let Some((g, types)) = method {
                 let mut types: HashMap<ParamId, Ty> = types.into_iter().collect();
-                for t in types.values_mut() {
-                    *t = self.infer().full(*t);
-                }
                 // The method's own parameters are the same, in this order.
                 let other = self.p.func(g).sig.clone();
                 for (a, b) in sig.generics[sig.outer..].iter().zip(&other.generics[other.outer..]) {
@@ -2352,11 +2346,9 @@ impl Interp {
             }
             Global::AbilityConst(a, name, t) => {
                 let t = self.ty(inst, *t);
-                match self.infer().find_impl(t, *a, &[]) {
-                    Some((i, map)) if self.p.impl_(i).consts.contains_key(name) => {
+                match self.infer().known_impl(t, *a, &[]) {
+                    Some((i, types)) if self.p.impl_(i).consts.contains_key(name) => {
                         let c = self.p.impl_(i).consts[name];
-                        let mut types: Vec<(ParamId, Ty)> = map.into_iter().collect();
-                        types.sort_unstable();
                         Value::Ref(self.constant(c, types.into())?)
                     }
                     _ => match self.kind(t) {

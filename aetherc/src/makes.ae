@@ -1,0 +1,477 @@
+// Writes how values are made out of others.
+import aetherc.ast.{Empty, List}
+import aetherc.facts.Global
+import aetherc.frames.{Frame, has_parts}
+import aetherc.mir.{Lit, Local, Op, Operand, Origin, Pack, Result, Spot, whole}
+import aetherc.native.{BodyRef, Func, Gen, Glue, Sig, literal, wide}
+import aetherc.program.say
+import aetherc.stmts.cell_at
+import aetherc.types.{FnId, NoTy, Ty, TyKind, UnitTy}
+
+// What is written after `:` in an interpolation:
+// `[[fill]align][+][0][width][.precision][kind]`
+type Spec { fill: char, align: char?, plus: bool, zero: bool, width: usize, precision: usize?, kind: char? }
+
+is_align(c: char): bool = c == '<' or c == '>' or c == '^'
+
+read_spec(text: str): Spec? {
+    var letters = Vec[char].new()
+    for c in text.trim().chars() { letters.push(c) }
+    // From here on, the last letter is the next one.
+    letters.reverse()
+    var s = Spec(' ', None, false, false, 0, None, None)
+    if letters.len >= 2 and is_align(letters[letters.len - 2]) { s.fill = letters.pop() else ' ' }
+    if letters.last() is Some(c) and is_align(c) {
+        s.align = Some(c)
+        letters.pop()
+    }
+    if letters.last() == Some('+') {
+        s.plus = true
+        letters.pop()
+    }
+    if letters.last() == Some('0') {
+        s.zero = true
+        letters.pop()
+    }
+    s.width = read_number(edit letters) else 0
+    if letters.last() == Some('.') {
+        letters.pop()
+        let Some(n) = read_number(edit letters) else { return None }
+        s.precision = Some(n)
+    }
+    s.kind = letters.pop()
+    if not letters.is_empty() { return None }
+    if s.kind is Some(k) and not "?xXboe".contains(k) { return None }
+    Some(move s)
+}
+
+read_number(edit letters: Vec[char]): usize? {
+    var n: usize? = None
+    while letters.last() is Some(c) and c.is_digit() {
+        n = Some(((n else 0) * 10 + usize(u32(c) - 48)).min(10_000))
+        letters.pop()
+    }
+    n
+}
+
+Gen has {
+    // ---- Literals ----
+
+    // Every byte is a letter of the text.
+    bytes_of(self, text: str): Vec[u8] {
+        var bytes = Vec[u8].new()
+        for c in text.chars() { bytes.push(u8(u32(c) & 255)) }
+        bytes
+    }
+
+    slice_literal(self, l: Lit): String = when l {
+        BytesLit(s) -> {
+            let bytes = self.bytes_of(self.p.text(s))
+            "{{(void*){literal(bytes)}, {bytes.len}}}"
+        }
+        StrLit(s) -> "{{(void*){literal(self.p.text(s).bytes())}, {self.p.text(s).len}}}"
+        _ -> String.new()
+    }
+
+    literal_of(edit self, l: Lit, to: Ty): String {
+        let c = self.c(to)
+        let bits: u8 = if self.kind(to) is Float(b) { b } else { 0 }
+        when l {
+            UnitLit -> "({c}){if has_parts(c) { "{{}}" } else { "0" }}"
+            IntLit(i) -> {
+                let n = self.code.g.numbers[usize(i)]
+                if bits > 0 { "({c}){n}.0" } else if n > u128(i128.MAX) {
+                    "(((u128){(n >> 64).truncate[u64]()}ull << 64) | {n.truncate[u64]()}ull)"
+                } else { "({c}){wide(i128(n))}" }
+            }
+            NegLit(i) -> {
+                let n = self.code.g.numbers[usize(i)]
+                if bits > 0 { "({c})-{n}.0" } else { "({c}){wide(0i128.wrapping_sub(n.wrap[i128]()))}" }
+            }
+            FloatLit(x) -> if bits == 32 { "(float){f32(x):?}" } else if x.abs() > f64.MAX { say("(1.0 / 0.0)") } else { "({c}){x:?}" }
+            BoolLit(b) -> "{b}"
+            CharLit(ch) -> "(uint32_t){u32(ch)}"
+            StrLit(_) | BytesLit(_) -> "(ae_slice){self.slice_literal(l)}"
+            NullLit -> "({c})0"
+        }
+    }
+
+    // The only literal of a body, if nothing else happens there
+    only_literal(self, body: BodyRef): Lit? {
+        let g = self.graph(body)
+        if g.blocks.len != 1 { return None }
+        var found: Lit? = None
+        for s in g.blocks[0].stmts {
+            when s.kind {
+                Assign(p, Make(_, _, Literal(l))) if found.is_none() and p.path.count == 0 -> { found = Some(l) }
+                Assign(p, Make(_, _, Use(_, _))) if p.local == Result -> {}
+                Dead(_) | Read(_) -> {}
+                _ -> { return None }
+            }
+        }
+        found
+    }
+
+    // A constant that C can compute itself
+    export simple_constant(edit self, body: BodyRef, to: Ty): String? {
+        let Some(l) = self.only_literal(body) else { return None }
+        let plain = when (self.kind(to), l) {
+            (Str, StrLit(_)) -> { return Some(self.slice_literal(l)) }
+            (Int(i), IntLit(n)) -> self.code.g.numbers[usize(n)] <= u128(i.max())
+            (Int(i), NegLit(n)) -> 0i128.wrapping_sub(self.code.g.numbers[usize(n)].wrap[i128]()) >= i.min()
+            (Float(_), IntLit(_) | NegLit(_) | FloatLit(_)) | (Bool, BoolLit(_)) | (Char, CharLit(_)) -> true
+            _ -> false
+        }
+        if plain { Some(self.literal_of(l, to)) } else { None }
+    }
+
+    // ---- Operations ----
+
+    export make(edit self, edit f: Frame, p: Spot, from: List, into: Origin?, op: Op) {
+        let to = f.slot(p.local).ty
+        let is_view = p.path.count == 0 and f.slot(p.local).is_view
+        let points = is_view and f.slot(p.local).storage
+        let first: Operand = if from.count > 0 { self.code.g.operands[usize(from.from)] } else { Copied(whole(0)) }
+        let v: String = when op {
+            Use(a, b) -> {
+                let (a, b) = (self.ty(f, a), self.ty(f, b))
+                if points and first is Copied(q) {
+                    let loc = self.coerce(self.place(edit f, q), a)
+                    if loc.is_cell and loc.ty == to { return self.point(edit f, p.local, loc) }
+                    let v = self.convert(loc.e, loc.ty, to)
+                    return self.set(edit f, p.local, v)
+                }
+                // What becomes a view, like `str` from `String`, isn't copied.
+                let for_view = is_view or not self.drops(b)
+                let (v, t) = self.operand(edit f, first, Some(a), for_view)
+                let v = self.convert(v, t, b)
+                return self.assign(edit f, p, v, b)
+            }
+            Compound(sign, right, a, b) -> {
+                let (a, b) = (self.ty(f, a), self.ty(f, b))
+                let left = self.place(edit f, p)
+                let right = self.cell(edit f, self.place(edit f, right))
+                let v = self.binary(sign, left.e, right.e, a, b, a)
+                if not self.drops(left.ty) and left.is_cell { return f.line.write_fmt("{left.e} = {v}; ") }
+                return self.assign(edit f, p, v, a)
+            }
+            Literal(l) -> self.literal_of(l, to)
+            CopyOf(_) -> {
+                let Copied(q) = first else { return }
+                let loc = self.cell(edit f, self.place(edit f, q))
+                let v = self.duplicate(edit f, loc)
+                return self.assign(edit f, p, v, loc.ty)
+            }
+            Allocate -> {
+                let RegionPtr(of) = self.kind(to) else { return }
+                let (v, t) = self.operand(edit f, first, Some(of), false)
+                let v = self.convert(v, t, of)
+                let r = self.region_of(edit f, into else Ambient)
+                if self.is_any(of) { return self.missing("`^` with an `any` value") }
+                let c = self.c(of)
+                let q = self.fresh("p")
+                let new: String = if self.drops(of) {
+                    "ae_region_alloc_late({r}, sizeof({c}), (void*){self.glue(Drop, of)})"
+                } else { "ae_region_alloc({r}, sizeof({c}))" }
+                f.line.write_fmt("{c}* {q} = {new}; *{q} = {v}; ")
+                q
+            }
+            FormatOf(pieces) -> self.format(edit f, from, pieces)
+            BinaryOf(sign, left, right, ty) -> {
+                let second = self.code.g.operands[usize(from.from) + 1]
+                let (left, right) = (self.ty(f, left), self.ty(f, right))
+                let a = self.coerce(self.place(edit f, first.spot()), left)
+                let b = self.coerce(self.place(edit f, second.spot()), right)
+                self.binary(sign, a.e, b.e, a.ty, b.ty, self.ty(f, ty))
+            }
+            UnaryOf(sign, q, _) -> {
+                let loc = self.cell(edit f, self.place(edit f, q))
+                when sign {
+                    Neg -> self.negate(loc.e, loc.ty)
+                    BitNot -> self.invert(loc.e, loc.ty)
+                    _ -> { return self.missing("this operator") }
+                }
+            }
+            RangeOf(start, end, inclusive) -> {
+                let r = self.fresh("t")
+                let is_temp = self.graph(f.body).locals[usize(p.local)].kind == Temp
+                if p.path.count == 0 and start.is_some() and end.is_some() and not inclusive and is_temp { f.plain.insert(p.local) }
+                f.line.write_fmt("ae_range {r} = {{}}; ")
+                if start is Some(q) { self.limit(edit f, r, "lo", q, "") }
+                if end is Some(q) { self.limit(edit f, r, "hi", q, if inclusive { " + 1" } else { "" }) }
+                r
+            }
+            Payload(option) -> { return self.payload(edit f, p, first, option, points, is_view) }
+            PackOf(pack, slots, count) -> {
+                let Some(v) = self.pack(edit f, pack, slots, usize(count), from, to, is_view) else { return }
+                v
+            }
+            Repeated(ty) -> {
+                let ty = self.ty(f, ty)
+                let Array(elem, n) = self.kind(ty) else { return self.missing("a repeated list of this type") }
+                let n = self.const_int(n)
+                let (v, t) = self.operand(edit f, first, Some(elem), is_view)
+                let v = self.convert(v, t, elem)
+                let (c, e) = (self.c(ty), self.c(elem))
+                let r = self.fresh("t")
+                f.line.write_fmt("{c} {r}; {e} v = {v}; ")
+                if self.drops(elem) and not is_view {
+                    let one = self.copy_at("{r}.a[i]", "v", elem)
+                    f.line.write_fmt("for (size_t i = 1; i < {n}; i++) {{ {one}}} if ({n}) {r}.a[0] = v; ")
+                } else { f.line.write_fmt("for (size_t i = 0; i < {n}; i++) {r}.a[i] = v; ") }
+                return self.assign(edit f, p, r, ty)
+            }
+            Convert(a, b) -> {
+                let (a, b) = (self.ty(f, a), self.ty(f, b))
+                let (v, t) = self.operand(edit f, first, Some(a), is_view)
+                self.convert_checked(v, t, b)
+            }
+            OptPart(step) -> self.optional_field(edit f, first.spot(), step, to)
+            Duration(q, unit) -> "(int64_t)((i128){self.place(edit f, q).e} * {unit}ll)"
+            GlobalOf(ConstUse(c, types)) -> {
+                let (e, t) = self.constant(c, self.type_args(f, types))
+                if points and t == to { return f.line.write_fmt("l{p.local} = &{e}; ") }
+                let v = if self.drops(t) and not is_view { self.duplicate(edit f, cell_at(copy e, t)) } else { copy e }
+                return self.assign(edit f, p, v, t)
+            }
+            GlobalOf(g) -> self.global(f, g, to)
+            ClosureOf(c) -> self.closure(edit f, c, to)
+            SpawnOf(closure, tasks) -> {
+                let Some(of) = self.p.first_of(to, TaskType) else { return }
+                let kind = self.task_kind(of)
+                let around = if tasks is Some(t) { self.local(f, t).address() } else { say("0") }
+                "ae_spawn(&{kind}, {self.local(f, closure).e}, {around}, {self.at()})"
+            }
+            DefaultOf(id, i) -> self.default_argument(f, id, i, to)
+            NextOf(g) -> { return self.next_item(edit f, p.local, whole(g)) }
+            Skip -> { return }
+        }
+        self.assign(edit f, p, v, to)
+    }
+
+    // One end of a range
+    limit(edit self, edit f: Frame, r: str, name: str, q: Spot, more: str) {
+        let loc = self.place(edit f, q)
+        let (e, _) = self.peel(loc.e, loc.ty)
+        f.line.write_fmt("{r}.{name} = (i128){e}{more}; {r}.has_{name} = true; ")
+    }
+
+    // What an optional or fallible value contains
+    payload(edit self, edit f: Frame, p: Spot, from: Operand, option: bool, points: bool, is_view: bool) {
+        let (to, q) = (f.slot(p.local).ty, from.spot())
+        var of = self.place(edit f, q)
+        if self.kind(of.ty) is Fallible(ok, _) {
+            of.e = "{of.e}.u.ok"
+            of.ty = ok
+        } else if option {
+            of.ty = self.p.in_option(of.ty) else NoTy
+            of.e = "{of.e}.u.v1.f0"
+        }
+        if from is Copied(_) {
+            if points and of.ty == to and of.is_cell { return self.point(edit f, p.local, of) }
+            let v = if not is_view and self.drops(to) and self.drops(of.ty) { self.duplicate(edit f, of) } else { copy of.e }
+            return self.assign(edit f, p, v, of.ty)
+        }
+        let t = self.fresh("t")
+        f.line.write_fmt("{self.c(of.ty)} {t} = {of.e}; ")
+        if f.slot(q.local).flag { f.line.write_fmt("a{q.local} = false; ") }
+        self.assign(edit f, p, t, of.ty)
+    }
+
+    default_argument(edit self, f: Frame, id: FnId, i: u32, to: Ty): String {
+        if self.param_bodies.get((id, i)) is Some(body) {
+            let from = self.ty(f, self.graph(InBodies(body)).locals[0].ty)
+            var name = String.new()
+            if self.funcs.get(OfParam(id, i, f.types)) is Some(found) { name = self.name(found.name) } else {
+                name = self.initializer(body, f.types, self.p.fns[id.at()].env.module, from)
+                self.funcs.insert(OfParam(id, i, f.types), Func(self.sym(name), Sig(self.p.types.params.add([]), from), false))
+            }
+            return self.convert("{name}(0)", from, to)
+        }
+        // Library functions have plain literals as defaults.
+        let module = self.p.fns[id.at()].env.module
+        var k = 0u32
+        for n in self.p.fn_decl(id).params.indices() {
+            let q = self.p.ast(module).params[n]
+            if q.ty.is_none() { continue }
+            if k == i and q.default is Some(e) {
+                when self.p.ast(module).exprs[usize(e)].kind {
+                    Int(n, _) -> { return "{self.p.ast(module).ints[usize(n)]}" }
+                    Bool(b) -> { return "{b}" }
+                    _ -> {}
+                }
+            }
+            k += 1
+        }
+        self.missing("the default of this parameter")
+        say("0")
+    }
+
+    global(edit self, f: Frame, g: Global, to: Ty): String {
+        let c = self.c(to)
+        when g {
+            VariantUse(i) -> "({c}){{.tag = {i}}}"
+            FnUse(id, types) -> {
+                let types = self.type_args(f, types)
+                let env = if self.returns_view(id, types) { "&ae_only_views" } else { "0" }
+                "(ae_fn){{(void*){self.function_value(id, types)}, {env}}}"
+            }
+            ParamUse(p) -> {
+                if f.map.get(p) is Some(t) and self.kind(t) is ConstInt(n) { return "({c}){wide(n)}" }
+                self.problem("the value of this compile-time parameter isn't known")
+                say("0")
+            }
+            LimitUse(max) -> {
+                let sign = if max { "" } else { "-" }
+                when self.kind(to) {
+                    Int(i) if max and i.is_huge() -> say("(~(u128)0)")
+                    Int(i) -> "({c}){wide(if max { i.max() } else { i.min() })}"
+                    Float(32) -> "({sign}0x1.fffffep127f)"
+                    _ -> "({sign}0x1.fffffffffffffp1023)"
+                }
+            }
+            AbilityConstUse(a, name, t) -> {
+                let t = self.ty(f, t)
+                if self.known_impl(t, a, Empty) is Some((i, types)) and self.p.impls[i.at()].consts.get(name) is Some(id) {
+                    let (e, from) = self.constant(id, self.args.add(types))
+                    return self.convert(e, from, to)
+                }
+                when self.kind(t) {
+                    Int(_) | Float(_) -> {}
+                    _ -> self.missing("`{self.p.text(name)}` of this type")
+                }
+                say("0")
+            }
+            ConstUse(_, _) -> say("0")
+        }
+    }
+
+    // Graphs.slots, Graphs.operands
+    pack(edit self, edit f: Frame, pack: Pack, slots: List, count: usize, from: List, to: Ty, is_view: bool): String? {
+        let c = self.c(to)
+        let r = self.fresh("t")
+        let of = if pack is ListPack { self.element(to) } else { None }
+        var fields = Vec[Ty].new()
+        when (pack, self.kind(to)) {
+            (TuplePack, Tuple(l)) -> fields.extend_from(self.types_in(l))
+            (RecordPack(_), Adt(id, args)) -> for (_, t) in self.parts_of(id, args, None) { fields.push(t) }
+            (VariantPack(_, v), Adt(id, args)) -> for (_, t) in self.parts_of(id, args, Some(v)) { fields.push(t) }
+            _ -> {}
+        }
+        let is_array = if self.kind(to) is Array(_, _) { true } else { false }
+        let on_heap = of.is_some() and self.std(to) == StdVec
+        if of.is_some() and not on_heap and not is_array {
+            self.missing("a list of type `{self.p.show(to)}`")
+            return None
+        }
+        let (start, end): (String, str) = when pack {
+            ListPack if on_heap -> (say("d["), "]")
+            ListPack -> ("{r}.a[", "]")
+            VariantPack(_, v) -> ("{r}.u.v{v}.f", "")
+            _ -> ("{r}.f", "")
+        }
+        f.line.write_fmt("{c} {r} = {{}}; ")
+        if pack is VariantPack(_, v) { f.line.write_fmt("{r}.tag = {v}; ") }
+        if on_heap and count > 0 and of is Some(e) {
+            let e = self.c(e)
+            f.line.write_fmt("{e}* d = ae_alloc({count} * sizeof({e})); {r} = (ae_vec){{{count}, d, {count}}}; ")
+        }
+        var set = Vec[bool].filled(false, len: count)
+        var rest: (String, bool)? = None
+        for k in 0..<usize(from.count.min(slots.count)) {
+            let s = self.code.g.slots[usize(slots.from) + k]
+            let o = self.code.g.operands[usize(from.from) + k]
+            let (a, b) = (self.ty(f, s.from), self.ty(f, s.to))
+            let (v, t) = self.operand(edit f, o, Some(a), is_view)
+            if s.field is Some(i) {
+                let i = usize(i)
+                let want = if of is Some(e) { e } else if i < fields.len { fields[i] } else { b }
+                f.line.write_fmt("{start}{i}{end} = {self.convert(v, t, want)}; ")
+                set[i] = true
+            } else {
+                let n = self.fresh("t")
+                f.line.write_fmt("{self.c(t)} {n} = {v}; ")
+                rest = Some((move n, if o is Taken(_) { true } else { false }))
+            }
+        }
+        if rest is Some((n, owned)) {
+            for (i, t) in fields.enumerate() {
+                if not set[i] {
+                    set[i] = true
+                    f.line.write_fmt("{start}{i}{end} = {n}.f{i}; ")
+                } else if owned { f.line.push_str(self.drop_at("{n}.f{i}", t)) }
+            }
+        }
+        if pack is RecordPack(id) {
+            for (i, want) in fields.enumerate() {
+                if set[i] { continue }
+                let k = u32(i)
+                let Some(body) = self.field_bodies.get((id, k)) else {
+                    self.missing("the default of this field")
+                    continue
+                }
+                let ty = self.graph(InBodies(body)).locals[0].ty
+                var name = String.new()
+                if self.funcs.get(OfField(id, k)) is Some(found) { name = self.name(found.name) } else {
+                    name = self.initializer(body, self.args.add([]), self.p.adts[id.at()].env.module, ty)
+                    self.funcs.insert(OfField(id, k), Func(self.sym(name), Sig(self.p.types.params.add([]), ty), false))
+                }
+                f.line.write_fmt("{start}{i}{end} = {self.convert("{name}(0)", ty, want)}; ")
+            }
+        }
+        Some(move r)
+    }
+
+    // ---- Texts with values inside ----
+
+    // Graphs.operands, Graphs.pieces
+    format(edit self, edit f: Frame, from: List, pieces: List): String {
+        let name = self.fresh("t")
+        let to: String = "&{name}"
+        // Most of the time, one block is enough.
+        var guess = 0usize
+        for x in self.code.g.pieces[pieces.indices()] { guess += when x { Text(s) -> self.p.text(s).len, Value(_, _) -> 8 } }
+        f.line.write_fmt("ae_vec {name} = {{}}; ae_reserve({to}, {(guess + 15) / 16 * 16}, 1); ")
+        var next = usize(from.from)
+        for i in pieces.indices() {
+            when self.code.g.pieces[i] {
+                Text(s) -> {
+                    let text = self.p.text(s)
+                    f.line.write_fmt("ae_put({to}, {literal(text.bytes())}, {text.len}); ")
+                }
+                Value(ty, spec) -> {
+                    let q = self.code.g.operands[next].spot()
+                    next += 1
+                    let ty = self.ty(f, ty)
+                    let loc = self.coerce(self.place(edit f, q), ty)
+                    let (e, ty) = self.peel(loc.e, loc.ty)
+                    let spec = self.name(spec)
+                    if spec.is_empty() { f.line.push_str(self.display_at(e, ty, to)) } else { self.formatted(edit f, name, to, e, ty, spec) }
+                }
+            }
+        }
+        name
+    }
+
+    formatted(edit self, edit f: Frame, name: str, to: str, e: str, ty: Ty, spec: str) {
+        let Some(s) = read_spec(spec) else {
+            let message: String = "`{spec}` isn't a format"
+            return f.line.write_fmt("ae_trap({self.at()}, \"%s\", {literal(message.bytes())}); ")
+        }
+        let base = self.kind(self.base(ty))
+        let is_float = if base is Float(_) { true } else { false }
+        let number = is_float or (if base is Int(_) { true } else { false }) or self.std(ty) == StdDuration or self.std(ty) == StdInstant
+        let kind = s.kind else ' '
+        var put = String.new()
+        if (kind == 'x' or kind == 'X' or kind == 'b' or kind == 'o') and base is Int(i) {
+            let bits: u32 = if i.bits == 0 { 64 } else { u32(i.bits) }
+            let mask: String = if bits < 128 { " & (((u128)1 << {bits}) - 1)" } else { String.new() }
+            put.write_fmt("ae_put_base({to}, (u128){e}{mask}, {when kind { 'b' -> 2, 'o' -> 8, _ -> 16 }}, {kind == 'X'}); ")
+        } else if kind == 'e' and is_float { put.write_fmt("ae_put_float({to}, {e}, false, 2); ") } else if is_float and s.precision is Some(n) {
+            put.write_fmt("ae_put_fixed({to}, {e}, {n}); ")
+        } else if kind == '?' { put = self.debug_at(e, ty, to) } else { put = self.display_at(e, ty, to) }
+        if s.precision is Some(n) and not number { put.write_fmt("ae_shorten({to}, n, {n}); ") }
+        let align = s.align else (if number { '>' } else { '<' })
+        f.line.write_fmt("{{ size_t n = {name}.len; {put}ae_pad({to}, n, {u32(s.fill)}, '{align}', {s.width}, {s.plus}, {s.zero}, {number}); }} ")
+    }
+}

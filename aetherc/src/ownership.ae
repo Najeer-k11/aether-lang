@@ -14,8 +14,9 @@ import aetherc.types.{ConstId, FnId, ModId, NeverTy, Ty, TypeId, UnitTy}
 // Where a value outside of functions is written
 export type Place = OfFn(FnId) | OfConst(ConstId) | OfField(TypeId, u32) | OfParam(FnId, u32) can Trivial
 
-// The graphs of a checked program
-export type Code { export g: Graphs, export bodies: Vec[(Place, Graph)] }
+// The graphs of a checked program, and for functions that don't say it what
+// they return and how they can fail
+export type Code { export g: Graphs, export bodies: Vec[(Place, Graph)], export results: Vec[(Ty, Ty)?] }
 
 export type Owned { export program: Program, export facts: Vec[Facts], export code: Code }
 
@@ -32,8 +33,8 @@ export check(move p: Program, move facts: Vec[Facts], move results: Vec[(Ty, Ty)
     b.check_functions(functions, keep, edit bodies)
     for f in functions { b.check_promise(f) }
     b.check_values(modules, functions, keep, edit bodies)
-    let Builder(program, facts, _, g, _, _, _, _, _, _, _, _, _, _, _) = move b
-    Owned(move program, move facts, Code(move g, move bodies))
+    let Builder(program, facts, results, g, _, _, _, _, _, _, _, _, _, _, _) = move b
+    Owned(move program, move facts, Code(move g, move bodies, move results))
 }
 
 Builder has {

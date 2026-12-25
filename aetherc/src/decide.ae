@@ -1,0 +1,179 @@
+// Writes the end of a block: which one is next.
+import aetherc.exhaust.Pat
+import aetherc.facts.Part
+import aetherc.frames.Frame
+import aetherc.mir.Test
+import aetherc.native.{Gen, literal, wide}
+import aetherc.program.say
+import aetherc.stmts.value_of
+import aetherc.types.{IntTy, Ty, TyKind, U8Ty}
+
+// Adds a condition that isn't always true.
+add(edit all: Vec[String], move one: String) { if one != "true" { all.push(move one) } }
+
+joined(all: [String], between: str): String {
+    if all.is_empty() { return say("true") }
+    var to = say("(")
+    for (i, one) in all.enumerate() {
+        if i > 0 { to.push_str(between) }
+        to.push_str(one)
+    }
+    to.push(')')
+    to
+}
+
+Gen has {
+    export choose(edit self, edit f: Frame, b: usize) {
+        let next = copy self.graph(f.body).blocks[b].next
+        let Some(test) = self.graph(f.body).blocks[b].test else {
+            if next.first() is Some(n) { f.line.write_fmt("goto b{n}; ") } else {
+                f.line.write_fmt("ae_trap({self.at()}, \"this code can't be reached\"); ")
+            }
+            return
+        }
+        let yes: String = when test {
+            IsTrue(p) -> {
+                let loc = self.place(edit f, p)
+                copy loc.e
+            }
+            Matches(_, pat, _) if pat.n == 0 -> say("true")
+            Matches(p, pat, ty) -> {
+                let ty = self.ty(f, ty)
+                let loc = self.coerce(self.cell(edit f, self.place(edit f, p)), ty)
+                self.matches(pat, loc.e, loc.ty)
+            }
+            Failed(value, option) -> {
+                let loc = self.local(f, value)
+                if self.kind(loc.ty) is Fallible(_, _) { "{loc.e}.failed" } else if option { "{loc.e}.tag == 0" } else { say("false") }
+            }
+            Number(state, item) -> {
+                if f.slot(state).special is CountOf(_, true) {
+                    return f.line.write_fmt(
+                        "if (l{state}.next < l{state}.end) l{item} = l{state}.next++; else goto b{next[1]}; goto b{next[0]}; "
+                    )
+                }
+                f.line.write_fmt("if (l{state}.next < l{state}.end) l{item} = l{state}.next++; ")
+                f.line.write_fmt("else if (l{state}.more) {{ l{state}.more = false; l{item} = l{state}.end; }} else goto b{next[1]}; ")
+                say("true")
+            }
+            Element(sequence, index) -> {
+                let loc = self.place(edit f, sequence)
+                let (e, ty) = self.peel(loc.e, loc.ty)
+                let len = self.enter(edit f, value_of(move e, ty), LenPart)
+                "++l{index} < {len.e}"
+            }
+            Has(l) -> "h{l}"
+            Choice(p, pats, ty) -> {
+                let ty = self.ty(f, ty)
+                let loc = self.coerce(self.cell(edit f, self.place(edit f, p)), ty)
+                let module = self.graph(f.body).module.at()
+                for (i, k) in pats.indices().enumerate() {
+                    let yes = self.matches(self.facts[module].pat_list[k], loc.e, loc.ty)
+                    f.line.write_fmt("if ({yes}) goto b{next[i]}; ")
+                }
+                return f.line.push_str("__builtin_unreachable(); ")
+            }
+            NoSelect(span) -> {
+                self.span = span
+                return self.missing("`select`")
+            }
+        }
+        f.line.write_fmt("if ({yes}) goto b{next[0]}; ")
+        if next.len > 1 { f.line.write_fmt("goto b{next[1]}; ") }
+    }
+
+    // A condition that is true if a value matches a pattern
+    matches(edit self, pat: Pat, e: str, ty: Ty): String {
+        let kind = self.p.pats.kind(pat)
+        when kind {
+            Wild -> { return say("true") }
+            Either(l) -> {
+                var all = Vec[String].new()
+                for i in 0..<usize(l.count) { all.push(self.matches(self.p.pats.items(l)[i], e, ty)) }
+                return joined(all, " || ")
+            }
+            _ -> {}
+        }
+        let (e, ty) = self.peel(e, ty)
+        when kind {
+            Case(i, inner) -> self.matches_case(i, Vec.from(self.p.pats.items(inner)), e, ty)
+            Range(lo, hi) -> {
+                let c = self.c(ty)
+                if lo == hi { return "{e} == ({c}){wide(lo)}" }
+                if self.int(ty) is Some(i) {
+                    let at_end = hi >= i.max() and not i.is_huge()
+                    if lo <= i.min() { return if at_end { say("true") } else { "{e} <= ({c}){wide(hi)}" } }
+                    if at_end { return "{e} >= ({c}){wide(lo)}" }
+                }
+                "({e} >= ({c}){wide(lo)} && {e} <= ({c}){wide(hi)})"
+            }
+            Exact(s) -> self.matches_text(self.name(s), e, ty)
+            Items(before, after) -> {
+                let slice = self.slice_of(e, ty)
+                if self.element(ty) is Some(elem) and slice is Some(s) {
+                    let c = self.c(elem)
+                    let rest = if after is Some(l) { usize(l.count) } else { 0 }
+                    var all = Vec[String].new()
+                    all.push("({s}).len {if after.is_some() { ">=" } else { "==" }} {usize(before.count) + rest}")
+                    for i in 0..<usize(before.count) {
+                        add(edit all, self.matches(self.p.pats.items(before)[i], "(({c}*)({s}).ptr)[{i}]", elem))
+                    }
+                    if after is Some(l) {
+                        for i in 0..<rest {
+                            add(edit all, self.matches(self.p.pats.items(l)[i], "(({c}*)({s}).ptr)[({s}).len - {rest - i}]", elem))
+                        }
+                    }
+                    return joined(all, " && ")
+                }
+                self.missing("this pattern")
+                say("false")
+            }
+            _ -> say("true")
+        }
+    }
+
+    // A variant, one of several errors, or the parts of a record or tuple
+    matches_case(edit self, i: u32, inner: [Pat], e: str, ty: Ty): String {
+        var all = Vec[String].new()
+        var has_tag = false
+        when self.kind(ty) {
+            ErrorSet(l) -> {
+                has_tag = true
+                add(edit all, self.matches(inner[0], "{e}.u.m{i}", self.types_in(l)[usize(i)]))
+            }
+            Tuple(l) -> for (k, p) in inner.enumerate() {
+                if k < usize(l.count) { add(edit all, self.matches(p, "{e}.f{k}", self.types_in(l)[k])) }
+            }
+            Adt(id, args) -> {
+                has_tag = self.variants(id).is_some()
+                let types = self.parts_of(id, args, if has_tag { Some(i) } else { None })
+                for (k, p) in inner.enumerate() {
+                    if k >= types.len { break }
+                    let field: String = if has_tag { "{e}.u.v{i}.f{k}" } else { "{e}.f{k}" }
+                    add(edit all, self.matches(p, field, types[k].1))
+                }
+            }
+            _ -> {}
+        }
+        if has_tag { all.insert(0, "{self.tag(e, ty)} == {i}") }
+        joined(all, " && ")
+    }
+
+    matches_text(edit self, text: str, e: str, ty: Ty): String {
+        when self.kind(ty) {
+            Float(_) -> {
+                var digits = String.new()
+                for c in text.chars() { if c != '_' { digits.push(c) } }
+                let x = parse[f64](digits) else { return say("false") }
+                return if x.is_nan() { say("false") } else { "{e} == ({self.c(ty)}){x:?}" }
+            }
+            RawPtr(_, _) -> { return if text == "null" { "!{e}" } else { say("false") } }
+            _ -> {}
+        }
+        if self.element(ty) == Some(U8Ty) and not text.starts_with("const ") and self.slice_of(e, ty) is Some(s) {
+            return "ae_same({s}, (ae_slice){{(void*){literal(text.bytes())}, {text.len}}})"
+        }
+        self.missing("matching with this constant")
+        say("false")
+    }
+}

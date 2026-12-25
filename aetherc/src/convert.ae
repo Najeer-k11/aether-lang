@@ -1,0 +1,333 @@
+// Writes conversions and arithmetic.
+import aetherc.ast.{BinaryOp, List}
+import aetherc.native.{Func, Gen, Glue, Sig, flat, literal, replaced, stored_bits, wide, width_of}
+import aetherc.program.say
+import aetherc.types.{BoolTy, I64Ty, IntTy, NeverTy, NoTy, StrTy, Ty, TyKind, U8Ty}
+
+// Keeps only the bits that a type has. `spare` of those in C are too many.
+export fit(c: str, e: str, spare: u32): String =
+    if spare == 0 { "({c})({e})" } else { "({c})(({c})(({c})({e}) << {spare}) >> {spare})" }
+
+position(items: [Ty], t: Ty): usize? {
+    for (i, x) in items.enumerate() { if x == t { return Some(i) } }
+    None
+}
+
+Gen has {
+    // ---- Conversions ----
+
+    no_params(edit self, result: Ty): Sig = Sig(self.p.types.params.add([]), result)
+
+    // Conversions that happen by themselves
+    export convert(edit self, e: str, from: Ty, to: Ty): String {
+        if from == to { return String.from(e) }
+        if from == NeverTy or from == NoTy or to == NoTy { return "({{ {e}; {self.c(to)} nothing; nothing; }})" }
+        if self.funcs.get(OfConversion(from, to)) is Some(f) { return "{self.name(f.name)}({e}, {self.at()})" }
+        let name = self.fresh("conv")
+        let (a, b) = (self.c(from), self.c(to))
+        let head: String = "static inline {b} {name}({a} v, const char* at)"
+        self.put_head("{head};")
+        self.funcs.insert(OfConversion(from, to), Func(self.sym(name), self.no_params(to), false))
+        let body = self.convert_body(from, to)
+        self.put_code("{head} {{ (void)at; {body} }}")
+        "{name}({e}, {self.at()})"
+    }
+
+    // The same inside a conversion, where `at` says where it happens
+    convert_part(edit self, e: str, from: Ty, to: Ty): String {
+        let all = self.convert(e, from, to)
+        let here: String = ", {self.at()})"
+        if all.strip_suffix(here) is Some(start) { "{start}, at)" } else { copy all }
+    }
+
+    convert_body(edit self, from: Ty, to: Ty): String {
+        let (a, b) = (self.kind(from), self.kind(to))
+        let (ca, cb) = (self.c(from), self.c(to))
+        when (a, b) {
+            (Fallible(ok1, e1), Fallible(ok2, e2)) -> {
+                let ok = self.convert_part("v.u.ok", ok1, ok2)
+                let error = self.convert_part("v.u.error", e1, e2)
+                return "{cb} r; r.failed = v.failed; if (v.failed) r.u.error = {error}; else r.u.ok = {ok}; return r;"
+            }
+            (_, Fallible(ok, _)) -> {
+                return "{cb} r; r.failed = false; r.u.ok = {self.convert_part("v", from, ok)}; return r;"
+            }
+            (Fallible(ok, _), _) -> { return "return {self.convert_part("v.u.ok", ok, to)};" }
+            (ErrorSet(xs), ErrorSet(ys)) -> {
+                var r: String = "{cb} r; switch (v.tag) {{ "
+                for (i, x) in self.types_in(xs).enumerate() {
+                    if position(self.types_in(ys), x) is Some(j) {
+                        r.write_fmt("case {i}: r.tag = {j}; r.u.m{j} = v.u.m{i}; break; ")
+                    }
+                }
+                r.push_str("default: __builtin_unreachable(); }} return r;")
+                return r
+            }
+            (_, ErrorSet(ys)) -> {
+                if position(self.types_in(ys), from) is Some(j) { return "{cb} r; r.tag = {j}; r.u.m{j} = v; return r;" }
+            }
+            (ErrorSet(xs), _) if not self.is_any(to) -> {
+                if position(self.types_in(xs), to) is Some(i) { return "return v.u.m{i};" }
+            }
+            (RegionPtr(x), RegionPtr(y)) if self.is_any(y) -> {
+                if self.is_any(x) { return say("return v;") }
+                return "return (ae_any){{v, {self.any_id(x)}}};"
+            }
+            (Any(_, _), Any(_, _)) -> { return say("return v;") }
+            (_, Any(_, _)) -> {
+                let (e, inner) = self.peel("v", from)
+                if self.is_any(inner) { return "return {e};" }
+                if inner != from { return "return (ae_any){{&{e}, {self.any_id(inner)}}};" }
+                return "return (ae_any){{ae_box(&v, sizeof v), {self.any_id(from)}}};"
+            }
+            (_, Refined(base, lo, hi)) -> {
+                let inner = self.convert_part("v", from, base)
+                return flat("""
+                    {self.c(base)} n = {inner}; if (AE_UNLIKELY((i128)n < {wide(lo)} || (i128)n > {wide(hi)}))
+                    ae_trap(at, "%s is outside the range {lo}..={hi}", AE_SHOW(n, true)); return n;
+                    """)
+            }
+            (Refined(base, _, _), _) -> { return "return {self.convert_part("v", base, to)};" }
+            (Tuple(xs), Tuple(ys)) if xs.count == ys.count -> {
+                var r: String = "{cb} r; "
+                for i in 0..<usize(xs.count) {
+                    let (x, y) = (self.types_in(xs)[i], self.types_in(ys)[i])
+                    r.write_fmt("r.f{i} = {self.convert_part("v.f{i}", x, y)}; ")
+                }
+                r.push_str("return r;")
+                return r
+            }
+            (Adt(x, xs), Adt(y, ys)) if x == y -> when self.std(to) {
+                StdOwn if self.is_any(self.first_type(ys)) -> { return "return (ae_any){{v, {self.any_id(self.first_type(xs))}}};" }
+                StdOption -> {
+                    let inner = self.convert_part("v.u.v1.f0", self.first_type(xs), self.first_type(ys))
+                    return "{cb} r; r.tag = v.tag; if (v.tag) r.u.v1.f0 = {inner}; return r;"
+                }
+                _ -> {}
+            }
+            (Int(_), Float(_)) | (Float(_), Float(_)) | (Int(_), Int(_)) -> { return "return ({cb})v;" }
+            (_, Str | Slice(_)) -> {
+                let (e, inner) = self.peel("v", from)
+                let is_array = if self.kind(inner) is Array(_, _) { true } else { false }
+                if not is_array and self.slice_of(e, inner) is Some(s) { return "return {s};" }
+            }
+            _ -> {}
+        }
+        if self.std(to) == StdGenerator and self.generator_from(from) is Some(body) { return body }
+        if self.std(to) == StdFormat and self.is_text(from) {
+            return "ae_slice s = {self.slice_of("v", from) else String.new()}; return (ae_vec){{s.len, s.ptr, 0}};"
+        }
+        if ca == cb and not ca.starts_with('T') { return say("return v;") }
+        // A value that nobody uses. A text made of parts still ends where it
+        // was made.
+        if self.is_unit(to) and (not self.drops(from) or self.std(from) == StdFormat) { return say("return (ae_unit){{}};") }
+        self.missing("turning `{self.p.show(from)}` into `{self.p.show(to)}`")
+        "{cb} r; return r;"
+    }
+
+    // `u8(x)`: stops the program if the value doesn't fit.
+    export convert_checked(edit self, e: str, from: Ty, to: Ty): String {
+        // A distinct type has the same value.
+        if self.kind(to) is Adt(_, _) { return String.from(e) }
+        if self.funcs.get(OfCheck(from, to)).is_none() {
+            let name = self.fresh("to")
+            let (a, b) = (self.c(from), self.c(to))
+            self.funcs.insert(OfCheck(from, to), Func(self.sym(name), self.no_params(to), false))
+            let head: String = "static inline {b} {name}({a} v, const char* at)"
+            self.put_head("{head};")
+            let body = self.checked_body(from, to)
+            self.put_code("{head} {{ (void)at; {body} }}")
+        }
+        "{self.name(self.funcs[OfCheck(from, to)].name)}({e}, {self.at()})"
+    }
+
+    checked_body(edit self, from: Ty, to: Ty): String {
+        let (e, inner) = self.peel("v", from)
+        let source = self.base(inner)
+        var (base, limits): (Ty, (i128, i128)?) = (to, None)
+        if self.kind(to) is Refined(t, lo, hi) {
+            base = t
+            limits = Some((lo, hi))
+        }
+        let (c, shown) = (self.c(to), self.p.show(to))
+        when (self.kind(source), self.kind(base)) {
+            (_, Int(i)) -> {
+                let (lo, hi) = limits else (i.min(), i.max())
+                let signed = if self.kind(source) is Int(s) { not s.is_huge() } else { true }
+                if not signed and base == source and limits.is_none() { return "return {e};" }
+                let read: String = if self.kind(source) is Float(bits) {
+                    flat("""
+                        double whole = trunc({e}); if (!isfinite(whole) || fabs(whole) > 1e37) {{ ae_vec s = {{0}};
+                        ae_put_float(&s, {e}, {bits == 32}, 0); ae_trap(at, "%.*s doesn't fit in `{shown}`", (int)s.len, (char*)s.data); }}
+                        i128 n = (i128)whole;
+                        """)
+                } else if signed { "i128 n = {e};" } else {
+                    // Above the largest signed number, nothing else fits.
+                    flat("""
+                        if ({e} >> 127) ae_trap(at, "%s doesn't fit in `{shown}`, which holds {lo}..={hi}", AE_SHOW({e}, false));
+                        i128 n = {e};
+                        """)
+                }
+                flat("""
+                    {read} if (AE_UNLIKELY(n < {wide(lo)} || n > {wide(hi)}))
+                    ae_trap(at, "%s doesn't fit in `{shown}`, which holds {lo}..={hi}",
+                    AE_SHOW(n, true)); return ({c})n;
+                    """)
+            }
+            (_, Float(_)) -> "return ({c}){e};"
+            (Int(_), Char) -> flat("""
+                i128 n = {e}; if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n < 0xE000))
+                ae_trap(at, "%s isn't the number of a character", AE_SHOW(n, true)); return ({c})n;
+                """)
+            _ -> "return {e};"
+        }
+    }
+
+    // ---- Arithmetic ----
+
+    int_operation(edit self, op: BinaryOp, a: str, b: str, i: IntTy, ty: Ty, right: Ty): String {
+        let (c, at) = (self.c(ty), self.at())
+        let shown = literal(self.p.show(ty).bytes())
+        let (width, stored, s) = (width_of(i), stored_bits(i), i.signed)
+        let (min, max) = (wide(i.min()), if i.is_huge() { say("~(u128)0") } else { wide(i.max()) })
+        let whole = if stored == 128 { "u128" } else { "uint64_t" }
+        let symbol = op.symbol()
+        let start: String = "{c} x = {a}, y = {b};"
+        when op {
+            Add | Sub | Mul -> {
+                if i.overflow == Wrap { return fit(c, "({whole}){a} {symbol} ({whole}){b}", stored - width) }
+                let name = when op { Add -> "add", Sub -> "sub", _ -> "mul" }
+                var test: String = "__builtin_{name}_overflow(x, y, &r)"
+                if stored != width { test.write_fmt(" || r < {min} || r > {max}") }
+                let otherwise: String = if i.overflow == Saturate {
+                    when op {
+                        Add if s -> "r = y > 0 ? {max} : {min}"
+                        Sub if s -> "r = y > 0 ? {min} : {max}"
+                        _ if s -> "r = (x < 0) != (y < 0) ? {min} : {max}"
+                        Sub -> say("r = 0")
+                        _ -> "r = {max}"
+                    }
+                } else { "ae_overflow(x, \"{symbol}\", y, {s}, {shown}, {at})" }
+                "({{ {start} {c} r; if (AE_UNLIKELY({test})) {otherwise}; r; }})"
+            }
+            Div | Rem -> {
+                let zero: String = "if (AE_UNLIKELY(y == 0)) ae_by_zero(x, \"{symbol}\", {s}, {at});"
+                let special: String = if not s { String.new() } else if op == Rem { say("if (y == -1) y = 1;") } else {
+                    let far: String = when i.overflow {
+                        Trap -> "ae_overflow(x, \"/\", y, true, {shown}, {at})"
+                        Wrap -> say("y = 1")
+                        Saturate -> "x = -{max}"
+                    }
+                    "if (AE_UNLIKELY(y == -1 && x == {min})) {far};"
+                }
+                "({{ {start} {zero} {special} ({c})(x {symbol} y); }})"
+            }
+            Shl | Shr -> {
+                let r = self.c(right)
+                let result: String = if op == Shl { fit(c, "({whole})x << y", stored - width) } else { "({c})(x >> y)" }
+                flat("""
+                    ({{ {c} x = {a}; {r} y = {b}; if (AE_UNLIKELY(y < 0 || y >= {width}))
+                    ae_far_shift(x, "{symbol}", y, {s}, {width}, {shown}, {at}); {result}; }})
+                    """)
+            }
+            _ -> "(({c})({a} {symbol} {b}))"
+        }
+    }
+
+    // An operator applied to two places
+    export binary(edit self, op: BinaryOp, a: str, b: str, left: Ty, right: Ty, ty: Ty): String {
+        let (a, left) = self.peel(a, left)
+        let (b, right) = self.peel(b, right)
+        let (x, y) = (self.base(left), self.base(right))
+        let symbol = op.symbol()
+        let compare = op.is_comparison()
+        when (self.kind(x), self.kind(y)) {
+            (Int(_), Int(_)) | (Bool, Bool) | (Char, Char) if compare -> { return "({a} {symbol} {b})" }
+            (Int(i), Int(_)) -> { return self.int_operation(op, a, b, i, x, y) }
+            (Float(_), Float(_)) -> {
+                let c = self.c(x)
+                if op == Rem { return "(({c})fmod({a}, {b}))" }
+                return if compare { "({a} {symbol} {b})" } else { "(({c})({a} {symbol} {b}))" }
+            }
+            (Bool, Bool) if op == BitAnd or op == BitOr or op == BitXor -> { return "((bool)({a} {symbol} {b}))" }
+            (Simd(e, n), _) -> {
+                let (r, lane) = (self.c(ty), self.binary(op, "x.a[i]", "y.a[i]", e, e, e))
+                return "({{ {self.c(x)} x = {a}, y = {b}; {r} r; for (int i = 0; i < {n}; i++) r.a[i] = {lane}; r; }})"
+            }
+            (Mask(n), _) -> {
+                return "({{ {self.c(x)} x = {a}, y = {b}, r; for (int i = 0; i < {n}; i++) r.a[i] = x.a[i] {symbol} y.a[i]; r; }})"
+            }
+            _ -> {}
+        }
+        let kind = self.std(left)
+        if kind == StdDuration or kind == StdInstant {
+            if compare { return "({a} {symbol} {b})" }
+            return self.int_operation(op, a, b, IntTy(true, 64, Trap), I64Ty, I64Ty)
+        }
+        if compare { return self.comparison(op, a, b, left, right) }
+        let (ability_name, method) = when op {
+            Add -> ("Add", "add")
+            Sub -> ("Sub", "sub")
+            Mul -> ("Mul", "mul")
+            Div -> ("Div", "div")
+            Rem -> ("Rem", "rem")
+            BitAnd -> ("BitAnd", "bit_and")
+            BitOr -> ("BitOr", "bit_or")
+            _ -> ("BitXor", "bit_xor")
+        }
+        self.ability_call(ability_name, method, left, [a.as_str(), b.as_str()])
+    }
+
+    comparison(edit self, op: BinaryOp, a: str, b: str, left: Ty, right: Ty): String {
+        let symbol = op.symbol()
+        let equality = op == Eq or op == Ne
+        let not_text = if op == Ne { "!" } else { "" }
+        // A `String` and a `str`, a `Vec` and an array, and so on
+        if left != right and self.slice_of(a, left) is Some(s) and self.slice_of(b, right) is Some(t) {
+            let elem = self.element(left) else U8Ty
+            let slice = if self.is_text(left) { StrTy } else { self.p.types.make(Slice(elem)) }
+            let test = if equality { self.equal_at("x", "y", slice) } else { self.compare_at("x", "y", slice) }
+            let both: String = "({{ ae_slice x = {s}, y = {t}; {test}; }})"
+            return if equality { "({not_text}{both})" } else { "({both} {symbol} 0)" }
+        }
+        if equality { "({not_text}{self.equal_at(a, b, left)})" } else { "({self.compare_at(a, b, left)} {symbol} 0)" }
+    }
+
+    export negate(edit self, e: str, t: Ty): String {
+        let (e, t) = self.peel(e, t)
+        let base = self.base(t)
+        when self.kind(base) {
+            Int(i) -> {
+                let (c, at) = (self.c(base), self.at())
+                let lowest: String = if i.signed { "x == {wide(i.min())}" } else { say("x != 0") }
+                let far: String = when i.overflow {
+                    Trap -> "ae_trap({at}, \"-(%s) doesn't fit in `{self.p.show(base)}`\", AE_SHOW(x, {i.signed}))"
+                    Wrap -> say("(void)0")
+                    Saturate -> "return_ = {if i.signed { wide(i.max()) } else { say("0") }}"
+                }
+                "({{ {c} x = {e}; {c} return_ = ({c})-x; if (AE_UNLIKELY({lowest})) {far}; return_; }})"
+            }
+            Float(_) -> "(-{e})"
+            Simd(_, n) -> "({{ {self.c(base)} x = {e}; for (int i = 0; i < {n}; i++) x.a[i] = -x.a[i]; x; }})"
+            _ if self.std(t) == StdDuration -> "(-{e})"
+            _ -> self.ability_call("Neg", "neg", t, [e.as_str()])
+        }
+    }
+
+    export invert(edit self, e: str, t: Ty): String {
+        let (e, t) = self.peel(e, t)
+        let base = self.base(t)
+        let c = self.c(base)
+        when self.kind(base) {
+            Int(i) -> when stored_bits(i) - width_of(i) {
+                0 -> "(({c})~{e})"
+                n -> "(({c})(({c})(({c})~{e} << {n}) >> {n}))"
+            }
+            Mask(n) -> "({{ {c} x = {e}; for (int i = 0; i < {n}; i++) x.a[i] = !x.a[i]; x; }})"
+            _ -> {
+                self.missing("`~` for this type")
+                e
+            }
+        }
+    }
+}

@@ -1,0 +1,288 @@
+// Functions of the library in C that need the system: files, tasks and the
+// network.
+import aetherc.lib_types.{Call, Failure, NotWritten, Nothing, good, there}
+import aetherc.native.{Gen, Glue, flat, replaced}
+import aetherc.program.say
+import aetherc.types.{Ty, TyKind, UnitTy, UsizeTy}
+
+// Returns the error that `errno` stands for.
+system_error(kind: str): String = flat("""
+    {{ int e_ = errno; $R r_ = {{}}; r_.failed = true; r_.u.error.tag = {kind}(e_);
+    if (r_.u.error.tag == 5) r_.u.error.u.v5.f0 = e_; return r_; }}
+    """)
+
+Gen has {
+    // ---- Files ----
+
+    export io_error(edit self): Ty? {
+        let Some(a) = self.std_ability("Reader") else { return None }
+        let Some(f) = self.p.abilities[a.at()].fns.get(self.sym("read")) else { return None }
+        self.p.fns[f.at()].errors
+    }
+
+    // Calls a method of `Reader` or `Writer`. It gives the code and the type
+    // of the result, which can fail with an `io.Error`.
+    io_call(edit self, ability_name: str, name: str, t: Ty, ok: Ty, args: [str]): (String, String) ! NotWritten {
+        let a = self.std_ability(ability_name) else fail NoCode
+        let f = self.p.abilities[a.at()].fns.get(self.sym(name)) else fail NoCode
+        let from = self.function(f, self.args.add([(self.p.abilities[a.at()].self_param, t)])).sig.result
+        let error = self.io_error() else fail NoCode
+        let to = self.p.types.make(Fallible(ok, error))
+        let call = self.method_call(f, t, args)
+        (self.convert(call, from, to), self.c(to))
+    }
+
+    // The function that writes out the buffer of a `BufWriter`. It returns
+    // false after storing an error.
+    export buffer_out(edit self, t: Ty): String ! NotWritten {
+        let of = try self.inside(t)
+        let name: String = "write_out_{t.n}"
+        if not self.is_new(name) { return name }
+        let error = self.io_error() else fail NoCode
+        let (c, e) = (self.c(t), self.c(error))
+        let head: String = "static bool {name}(ae_region* amb, const char* at, {c}* b, {e}* error)"
+        self.put_head("{head};")
+        let body = if self.std(of) == StdFile {
+            flat("""
+                bool good = ae_write_file(b->to, ae_text(&b->buffer)); int e = errno; b->buffer.len = 0;
+                if (!good) {{ error->tag = ae_io_kind(e); if (error->tag == 5) error->u.v5.f0 = e; }} return good;
+                """)
+        } else {
+            let (call, r) = try self.io_call("Writer", "write_all", of, UnitTy, ["b->to", "s"])
+            let call = replaced(call, self.at(), "at")
+            flat("""
+                ae_vec all = b->buffer; b->buffer = (ae_vec){{0}}; ae_slice s = ae_text(&all); {r} r = {call};
+                ae_free_vec(&all); if (r.failed) *error = r.u.error; return !r.failed;
+                """)
+        }
+        self.put_code("{head} {{\n    if (!b->buffer.len) return true;\n    {body}\n}}")
+        name
+    }
+
+    // The function that reads more into the buffer of a `BufReader`. It tells
+    // how many bytes there were, or returns false after an error.
+    buffer_in(edit self, t: Ty): String ! NotWritten {
+        let of = try self.inside(t)
+        let name: String = "read_in_{t.n}"
+        if not self.is_new(name) { return name }
+        let error = self.io_error() else fail NoCode
+        let (c, e) = (self.c(t), self.c(error))
+        let head: String = "static bool {name}(ae_region* amb, const char* at, {c}* b, {e}* error, size_t* more)"
+        self.put_head("{head};")
+        let start = flat("""
+            ae_vec* v = &b->buffer; if (b->from) {{ memmove(v->data, (char*)v->data + b->from, v->len - b->from);
+            v->len -= b->from; b->from = 0; }}
+            """)
+        let body = if self.std(of) == StdFile {
+            flat("""
+                ae_reserve(v, 1 << 16, 1); ssize_t n = read(b->to, (char*)v->data + v->len, 1 << 16);
+                if (n < 0) {{ int e = errno; error->tag = ae_io_kind(e); if (error->tag == 5) error->u.v5.f0 = e; return false; }}
+                *more = (size_t)n; v->len += *more; return true;
+                """)
+        } else {
+            let (call, r) = try self.io_call("Reader", "read", of, UsizeTy, ["b->to", "s"])
+            let call = replaced(call, self.at(), "at")
+            flat("""
+                ae_reserve(v, 4096, 1); ae_slice s = {{(char*)v->data + v->len, 4096}}; memset(s.ptr, 0, 4096); {r} r = {call};
+                if (r.failed) {{ *error = r.u.error; return false; }}
+                *more = r.u.ok < 4096 ? r.u.ok : 4096; v->len += *more; return true;
+                """)
+        }
+        self.put_code("{head} {{\n    {start} {body}\n}}")
+        name
+    }
+
+    export file(edit self, owner: str, name: str, call: Call): String ! NotWritten {
+        let bad = system_error("ae_io_kind")
+        when (owner, name) {
+            ("File", "open") -> "int fd = ae_open($0, ae_modes[$1.tag]); if (fd < 0) {bad} {good("fd")}"
+            ("File", "create") -> "int fd = ae_open($0, ae_modes[1]); if (fd < 0) {bad} {good("fd")}"
+            (_, "read") -> "ae_vec all = {{0}}; if (!ae_read_path($0, &all)) {bad} {good("all")}"
+            (_, "read_text") -> flat("""
+                ae_vec all = {{0}}; if (!ae_read_path($0, &all)) {bad}
+                if (!ae_is_text(ae_text(&all))) {{ ae_free_vec(&all); errno = 0; {bad} }} {good("all")}
+                """)
+            (_, "write") -> "if (!ae_write_path($0, $1)) {bad} return ($R){{}};"
+            (_, "write_atomic") -> "if (!ae_write_atomic($0, $1)) {bad} return ($R){{}};"
+            (_, "remove") -> "if (!ae_unlink($0)) {bad} return ($R){{}};"
+            (_, "exists") -> say("return ae_exists($0);")
+            ("BufReader" | "BufWriter", "new") -> say("$R r_ = {{}}; r_.to = $0; return r_;")
+            ("BufReader", "lines") -> {
+                let item = try self.inside(call.result)
+                let (c, r) = (self.c(call.first()), self.c(item))
+                let read = try self.buffer_in(call.first())
+                self.new_generator(say("{c}* b; ae_vec fixed;"), "g->b = &$0;", flat("""
+                    {r}* o = out; *o = ({r}){{}}; ae_vec* v = &g->b->buffer; size_t seen = 0, end; while (true) {{
+                    ae_slice s = ae_part(ae_text(v), g->b->from, v->len); end = ae_find(s, (ae_slice){{"\\n", 1}}, seen);
+                    if (end != AE_NONE) break; seen = s.len; size_t more;
+                    if (!{read}(amb, at, g->b, &o->u.error, &more)) {{ o->failed = true; return true; }} if (!more) break; }}
+                    ae_slice s = ae_part(ae_text(v), g->b->from, v->len); if (end == AE_NONE && !s.len) return false;
+                    g->b->from += end == AE_NONE ? s.len : end + 1; if (end != AE_NONE) {{ s.len = end;
+                    if (end && ((char*)s.ptr)[end - 1] == '\\r') s.len--; }}
+                    if (!ae_is_text(s)) {{ ae_free_vec(&g->fixed); g->fixed = ae_lossy(s); s = ae_text(&g->fixed); }}
+                    o->u.ok = s; return true;
+                    """), "ae_free_vec(&g->fixed);", "false")
+            }
+            ("BufWriter", "write_fmt") -> {
+                let s = self.slice_of("$1", call.types[1]) else fail NoCode
+                let full = try self.buffer_full(call.first())
+                "ae_slice s = {s}; ae_put(&$0.buffer, s.ptr, s.len); {full}return ($R){{}};"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    // Writes out a buffer that has become large.
+    buffer_full(edit self, t: Ty): String ! NotWritten {
+        let write = try self.buffer_out(t)
+        "if ($0.buffer.len > 1 << 16) {{ $R r_ = {{}}; if (!{write}(amb, at, &$0, &r_.u.error)) {{ r_.failed = true; return r_; }} }} "
+    }
+
+    export reader_or_writer(edit self, name: str, call: Call): String ! NotWritten {
+        let t = call.first()
+        let bad = system_error("ae_io_kind")
+        let is_file = when self.std(t) {
+            StdFile -> true
+            StdBufReader | StdBufWriter -> false
+            _ -> fail NoCode
+        }
+        when name {
+            "read" if is_file -> "ssize_t n = read($0, $1.ptr, $1.len); if (n < 0) {bad} {good("(size_t)n")}"
+            "read" -> {
+                let read = try self.buffer_in(t)
+                flat("""
+                    size_t more; if ($0.from == $0.buffer.len) {{ $R r_ = {{}};
+                    if (!{read}(amb, at, &$0, &r_.u.error, &more)) {{ r_.failed = true; return r_; }} }}
+                    size_t n = $0.buffer.len - $0.from; if (n > $1.len) n = $1.len;
+                    if (n) memcpy($1.ptr, (char*)$0.buffer.data + $0.from, n); $0.from += n; {good("n")}
+                    """)
+            }
+            "write" if is_file -> "ssize_t n = write($0, $1.ptr, $1.len); if (n < 0) {bad} {good("(size_t)n")}"
+            "write_all" if is_file -> "if (!ae_write_file($0, $1)) {bad} return ($R){{}};"
+            "flush" if is_file -> say("return ($R){{}};")
+            "write" -> "ae_put(&$0.buffer, $1.ptr, $1.len); {try self.buffer_full(t)}{good("$1.len")}"
+            "write_all" -> "ae_put(&$0.buffer, $1.ptr, $1.len); {try self.buffer_full(t)}return ($R){{}};"
+            "flush" -> {
+                let write = try self.buffer_out(t)
+                "$R r_ = {{}}; if (!{write}(amb, at, &$0, &r_.u.error)) r_.failed = true; return r_;"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    // ---- Tasks ----
+
+    export task(edit self, owner: str, name: str, call: Call): String ! NotWritten {
+        // The type inside of the first argument
+        var first: Ty? = None
+        if call.types.first() is Some(t) and self.kind(t) is Adt(_, args) and args.count > 0 { first = Some(self.first_type(args)) }
+        let item = if first is Some(t) { self.c(t) } else { String.new() }
+        let gone = if first is Some(t) { self.drop_at("$1", t) } else { String.new() }
+        when (owner, name) {
+            ("Task", "join") -> flat("""
+                while (!$0->done) if (!ae_wait(&$0->finished, AE_NEVER, at)) {{ ae_release($0, at, true); return ($R){{}}; }}
+                if (!$0->has) ae_trap(at, "this task was cancelled, so it has no result");
+                $R r_ = {{}}; memcpy(&r_, $0->result, sizeof r_); $0->has = false; ae_release($0, at, true); return r_;
+                """)
+            ("Task", "cancel") -> say("ae_cancel($0); return ($R){{}};")
+            ("std.task", _) -> try self.join_all(first else fail NoCode)
+            ("Mutex" | "RwLock", "new") -> say("$R r_ = {{}}; r_.v = $0; return r_;")
+            ("Mutex" | "RwLock", _) -> {
+                let Function(_, to) = self.kind(call.types[1]) else { fail NoCode }
+                let value = self.call_directly("$1", call.types[1], ["$0.v"])
+                let copied = self.keep("n_", "o_", to, "!ae_views($1)", call.is_view)
+                flat("""
+                    while ($0.held) if (!ae_wait(&$0.waiting, AE_NEVER, at)) return ($R){{}};
+                    $0.held = true; $R o_ = {value}, n_ = o_; $0.held = false; ae_wake_all(&$0.waiting);
+                    if (ae_unwinding) return o_; {copied}return n_;
+                    """)
+            }
+            ("Channel", _) ->
+                "ae_channel* c = ae_new_channel({if name == "bounded" { "$0" } else { "SIZE_MAX" }}); return ($R){{c, c}};"
+            ("Sender", "send") -> flat("""
+                while (!$0->closed && ae_waiting($0) >= $0->room)
+                if (!ae_wait(&$0->senders, AE_NEVER, at)) {{ {gone}return ($R){{}}; }}
+                if ($0->closed) {{ {gone}{Failure} }} *({item}*)ae_put_item($0, sizeof({item})) = $1; return ($R){{}};
+                """)
+            ("Sender", "close") -> say("ae_close_channel($0); return ($R){{}};")
+            ("Receiver", _) -> {
+                let wait: String = if name != "recv" { String.new() } else {
+                    "while (!$0->closed && !ae_waiting($0)) if (!ae_wait(&$0->receivers, AE_NEVER, at)) {Nothing} "
+                }
+                "{wait}if (!ae_waiting($0)) {Nothing} {there(say("*({item}*)ae_take_item($0, sizeof({item}))"))}"
+            }
+            ("SpscRing", "new") -> say("$R r_; r_.from = r_.len = 0; return r_;")
+            ("SpscRing", "push_or_drop") -> {
+                let n = "(sizeof $0.a / sizeof *$0.a)"
+                "if ($0.len < {n}) $0.a[($0.from + $0.len++) % {n}] = $1; else {{ {gone}}} return ($R){{}};"
+            }
+            ("SpscRing", "pop") -> flat("""
+                if (!$0.len) {Nothing} size_t i = $0.from; $0.from = (i + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; {there("$0.a[i]")}
+                """)
+            ("SpscRing", "is_empty") -> say("return $0.len == 0;")
+            ("ThreadPerCore" | "WorkStealing", _) -> "return {self.call_directly("$1", call.types[1], [])};"
+            ("Local", _) -> "return {self.call_directly("$0", call.types[0], [])};"
+            _ -> fail NoCode
+        }
+    }
+
+    join_all(edit self, task: Ty): String ! NotWritten {
+        let of = try self.inside(task)
+        let Fallible(ok, _) = self.kind(of) else { fail NoCode }
+        let (c, v) = (self.c(of), self.c(ok))
+        let (all, one) = (self.drop_at("x_", of), self.drop_at("y_[i]", ok))
+        let clean: String = if one.is_empty() { one } else { "{v}* y_ = all.data; for (size_t i = 0; i < all.len; i++) {{ {one}}} " }
+        flat("""
+            ae_task** x = $0.data; bool failed; $R r_ = {{}}; ae_vec all = {{0}};
+            bool good = ae_wait_for(x, $0.len, &failed, at); ae_reserve(&all, $0.len, sizeof({v}));
+            for (size_t i = 0; good && i < $0.len; i++) {{
+            if (!x[i]->has) {{ if (failed) continue; ae_trap(at, "one of these tasks was cancelled, so it has no result"); }}
+            {c} x_; memcpy(&x_, x[i]->result, sizeof x_); x[i]->has = false;
+            if (x_.failed && !r_.failed) {{ r_.failed = true; r_.u.error = x_.u.error; }}
+            else if (failed) {{ {all}}} else (({v}*)all.data)[all.len++] = x_.u.ok; }}
+            for (size_t i = 0; i < $0.len; i++) ae_release(x[i], at, true); ae_free_vec(&$0);
+            if (good && !r_.failed) r_.u.ok = all; else {{ {clean}ae_free_vec(&all); }} return r_;
+            """)
+    }
+
+    // `with_timeout`: the call and everything in it stops when the time is
+    // up, and an error is the result.
+    export limited(edit self, call: Call): String ! NotWritten {
+        let Fallible(_, e) = self.kind(call.result) else { fail NoCode }
+        let a = self.std_ability("TimeLimit") else fail NoCode
+        let f = self.p.abilities[a.at()].fns.get(self.sym("timed_out")) else fail NoCode
+        let error = self.method_call(f, e, [])
+        let value = self.call_directly("$1", call.types[1], [])
+        flat("""
+            int64_t now = ae_now(), end; if (__builtin_add_overflow(now, $0 < 0 ? 0 : $0, &end)) end = AE_NEVER - 1;
+            ae_limit limit = {{end, ae_current->limits, ae_current->scopes}}; ae_current->limits = &limit;
+            $R r_ = {value}; ae_current->limits = limit.outer;
+            if (ae_unwinding && ae_current->stop_at == &limit) {{ ae_unwinding = false; r_ = ($R){{}}; r_.failed = true; r_.u.error = {error}; }}
+            return r_;
+            """)
+    }
+
+    // ---- The network ----
+
+    export network(self, owner: str, name: str): String ! NotWritten {
+        let bad = system_error("ae_net_kind")
+        let stop = "if (ae_unwinding) return ($R){{}};"
+        when (owner, name) {
+            ("SocketAddr", "parse") -> flat("""
+                ae_address a_; if (!ae_parse_address($0, &a_)) {{ $R r_ = {{}}; r_.failed = true; r_.u.error.tag = 4; return r_; }} {good("a_")}
+                """)
+            ("TcpStream", "connect") ->
+                "int s = ae_connect((ae_slice){{$0.a, $0.len}}, at); {stop} if (s < 0) {bad} {good("s")}"
+            ("TcpStream", "read") -> "ssize_t n = ae_receive($0, $1, at); {stop} if (n < 0) {bad} {good("(size_t)n")}"
+            ("TcpStream", "write") -> "ssize_t n = ae_send($0, $1, at); {stop} if (n < 0) {bad} {good("(size_t)n")}"
+            ("TcpStream", "write_all") -> "bool good = ae_send_all($0, &$1, 1, at); {stop} if (!good) {bad} return ($R){{}};"
+            ("TcpStream", "write_vectored") ->
+                "bool good = ae_send_all($0, $1.ptr, $1.len, at); {stop} if (!good) {bad} return ($R){{}};"
+            // The three ways are in the same order in C.
+            ("TcpStream", "shutdown") -> "if (shutdown($0, $1.tag)) {bad} return ($R){{}};"
+            ("TcpListener", "bind") -> "int s = ae_listen((ae_slice){{$0.a, $0.len}}, $1); if (s < 0) {bad} {good("s")}"
+            ("TcpListener", "accept") -> "int s = ae_accept($0, at); {stop} if (s < 0) {bad} {good("s")}"
+            _ -> fail NoCode
+        }
+    }
+}

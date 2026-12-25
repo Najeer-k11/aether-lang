@@ -1527,6 +1527,16 @@ impl<'a, 'p> Builder<'a, 'p> {
 
     /// The value inside an optional or fallible one
     fn payload(&mut self, v: Local, option: bool, ty: Ty, span: Span) -> Local {
+        // If nobody uses it, it is cleaned up together with what it is in.
+        let whole = self.decl(v).ty;
+        let inside = match self.cx.i.kind(whole) {
+            TyKind::Fallible(ok, _) => ok,
+            _ if option => self.cx.i.is_option(whole).unwrap_or(ty),
+            _ => ty,
+        };
+        if ty == Ty::UNIT && !self.cx.trivial(inside) {
+            return self.constant(ty, span);
+        }
         let from = self.whole(v);
         let out = self.make(ty, vec![from], None, Op::Payload { option }, span);
         if !self.cx.trivial(ty) {
@@ -1636,6 +1646,11 @@ impl<'a, 'p> Builder<'a, 'p> {
 
     fn arm_leaving(&mut self, j: &mut Join, v: Local, span: Span, leave: Option<usize>) {
         let ty = self.decl(j.into).ty;
+        // A value that nobody uses isn't given away, so that it is cleaned up
+        // at the end of the branch.
+        let given = self.decl(v).ty;
+        let unused = ty == Ty::UNIT && !self.cx.trivial(given);
+        let v = if unused { self.constant(ty, span) } else { v };
         let kept = self.declare_at(j.depth, None, ty, LocalKind::Temp, false, span);
         self.give(v, kept, span);
         self.settle(kept);

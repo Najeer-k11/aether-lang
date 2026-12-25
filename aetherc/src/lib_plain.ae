@@ -1,0 +1,522 @@
+// Functions of the library in C: numbers, text, optional values and memory.
+import aetherc.ast.BinaryOp
+import aetherc.convert.fit
+import aetherc.lib_types.{Call, Failure, NotWritten, Nothing, good, there}
+import aetherc.native.{Gen, Glue, flat, stored_bits, wide, width_of}
+import aetherc.program.say
+import aetherc.types.{BoolTy, CharTy, StrTy, Subst, Ty, TyKind, UnitTy}
+
+Gen has {
+    // ---- Which one it is ----
+
+    export of_ability(edit self, ability_name: str, name: str, call: Call): String ! NotWritten {
+        let t = call.first()
+        let op: BinaryOp = when ability_name {
+            "Reader" | "Writer" -> { return try self.reader_or_writer(name, call) }
+            // Of the errors in the library, only `net.Error` has it.
+            "TimeLimit" -> { return say("return ($R){{.tag = 2}};") }
+            "Eq" if name == "eq" -> { return "return {self.equal_at("$0", "$1", t)};" }
+            "Ord" if name == "cmp" -> { return "return ($R){{.tag = {self.compare_at("$0", "$1", t)} + 1}};" }
+            "Ord" if name == "max" or name == "min" -> {
+                let compare = self.compare_at("$1", "$0", t)
+                let test = if name == "max" { ">=" } else { "<" }
+                let (a, b) = (self.keep("r_", "$1", t, "false", call.is_view), self.keep("r_", "$0", t, "false", call.is_view))
+                return "$R r_; if ({compare} {test} 0) {{ {a}}} else {{ {b}}} return r_;"
+            }
+            "Add" -> Add
+            "Sub" -> Sub
+            "Mul" -> Mul
+            "Div" -> Div
+            "Rem" -> Rem
+            "BitAnd" -> BitAnd
+            "BitOr" -> {
+                let is_adt = if self.kind(t) is Adt(_, _) { true } else { false }
+                // Sets of flags: the upper bit says that the others are one.
+                if is_adt and self.distinct(t).is_none() { return say("return ($R){{.tag = 128 | ae_flags($0.tag) | ae_flags($1.tag)}};") }
+                BitOr
+            }
+            "BitXor" -> BitXor
+            "Neg" -> { return "return {self.negate("$0", t)};" }
+            "Default" -> { return "$R r_; {self.glue(Default, call.result)}(&r_); return r_;" }
+            "Display" if name == "fmt" -> { return "{self.display_at("$0", t, "a1")}return ($R){{}};" }
+            _ -> fail NoCode
+        }
+        "return {self.binary(op, "$0", "$1", t, t, t)};"
+    }
+
+    export function_body(edit self, owner: str, name: str, call: Call, map: Subst): String ! NotWritten = when owner {
+        "core.prelude" | "core.arch" | "core.mem" | "core.ptr" | "std.env" | "std.log" | "std.time" | "std.os.posix" ->
+            try self.plain(owner, name, call, map)
+        "std.task" | "Task" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" | "ThreadPerCore" | "WorkStealing"
+            | "Local" -> try self.task(owner, name, call)
+        "SocketAddr" | "TcpStream" | "TcpListener" -> try self.network(owner, name)
+        "std.fs" | "File" | "BufReader" | "BufWriter" -> try self.file(owner, name, call)
+        "Integer" -> try self.integer(name, call)
+        "Float" -> try float(name)
+        "char" -> try self.char_test(name)
+        "str" | "String" | "FixedString" | "Formatter" -> try self.of_text(owner, name, call)
+        "Option" -> try self.optional(name, call)
+        "slice" -> try self.slice(name, call)
+        "Generator" | "Stream" -> try self.generator(name, call)
+        "Vec" -> try self.vector(name, call)
+        "Map" | "Set" -> try self.table(owner, name, call)
+        "Pool" -> try self.pool(name, call)
+        "simd" | "mask" -> try self.lanes(name, call)
+        "Own" | "Region" | "RegionCell" | "Atomic" | "Volatile" | "pointer" -> try self.memory(owner, name, call)
+        "Duration" if name == "as_millis" -> say("return (uint64_t)($0 / 1000000);")
+        "Duration" if name == "as_secs_f64" -> say("return (double)$0 / 1e9;")
+        "Instant" if name == "now" -> say("return ae_now();")
+        "Instant" if name == "elapsed" -> say("return ae_now() - $0;")
+        _ -> fail NoCode
+    }
+
+    plain(edit self, owner: str, name: str, call: Call, map: Subst): String ! NotWritten {
+        let t = call.first()
+        when (owner, name) {
+            ("core.prelude", "print" | "eprint") -> {
+                let to = if name == "print" { "ae_print" } else { "ae_print_error" }
+                if t == StrTy { return "{to}($0); return ($R){{}};" }
+                let put = self.display_at("$0", t, "&b_")
+                "ae_vec b_ = {{0}}; {put}{to}(ae_text(&b_)); ae_free_vec(&b_); return ($R){{}};"
+            }
+            ("core.prelude", "assert") -> say("if (AE_UNLIKELY(!$0)) ae_trap(at, \"this assertion doesn't hold\"); return ($R){{}};")
+            ("core.prelude", "panic") -> say("ae_trap(at, \"%.*s\", (int)$0.len, (char*)$0.data);")
+            ("core.prelude", "drop") -> "{self.drop_at("$0", t)}return ($R){{}};"
+            ("core.prelude", "parse") -> {
+                let Fallible(to, _) = self.kind(call.result) else { fail NoCode }
+                try self.parse(to)
+            }
+            ("core.prelude", "zip") -> {
+                let x = try self.items("$0", call.types[0])
+                let y = try self.items("$1", call.types[1])
+                let c = self.c(try self.inside(call.result))
+                let next = self.fresh("next_zip")
+                self.put_head("static bool {next}(ae_gen* head, void* out);")
+                let body = flat("""
+                    ae_zip* g = (void*)head;
+                    if (g->i >= g->part[0].len || g->i >= g->part[1].len) return false; {c}* o = out;
+                    o->f0 = (({x.c}*)g->part[0].ptr)[g->i]; o->f1 = (({y.c}*)g->part[1].ptr)[g->i++]; return true;
+                    """)
+                self.put_code("static bool {next}(ae_gen* head, void* out) {{\n    {body}\n}}")
+                "return ae_new_zip($0, $1, sizeof({x.c}), sizeof({y.c}), {next});"
+            }
+            ("core.arch", "spin_hint") -> say("ae_yield(at); return ($R){{}};")
+            ("core.mem", "size_of" | "align_of") -> {
+                // The type that the function is about
+                let Some(of) = map.pairs.first() else { fail NoCode }
+                "return {if name == "size_of" { "sizeof" } else { "_Alignof" }}({self.c(of.1)});"
+            }
+            ("core.mem", "take") -> "$R r_ = $0; {self.glue(Default, t)}(&$0); return r_;"
+            ("core.mem", "replace") -> say("$R r_ = $0; $0 = $1; return r_;")
+            ("core.mem", "swap") -> "{self.c(t)} t_ = $0; $0 = $1; $1 = t_; return ($R){{}};"
+            ("core.ptr", "from_address") -> say("return (void*)$0;")
+            ("core.ptr", "of") -> say("return (void*)&$0;")
+            ("core.ptr", "text") -> say("char* p_ = ae_not_null($0, at); return ae_lossy((ae_slice){{p_, strlen(p_)}});")
+            ("std.env", "args") -> self.new_generator(
+                "int i;", "",
+                "if (g->i >= ae_argc) return false; char* s = ae_argv[g->i++]; *(ae_slice*)out = (ae_slice){{s, strlen(s)}}; return true;",
+                "", "false"
+            )
+            ("std.env", "get") -> flat("""
+                char* n = strndup($0.ptr, $0.len); char* v = getenv(n); ae_free(n); if (!v) {Nothing} {there("((ae_slice){{v, strlen(v)}})")}
+                """)
+            ("std.log", _) -> flat("""
+                ae_vec b_ = {{0}}; ae_put(&b_, "[{name}] ", {name.len + 3}); ae_put(&b_, $0.data, $0.len); ae_print_error(ae_text(&b_));
+                ae_free_vec(&b_); return ($R){{}};
+                """)
+            ("std.time", "sleep") -> say("ae_sleep($0, at); return ($R){{}};")
+            ("std.time", "with_timeout") -> try self.limited(call)
+            ("std.os.posix", "mmap") -> flat("""
+                static const int how[] = {{PROT_NONE, PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC}};
+                void* p = mmap($0, $1, how[$2.tag], ae_map_flags(ae_flags($3.tag)), -1, 0);
+                if (p == MAP_FAILED) {{ $R r_ = {{.failed = true}}; int e = errno; memcpy(&r_.u.error, &e, sizeof e); return r_; }} {good("p")}
+                """)
+            ("std.os.posix", "wait_readable") -> say("return ae_wait_files($0, $1, at);")
+            ("std.os.posix", "munmap") -> say(
+                "if (munmap($0, $1)) {{ $R r_ = {{.failed = true}}; int e = errno; memcpy(&r_.u.error, &e, sizeof e); return r_; }} return ($R){{}};"
+            )
+            _ -> fail NoCode
+        }
+    }
+
+    parse(edit self, to: Ty): String ! NotWritten {
+        let c = self.c(to)
+        var (base, test) = (to, String.new())
+        if self.kind(to) is Refined(b, lo, hi) {
+            base = b
+            test = " || n < {wide(lo)} || n > {wide(hi)}"
+        }
+        when self.kind(base) {
+            Int(i) -> {
+                let most: String = if i.is_huge() { say("~(u128)0") } else { "(u128){wide(i.max())}" }
+                let least: String = if i.bits == 128 { say("(u128)1 << 127") } else { "(u128){wide(-i.min())}" }
+                "i128 n; if (!ae_parse_int($0, {i.signed}, {most}, {least}, &n){test}) {Failure} {good("({c})n")}"
+            }
+            Float(bits) -> "double x; if (!ae_parse_float($0, &x, {bits == 32})) {Failure} {good("({c})x")}"
+            Bool -> flat("""
+                bool yes = ae_same($0, (ae_slice){{"true", 4}}); if (!yes && !ae_same($0, (ae_slice){{"false", 5}})) {Failure} {good("yes")}
+                """)
+            Char -> "size_t i = 0; uint32_t c = $0.len ? ae_decode($0.ptr, &i) : 0; if (!i || i != $0.len) {Failure} {good("c")}"
+            _ -> fail NoCode
+        }
+    }
+
+    // ---- Numbers ----
+
+    // Keeps the bits that fit in the type.
+    fitted(edit self, e: str, t: Ty): String ! NotWritten {
+        let i = self.int(t) else fail NoCode
+        "({fit(self.c(t), e, stored_bits(i) - width_of(i))})"
+    }
+
+    integer(edit self, name: str, call: Call): String ! NotWritten {
+        let t = call.types[0]
+        let i = self.int(t) else fail NoCode
+        let (c, width) = (self.c(t), width_of(i))
+        let unsigned = i.is_huge()
+        // A type that has room for all results, except those of 128 bits
+        let v = if unsigned { "u128" } else { "i128" }
+        let (min, max) = (wide(i.min()), if unsigned { say("~(u128)0") } else { wide(i.max()) })
+        let outside: String = if unsigned { say("false") } else { "v < {min} || v > {max}" }
+        let bits: String = if width == 128 { say("(u128)$0") } else { "((u128)$0 & (((u128)1 << {width}) - 1))" }
+        let shown = self.p.show(t)
+        // What happens with a result `v` that may not fit
+        let start: String = "if (AE_UNLIKELY({outside}))"
+        let (verb, op) = name.split_once('_') else (name, "")
+        let sum: String = "{v} v; bool bad = __builtin_{op}_overflow($0, $1, &v);"
+        when verb {
+            "truncate" | "wrap" -> { return "return {try self.fitted("$0", call.result)};" }
+            "narrow" -> {
+                let Fallible(to, _) = self.kind(call.result) else { fail NoCode }
+                let j = self.int(to) else fail NoCode
+                let d = self.c(to)
+                // Both limits are compared as the wider signed type.
+                let above = if unsigned { "($0 >> 127) || " } else { "" }
+                return "i128 v = (i128)$0; if ({above}v < {wide(j.min())} || v > {wide(j.max())}) {Failure} {good("({d})v")}"
+            }
+            "abs" if not i.signed -> { return say("return $0;") }
+            "abs" -> {
+                let far: String = when i.overflow {
+                    Trap -> "ae_trap(at, \"abs(%s) doesn't fit in `{shown}`\", AE_SHOW($0, true))"
+                    Wrap -> "return {try self.fitted("v", t)}"
+                    Saturate -> "return v < {min} ? {min} : {max}"
+                }
+                let low: String = if width != 128 { String.new() } else {
+                    "if (AE_UNLIKELY($0 == {min})) ae_trap(at, \"abs(%s) doesn't fit in `{shown}`\", AE_SHOW($0, true)); "
+                }
+                return "{low}i128 v = $0 < 0 ? -(i128)$0 : (i128)$0; {start} {far}; return ({c})v;"
+            }
+            "pow" -> {
+                let trap: String = "ae_trap(at, \"%s to the power of %u doesn't fit in `{shown}`\", AE_SHOW($0, {i.signed}), (unsigned)$1)"
+                let far: String = when i.overflow {
+                    Trap -> copy trap
+                    Wrap -> "return {try self.fitted("v", t)}"
+                    Saturate -> "return v < {min} ? {min} : {max}"
+                }
+                return "i128 v; if (AE_UNLIKELY(!ae_power($0, $1, &v))) {trap}; {start} {far}; return ({c})v;"
+            }
+            "checked" -> { return "{sum} if (bad || {outside}) {Nothing} {there("({c})v")}" }
+            "wrapping" -> {
+                let symbol = when op { "add" -> "+", "sub" -> "-", _ -> "*" }
+                return "return {try self.fitted("(u128)$0 {symbol} (u128)$1", t)};"
+            }
+            "saturating" -> {
+                let far: String = if op == "add" { if i.signed { "$1 < 0 ? {min} : {max}" } else { copy max } } else if i.signed {
+                    "$1 < 0 ? {max} : {min}"
+                } else { say("0") }
+                return "{sum} if (bad || {outside}) return {far}; return ({c})v;"
+            }
+            _ -> {}
+        }
+        when name {
+            "count_ones" -> "return ae_ones({bits});"
+            "leading_zeros" -> "return ae_leading({bits}) - {128 - width};"
+            "trailing_zeros" -> "uint32_t n = ae_trailing({bits}); return n < {width} ? n : {width};"
+            "rotate_left" | "rotate_right" -> {
+                let by: String = if op == "left" { "$1 % {width}" } else { "({width} - $1 % {width}) % {width}" }
+                "u128 b = {bits}; uint32_t n = {by}; return {try self.fitted("n ? b << n | b >> ({width} - n) : b", t)};"
+            }
+            "is_power_of_two" -> say("return $0 > 0 && ($0 & ($0 - 1)) == 0;")
+            _ -> fail NoCode
+        }
+    }
+
+    // ---- Text ----
+
+    // Makes `name` the text that an argument stands for.
+    searched(edit self, name: str, call: Call): String ! NotWritten {
+        if call.types[1] == CharTy { return "char c_[4]; ae_slice {name} = {{c_, (size_t)ae_encode($1, c_)}}; " }
+        let (e, t) = self.peel("$1", call.types[1])
+        let s = self.slice_of(e, t) else fail NoCode
+        "ae_slice {name} = {s}; "
+    }
+
+    change_case(edit self, upper: bool): str {
+        let name = if upper { "ae_upper" } else { "ae_lower" }
+        if not self.is_new(name) { return name }
+        var (list, all) = (String.new(), String.new())
+        var count = 0usize
+        // Most letters have no other case, so whole blocks are left out.
+        for block in 0..<0x1100u32 {
+            all.clear()
+            for k in 0..<256u32 {
+                let n = block * 256 + k
+                if n < 0xD800 or n >= 0xE000 { all.push(char(n)) }
+            }
+            if (if upper { all.to_uppercase() } else { all.to_lowercase() }) == all { continue }
+            for c in all.chars() {
+                let one: String = "{c}"
+                let to = if upper { one.to_uppercase() } else { one.to_lowercase() }
+                if to == one { continue }
+                list.write_fmt("{{{u32(c)},")
+                for (i, d) in to.chars().enumerate() { list.write_fmt("{if i > 0 { "," } else { "" }}{u32(d)}") }
+                list.push_str("}},")
+                count += 1
+            }
+        }
+        self.put_type("static const uint32_t {name}[{count}][4] = {{{list}}};")
+        name
+    }
+
+    char_test(edit self, name: str): String ! NotWritten {
+        when name {
+            "is_digit" -> { return say("return $0 >= '0' && $0 <= '9';") }
+            "is_whitespace" -> { return say("return ae_is_space($0);") }
+            "len_utf8" -> { return say("char b[4]; return (size_t)ae_encode($0, b);") }
+            "to_digit" -> {
+                return flat("""
+                    if ($1 < 2 || $1 > 36) ae_trap(at, "the base must be from 2 to 36, not %u", (unsigned)$1);
+                    uint32_t d = $0 >= '0' && $0 <= '9' ? $0 - '0' : ($0 | 32) >= 'a' && ($0 | 32) <= 'z' ? ($0 | 32) - 'a' + 10 : 99;
+                    if (d >= $1) {Nothing} {there("d")}
+                    """)
+            }
+            "is_alphabetic" -> if self.is_new("ae_alphabetic") { self.ranges("ae_alphabetic") { c => c.is_alphabetic() } }
+            "is_alphanumeric" -> if self.is_new("ae_alphanumeric") { self.ranges("ae_alphanumeric") { c => c.is_alphanumeric() } }
+            "is_uppercase" -> if self.is_new("ae_uppercase") { self.ranges("ae_uppercase") { c => c.is_uppercase() } }
+            "is_lowercase" -> if self.is_new("ae_lowercase") { self.ranges("ae_lowercase") { c => c.is_lowercase() } }
+            _ -> fail NoCode
+        }
+        let kind = name.strip_prefix("is_") else name
+        "return ae_{kind}($0);"
+    }
+
+    // A generator that goes through the text `$0`
+    through_text(edit self, next: str): String = self.new_generator("ae_slice s; size_t i;", "g->s = $0;", next, "", "false")
+
+    of_text(edit self, owner: str, name: str, call: Call): String ! NotWritten {
+        // Of methods that only look at the text
+        var look = String.new()
+        if call.types.first() is Some(t) and self.slice_of("$0", t) is Some(s) { look = "ae_slice s = {s}; " }
+        let item = if self.is_generator(call.result) { self.c(try self.inside(call.result)) } else { String.new() }
+        if owner == "str" { return try self.of_str(name, call, look, item) }
+        when (owner, name) {
+            (_, "as_str") -> "{look}return s;"
+            ("String", "new") -> say("$R r_; r_.len = 0; r_ = ($R){{0}}; return r_;")
+            ("String", "with_capacity") -> say("$R r_; r_.len = 0; r_ = ($R){{0}}; ae_reserve(&r_, $0, 1); return r_;")
+            ("FixedString", "new") -> say("$R r_; r_.len = 0; return r_;")
+            ("String", "from") -> say("return ae_owned_text($0);")
+            ("String", "from_utf8") -> "if (!ae_is_text(ae_text(&$0))) {{ ae_free_vec(&$0); {Failure} }} {good("$0")}"
+            ("String", "from_utf8_lossy") -> say("return ae_lossy($0);")
+            ("String", "push") -> say("ae_put_char(&$0, $1); return ($R){{}};")
+            ("String" | "Formatter", "push_str" | "write_fmt" | "write") -> {
+                let s = self.slice_of("$1", call.types[1]) else fail NoCode
+                "ae_slice s = {s}; ae_put(&$0, s.ptr, s.len); return ($R){{}};"
+            }
+            ("FixedString", "push_str" | "write_fmt") -> {
+                let s = self.slice_of("$1", call.types[1]) else fail NoCode
+                flat("""
+                    ae_slice s = {s}; if (AE_UNLIKELY(s.len > sizeof $0.a - $0.len))
+                    ae_trap(at, "%zu bytes don't fit in a `FixedString[%zu]`", s.len + $0.len, sizeof $0.a);
+                    if (s.len) memcpy($0.a + $0.len, s.ptr, s.len); $0.len += s.len; return ($R){{}};
+                    """)
+            }
+            (_, "clear") -> say("$0.len = 0; return ($R){{}};")
+            _ -> fail NoCode
+        }
+    }
+
+    of_str(edit self, name: str, call: Call, look: str, item: str): String ! NotWritten = when name {
+        "from_utf8" -> "if (!ae_is_text($0)) {Failure} {good("$0")}"
+        "is_empty" -> say("return $0.len == 0;")
+        "bytes" | "as_str" -> "{look}return s;"
+        "chars" -> self.through_text(
+            "if (g->i >= g->s.len) return false; *(uint32_t*)out = ae_decode(g->s.ptr, &g->i); return true;"
+        )
+        "char_indices" -> self.through_text(
+            say("if (g->i >= g->s.len) return false; {item}* o = out; o->f0 = g->i; o->f1 = ae_decode(g->s.ptr, &g->i); return true;")
+        )
+        "lines" -> self.through_text(flat("""
+            if (g->i >= g->s.len) return false; size_t from = g->i, end = ae_find(g->s, (ae_slice){{"\\n", 1}}, from);
+            g->i = end == AE_NONE ? g->s.len : end + 1; if (end == AE_NONE) end = g->s.len;
+            else if (end > from && ((char*)g->s.ptr)[end - 1] == '\\r') end--;
+            *(ae_slice*)out = ae_part(g->s, from, end); return true;
+            """))
+        "split_whitespace" -> self.through_text(flat("""
+            g->s = ae_trim(ae_part(g->s, g->i, g->s.len), true, false); g->i = 0; if (!g->s.len) return false;
+            size_t end = 0; while (g->i < g->s.len) {{ end = g->i; if (ae_is_space(ae_decode(g->s.ptr, &g->i))) break; end = g->i; }}
+            *(ae_slice*)out = ae_part(g->s, 0, end); return true;
+            """))
+        "split" -> {
+            let pattern = try self.searched("p", call)
+            // The pattern may be gone before the last part is asked for.
+            let made = self.new_generator(
+                "ae_slice s; ae_vec p; size_t start, from; bool last;", "g->s = $0; g->p = ae_owned_text(p);",
+                flat("""
+                    if (g->last) return false; size_t at_ = ae_find(g->s, ae_text(&g->p), g->from);
+                    if (at_ == AE_NONE) {{ g->last = true; *(ae_slice*)out = ae_part(g->s, g->start, g->s.len); return true; }}
+                    *(ae_slice*)out = ae_part(g->s, g->start, at_); g->start = g->from = at_ + g->p.len;
+                    if (!g->p.len) {{ if (at_ < g->s.len) ae_decode(g->s.ptr, &g->from); else g->from++; }} return true;
+                    """),
+                "ae_free_vec(&g->p);", "false"
+            )
+            "{pattern}{made}"
+        }
+        "split_once" -> flat("""
+            {try self.searched("p", call)}size_t i = ae_find($0, p, 0); if (i == AE_NONE) {Nothing} $R r_ = {{}}; r_.tag = 1;
+            r_.u.v1.f0.f0 = ae_part($0, 0, i); r_.u.v1.f0.f1 = ae_part($0, i + p.len, $0.len); return r_;
+            """)
+        "find" -> "{try self.searched("p", call)}size_t i = ae_find($0, p, 0); if (i == AE_NONE) {Nothing} {there("i")}"
+        "contains" -> "{try self.searched("p", call)}return ae_find($0, p, 0) != AE_NONE;"
+        "starts_with" -> "{try self.searched("p", call)}return ae_starts($0, p);"
+        "ends_with" -> "{try self.searched("p", call)}return ae_ends($0, p);"
+        "strip_prefix" -> "{try self.searched("p", call)}if (!ae_starts($0, p)) {Nothing} {there("ae_part($0, p.len, $0.len)")}"
+        "strip_suffix" -> "{try self.searched("p", call)}if (!ae_ends($0, p)) {Nothing} {there("ae_part($0, 0, $0.len - p.len)")}"
+        "trim" -> say("return ae_trim($0, true, true);")
+        "trim_start" -> say("return ae_trim($0, true, false);")
+        "trim_end" -> say("return ae_trim($0, false, true);")
+        "eq_ignore_case" -> say("return ae_same_ignoring_case($0, $1);")
+        "to_uppercase" | "to_lowercase" -> {
+            let table = self.change_case(name == "to_uppercase")
+            "return ae_change_case($0, {table}, sizeof {table} / sizeof *{table});"
+        }
+        "repeat" -> flat("""
+            size_t n; if (__builtin_mul_overflow($0.len, $1, &n)) n = SIZE_MAX / 2; ae_vec r_ = {{0}}; ae_reserve(&r_, n, 1);
+            if ($0.len) for (size_t i = 0; i < $1; i++) ae_put(&r_, $0.ptr, $0.len); return r_;
+            """)
+        "clear" -> say("$0.len = 0; return ($R){{}};")
+        _ -> fail NoCode
+    }
+
+    // ---- Optional values ----
+
+    optional(edit self, name: str, call: Call): String ! NotWritten {
+        let inner = self.p.in_option(call.first()) else fail NoCode
+        let payload = "$0.u.v1.f0"
+        when name {
+            "is_some" -> say("return $0.tag != 0;")
+            "is_none" -> say("return $0.tag == 0;")
+            "take" -> say("$R r_ = $0; $0 = ($R){{}}; return r_;")
+            "unwrap" | "expect" -> {
+                let trap = if name == "unwrap" { "ae_trap(at, \"`unwrap` found `None`\")" } else {
+                    "ae_trap(at, \"%.*s\", (int)$1.len, (char*)$1.ptr)"
+                }
+                let get = self.keep("r_", payload, inner, if call.owned { "true" } else { "false" }, call.is_view)
+                "if (AE_UNLIKELY($0.tag == 0)) {trap}; $R r_; {get}return r_;"
+            }
+            "map" | "and_then" -> {
+                let value = self.call_value("$1", call.types[1], [payload])
+                let Function(_, to) = self.kind(call.types[1]) else { fail NoCode }
+                let c = self.c(to)
+                // Something that is a view of the payload keeps it alive.
+                let done = self.discard(payload, inner, if call.owned { "!ae_views($1)" } else { "false" })
+                let copied = self.keep("n_", "o_", to, "!ae_views($1)", call.is_view)
+                let give = if name == "map" { there("n_") } else { say("return n_;") }
+                "if ($0.tag == 0) {Nothing} {c} o_ = {value}, n_; {copied}{done}{give}"
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    // ---- Vectors of the processor ----
+
+    lanes_of(self, t: Ty): (Ty, u8)? = when self.kind(t) {
+        Simd(e, n) -> Some((e, n))
+        Mask(n) -> Some((BoolTy, n))
+        _ -> None
+    }
+
+    lanes(edit self, name: str, call: Call): String ! NotWritten {
+        let first = self.lanes_of(call.first())
+        let (e, n) = (if first.is_some() { first } else { self.lanes_of(call.result) }) else fail NoCode
+        let c = self.c(e)
+        let each: String = "for (int i = 0; i < {n}; i++) "
+        when name {
+            "zero" -> say("return ($R){{0}};")
+            "splat" -> "$R r_; {each}r_.a[i] = $0; return r_;"
+            "load" -> flat("""
+                if (AE_UNLIKELY($0.len < {n})) ae_trap(at, "a vector needs {n} elements, but there are only %zu", $0.len);
+                $R r_; memcpy(&r_, $0.ptr, sizeof r_); return r_;
+                """)
+            "store" -> flat("""
+                if (AE_UNLIKELY($1.len < {n})) ae_trap(at, "there is no room for {n} elements in %zu", $1.len);
+                memcpy($1.ptr, &$0, sizeof $0); return ($R){{}};
+                """)
+            "mul_add" -> "$R r_; {each}r_.a[i] = ({c})fma($0.a[i], $1.a[i], $2.a[i]); return r_;"
+            "reduce_add" -> "{c} r_ = $0.a[0]; for (int i = 1; i < {n}; i++) r_ += $0.a[i]; return r_;"
+            "select" -> "$R r_; {each}r_.a[i] = $0.a[i] ? $1.a[i] : $2.a[i]; return r_;"
+            "any" -> "bool r_ = false; {each}r_ |= $0.a[i]; return r_;"
+            "all" -> "bool r_ = true; {each}r_ &= $0.a[i]; return r_;"
+            _ -> fail NoCode
+        }
+    }
+
+    // ---- Memory ----
+
+    memory(edit self, owner: str, name: str, call: Call): String ! NotWritten {
+        if owner == "Region" {
+            if name == "drop" { fail NoCode }
+            return say("return ae_zeroed(sizeof(ae_region));")
+        }
+        if owner == "pointer" { return try self.pointer(name, call) }
+        if name == "new" { return say("return ae_box(&$0, sizeof $0);") }
+        let of = try self.inside(call.first())
+        let c = self.c(of)
+        let cell: String = if owner == "Volatile" { "(*(volatile {c}*)&$0)" } else { "(*({c}*)$0)" }
+        when name {
+            "get" | "load" | "read" -> "return {cell};"
+            "set" | "store" | "write" -> "{cell} = $1; return ($R){{}};"
+            "swap" -> "$R r_ = {cell}; {cell} = $1; return r_;"
+            "fetch_add" | "fetch_sub" -> {
+                let new = try self.fitted(say("(u128)r_ {if name == "fetch_add" { "+" } else { "-" }} (u128)$1"), of)
+                "$R r_ = {cell}; {cell} = {new}; return r_;"
+            }
+            "compare_exchange" -> {
+                let same = self.equal_at("old_", "$1", of)
+                flat("""
+                    {c} old_ = {cell}; if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} {cell} = $2; {good("old_")}
+                    """)
+            }
+            _ -> fail NoCode
+        }
+    }
+
+    pointer(edit self, name: str, call: Call): String ! NotWritten {
+        var to = UnitTy
+        if (name == "read" or name == "write" or name == "offset") and self.kind(call.first()) is RawPtr(_, t) { to = t }
+        let c = self.c(to)
+        when name {
+            "read" -> "return *({c}*)ae_not_null($0, at);"
+            "write" -> "*({c}*)ae_not_null($0, at) = $1; return ($R){{}};"
+            "offset" -> "return ({c}*)$0 + (ptrdiff_t)$1;"
+            "cast" -> say("return $0;")
+            "is_null" -> say("return !$0;")
+            "address" -> say("return (size_t)$0;")
+            _ -> fail NoCode
+        }
+    }
+}
+
+float(name: str): String ! NotWritten {
+    let f = when name {
+        "abs" -> "fabs"
+        "ln" -> "log"
+        "sqrt" | "floor" | "ceil" | "round" | "sin" | "cos" | "exp" -> name
+        "pow" -> { return say("return ($R)pow($0, $1);") }
+        "mul_add" -> { return say("return ($R)fma($0, $1, $2);") }
+        "is_nan" -> { return say("return $0 != $0;") }
+        "max" -> { return say("return ($R)fmax($0, $1);") }
+        "min" -> { return say("return ($R)fmin($0, $1);") }
+        _ -> fail NoCode
+    }
+    "return ($R){f}((double)$0);"
+}

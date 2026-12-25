@@ -1,0 +1,293 @@
+// Writes closures, tasks and calls.
+import aetherc.ast.List
+import aetherc.frames.{Environment, Field, Frame, Held}
+import aetherc.mir.{CallArg, Graph, Local, Viewed}
+import aetherc.native.{Func, Gen, Glue, Job, Sig}
+import aetherc.program.say
+import aetherc.stmts.{Loc, cell_at, value_of}
+import aetherc.types.{FnId, NoTy, ParamId, Passed, Ty, TyKind}
+
+Gen has {
+    // Whether a body moves a variable or a part of it
+    gives(self, g: Graph, l: Local): bool = g.blocks.any(b => b.stmts.any(s => when s.kind {
+        Assign(_, Make(from, _, _)) -> self.code.g.operands[from.indices()].any(o => when o { Taken(p) -> p.local == l, _ -> false })
+        _ -> false
+    }))
+
+    // Graphs.closures
+    export closure(edit self, edit f: Frame, c: u32, ty: Ty): String {
+        let at = usize(c)
+        let is_task = self.code.g.closures[at].is_task
+        var sig = Sig(self.p.types.params.add([]), NoTy)
+        if self.kind(ty) is Function(params, result) and not is_task { sig = Sig(params, result) } else {
+            sig.result = self.ty(f, self.code.g.closures[at].result)
+        }
+        let name = self.fresh("closure")
+        self.put_head("{self.closure_head(name, sig)};")
+        var regions = Vec[u32].new()
+        let allocates = self.code.g.regions_of(self.code.g.closures[at].graph, edit regions)
+        let views = self.code.g.closures[at].graph.locals[0].seen.is_some()
+        var around = Environment(None, Vec[Field].new(), move regions)
+        var value: String = "(ae_fn){{(void*){name}, {if views { "&ae_only_views" } else { "0" }}}}"
+        if allocates or not self.code.g.closures[at].captures.is_empty() {
+            let e = self.environment(edit f, at, edit around, views)
+            value = "(ae_fn){{(void*){name}, &e->head}}"
+            around.name = Some(move e)
+        }
+        self.add_job(Job(self.sym(name), InClosures(c), f.types, self.title, self.module, sig, false, Some(move around)))
+        value
+    }
+
+    // Writes and fills the struct with what a closure uses, and gives its name.
+    environment(edit self, edit f: Frame, at: usize, edit around: Environment, views: bool): String {
+        let e = self.fresh("Env")
+        var def: String = "struct {e} {{ ae_env head; ae_region* amb;"
+        // A task allocates on the heap.
+        let ambient = if self.code.g.closures[at].is_task { "0" } else { "amb" }
+        var fill: String = "struct {e}* e = ae_alloc(sizeof *e); e->amb = {ambient}; "
+        var drops = String.new()
+        for r in around.regions {
+            def.write_fmt(" ae_region* r{r};")
+            fill.write_fmt("e->r{r} = r{r}; ")
+        }
+        for i in 0..<self.code.g.closures[at].captures.len {
+            let x = self.code.g.closures[at].captures[i]
+            let l = x.outer
+            let (t, storage, cty) = (f.slot(l).ty, f.slot(l).storage, copy f.slot(l).c)
+            let own = self.local(f, l)
+            let takes = if x.how is Take(_) { true } else { false }
+            let given = takes and self.gives(self.code.g.closures[at].graph, x.inner) and self.drops(t)
+            let held: Held = when x.how {
+                Share -> ByPointer
+                TakeCopy -> if f.slot(l).is_view { AsView } else { AsCopy }
+                Take(parts) -> if self.code.g.spots[parts.indices()].any(s => s.path.count == 0) { AsOwner } else {
+                    self.missing("a closure that takes over only a part of a variable")
+                    ByPointer
+                }
+            }
+            when held {
+                ByPointer -> {
+                    def.write_fmt(" {cty}* c{i};")
+                    fill.write_fmt("e->c{i} = {if f.slot(l).pointer { "" } else { "&" }}l{l}; ")
+                }
+                AsView -> {
+                    def.write_fmt(" {cty}* c{i}; {cty} s{i};")
+                    if storage {
+                        fill.write_fmt("if (l{l} == &s{l}) {{ e->s{i} = s{l}; e->c{i} = &e->s{i}; }} else e->c{i} = l{l}; ")
+                    } else { fill.write_fmt("e->c{i} = l{l}; ") }
+                }
+                AsCopy -> {
+                    def.write_fmt(" {cty} c{i};")
+                    fill.push_str(self.copy_at("e->c{i}", own.e, t))
+                    drops.push_str(self.drop_at("e->c{i}", t))
+                }
+                AsOwner -> {
+                    def.write_fmt(" {cty} c{i};")
+                    fill.write_fmt("e->c{i} = {own.e}; ")
+                    if f.slot(l).flag { fill.write_fmt("a{l} = false; ") }
+                    let one = self.drop_at("e->c{i}", t)
+                    if given {
+                        def.write_fmt(" bool h{i};")
+                        fill.write_fmt("e->h{i} = true; ")
+                        drops.write_fmt("if (e->h{i}) {{ {one}}} ")
+                    } else { drops.push_str(one) }
+                }
+            }
+            around.fields.push(Field(x.inner, held, given and held == AsOwner, f.slot(l).special == TaskList))
+        }
+        self.put_type("{def} }};")
+        var clean = say("0")
+        if not drops.is_empty() {
+            clean = "drop_{e}"
+            self.put_head("static void drop_{e}(ae_env* env);")
+            self.put_code("static void drop_{e}(ae_env* env) {{ struct {e}* e = (void*)env; {drops}}}")
+        }
+        f.line.write_fmt("{fill}e->head = (ae_env){{1, {clean}, {views}}}; ")
+        e
+    }
+
+    // What the scheduler has to know about tasks with this result
+    export task_kind(edit self, of: Ty): String {
+        let name: String = "task_{of.n}"
+        if not self.is_new(name) { return name }
+        let c = self.c(of)
+        let clean: String = if self.drops(of) { "(void*){self.glue(Drop, of)}" } else { say("0") }
+        var (show, fallible) = (say("0"), false)
+        if self.kind(of) is Fallible(_, error) {
+            fallible = true
+            if self.has_glue(Debug, error) {
+                let (put, e) = (self.glue(Debug, error), self.c(error))
+                show = "show_{name}"
+                self.put_head("static void {show}(const void* r, ae_vec* out);")
+                self.put_code("static void {show}(const void* r, ae_vec* out) {{ {put}(({e}*)&(({c}*)r)->u.error, out); }}")
+            }
+        }
+        self.put_head("static void run_{name}(ae_task* t);")
+        self.put_code("static void run_{name}(ae_task* t) {{ {c} r = (({c}(*)(ae_env*, ae_region*))t->f.code)(t->f.env, 0); if (ae_unwinding) return; memcpy(t->result, &r, sizeof r); t->has = true; }}")
+        self.put_head("static const ae_task_kind {name} = {{sizeof({c}), run_{name}, {clean}, {show}, {fallible}}};")
+        name
+    }
+
+    // ---- Calls ----
+
+    // An argument as the called function wants it
+    export pass(edit self, edit f: Frame, move loc: Loc, p: Passed): String {
+        var loc = move loc
+        if loc.ty != p.ty { loc = value_of(self.convert(loc.e, loc.ty, p.ty), p.ty) }
+        if self.by_value(p) { return copy loc.e }
+        let loc = self.cell(edit f, move loc)
+        loc.address()
+    }
+
+    // `args` are in Graphs.args, `info` is in Graphs.infos.
+    export call(edit self, edit f: Frame, to_local: Local, args: List, info: u32, into: str) {
+        let call = self.code.g.infos[usize(info)]
+        let (to, dest_view) = (f.slot(to_local).ty, f.slot(to_local).is_view)
+        var args = Vec[CallArg].from(self.code.g.args[args.indices()])
+        let function = if call.callee == CallsValue { args.pop() } else { None }
+        var given = Vec[Loc].new()
+        for a in args { given.push(self.local(f, a.local)) }
+
+        // `x?.f()`: only if there is something
+        if call.optional {
+            let (e, ty) = self.peel(given[0].e, given[0].ty)
+            let inner = self.p.in_option(ty) else NoTy
+            let none: String = "({self.c(to)}){{}}"
+            f.line.write_fmt("if ({e}.tag == 0) {{ ")
+            self.set(edit f, to_local, none)
+            f.line.push_str("}} else {{ ")
+            given[0] = cell_at("{e}.u.v1.f0", inner)
+        }
+
+        var returns_view = false
+        var may_view: String? = None
+        var (text, sig, library) = (String.new(), Sig(call.params, NoTy), false)
+        when call.callee {
+            CallsFn(id) -> {
+                let (func, is_dynamic, types) = self.called(f, id, self.type_args(f, call.types), edit given, args, to_local)
+                returns_view = not func.library and not is_dynamic and self.returns_view(id, types)
+                text = "{self.name(func.name)}({self.ambient(func, into)}"
+                sig = func.sig
+                library = func.library
+            }
+            CallsValue -> {
+                let Some(v) = function else { return }
+                let loc = self.local(f, v.local)
+                let (cast, s) = self.code_type(loc.ty)
+                sig = s
+                may_view = Some("ae_views({loc.e})")
+                text = "(({cast})({loc.e}).code)(({loc.e}).env, {into}"
+            }
+            _ -> { return }
+        }
+
+        var later = String.new()
+        let params = self.params(sig)
+        for i in 0..<given.len.min(params.len) {
+            let p = params[i]
+            var loc = copy given[i]
+            let l = args[i].local
+            if p.convention == Move {
+                if f.slot(l).flag {
+                    let t = self.fresh("t")
+                    f.line.write_fmt("{self.c(loc.ty)} {t} = {loc.e}; a{l} = false; ")
+                    loc = value_of(move t, loc.ty)
+                } else if f.slot(l).is_view and not (library and i == 0) and self.drops(loc.ty) {
+                    loc = value_of(self.duplicate(edit f, loc), loc.ty)
+                }
+            }
+            if p.convention == Out and args[i].loan is Some(loan) {
+                // It has a value afterwards, whether it had one before or not.
+                let spot = self.graph(f.body).loans[usize(loan)].spot
+                if self.moved_part(f.slot(spot.local), spot) is Some(k) {
+                    f.line.write_fmt("ae_without |= (uint64_t)(m{spot.local}_{k}) << {i + 1}; ")
+                    later.write_fmt("m{spot.local}_{k} = false; ")
+                } else if spot.path.count == 0 and f.slot(spot.local).flag {
+                    f.line.write_fmt("ae_without |= (uint64_t)(!a{spot.local}) << {i + 1}; ")
+                    later.write_fmt("a{spot.local} = true; ")
+                }
+            }
+            text.write_fmt(", {self.pass(edit f, move loc, p)}")
+        }
+        text.push(')')
+
+        let end = if call.optional { "}} " } else { "" }
+        let result = sig.result
+        if self.is_unit(result) and self.is_unit(to) {
+            f.line.write_fmt("{text}; ")
+            self.check_stop(edit f, info)
+            return f.line.write_fmt("{later}{end}")
+        }
+        let rc = self.c(result)
+        let r = self.fresh("t")
+        f.line.write_fmt("{rc} {r} = {text}; ")
+        self.check_stop(edit f, info)
+        f.line.push_str(later)
+        let locals = self.graph(f.body).locals.as_slice()
+        if library and self.is_generator(result) and locals[usize(to_local)].seen == Some(Changing) {
+            var edits = 0u32
+            for (i, a) in args.enumerate() { if locals[usize(a.local)].seen == Some(Changing) { edits += 1 << u32(i) } }
+            f.line.write_fmt("{r}->edits = {edits}; ")
+        }
+        var value = cell_at(move r, result)
+        if returns_view and not dest_view and self.drops(result) { value.e = self.duplicate(edit f, value) }
+        if may_view is Some(test) and not dest_view and self.drops(result) {
+            let (t, copied) = (self.fresh("t"), self.fresh("t"))
+            let one = self.copy_at(copied, value.e, result)
+            f.line.write_fmt("{rc} {t} = {value.e}; if ({test}) {{ {rc} {copied}; {one}{t} = {copied}; }} ")
+            value.e = move t
+        }
+        let v = if call.optional { self.some_of(edit f, value, to) } else { self.convert(value.e, result, to) }
+        self.set(edit f, to_local, v)
+        f.line.push_str(end)
+    }
+
+    // The function that a call reaches, whether it goes through `any`, and
+    // with which types
+    called(edit self, f: Frame, id: FnId, types: List, edit given: Vec[Loc], args: [CallArg], to: Local): (Func, bool, List) {
+        var types = types
+        if self.p.fns[id.at()].owner is OfAbility(a) {
+            let param = self.p.abilities[a.at()].self_param
+            let this = self.map_of(types).get(param)
+            let through = if this is Some(t) {
+                self.is_any(t) or self.std(t) == StdOwn or (if self.kind(t) is RegionPtr(_) { true } else { false })
+            } else { false }
+            if through and not given.is_empty() {
+                let (e, t) = self.peel(given[0].e, given[0].ty)
+                given[0] = cell_at(move e, t)
+                var all = Vec[(ParamId, Ty)].from(self.args.items(types))
+                for i in all.indices() { if all[i].0 == param { all[i].1 = t } }
+                types = self.args.add(all)
+                if self.is_any(t) { return (self.dynamic(id, types, param), true, types) }
+            }
+        }
+        let owned = if args.first() is Some(a) { not f.slot(a.local).is_view } else { true }
+        (self.function_for(id, types, owned, f.slot(to).of_views), false, types)
+    }
+
+    // Whether nobody cleans up what the function returns
+    export returns_view(edit self, id: FnId, types: List): bool {
+        var id = id
+        if self.p.fns[id.at()].owner is OfAbility(a) and self.method(id, a, self.map_of(types)) is Some((g, _)) { id = g }
+        if self.fn_body(id) is Some(b) { self.graph(InBodies(b)).locals[0].seen.is_some() } else { false }
+    }
+
+    // The result of `x?.f()`, which has at most one layer of `?`
+    some_of(edit self, edit f: Frame, v: Loc, to: Ty): String {
+        if v.ty == to { return copy v.e }
+        let r = self.fresh("t")
+        f.line.write_fmt("{self.c(to)} {r} = {{}}; ")
+        if self.kind(v.ty) is Fallible(ok, error) and self.kind(to) is Fallible(want, all) {
+            let e = self.convert("{v.e}.u.error", error, all)
+            f.line.write_fmt("{r}.failed = {v.e}.failed; if ({r}.failed) {r}.u.error = {e}; else {{ ")
+            let inner = self.some_of(edit f, cell_at("{v.e}.u.ok", ok), want)
+            f.line.write_fmt("{r}.u.ok = {inner}; }} ")
+        } else {
+            let of = self.p.in_option(to) else v.ty
+            let e = self.convert(v.e, v.ty, of)
+            f.line.write_fmt("{r}.tag = 1; ")
+            if not self.is_unit(of) { f.line.write_fmt("{r}.u.v1.f0 = {e}; ") }
+        }
+        r
+    }
+}

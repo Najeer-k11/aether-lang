@@ -41,6 +41,10 @@ Builder has {
     arm_leaving(edit self, j: usize, v: Local, span: Span, depth: usize?) {
         let into = self.f.joins[j].into
         let ty = self.decl(into).ty
+        // A value that nobody uses isn't given away, so that it is cleaned up
+        // at the end of the branch.
+        let unused = ty == UnitTy and not self.trivial(self.decl(v).ty)
+        let v = if unused { self.constant(ty, span) } else { v }
         let kept = self.declare_at(self.f.joins[j].depth, None, ty, Temp, false, span)
         self.give(v, kept, span)
         self.settle(kept)

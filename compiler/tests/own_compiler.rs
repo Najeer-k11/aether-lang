@@ -98,6 +98,29 @@ fn compare_some(own: &Path, command: &str, files: &[PathBuf]) {
     panic!("{command}: they only differ when they get several files");
 }
 
+/// Compares the C code of each program, and returns how many there was code
+/// for.
+fn compare_code(own: &Path, files: &[PathBuf]) -> usize {
+    let rust = Path::new(env!("CARGO_BIN_EXE_aetherc"));
+    let (next, written) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let words: Vec<PathBuf> = vec![file.clone(), "--emit-c".into(), "-o".into(), "/dev/stdout".into()];
+                    let (wanted, got) = (say(rust, "build", &words), say(own, "build", &words));
+                    if wanted != got {
+                        let line = wanted.0.lines().zip(got.0.lines()).find(|(a, b)| a != b);
+                        panic!("the code of {} differs: {line:?}\n{}\n{}", file.display(), wanted.1, got.1);
+                    }
+                    written.fetch_add(!wanted.0.is_empty() as usize, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    written.into_inner()
+}
+
 /// Pieces that tend to upset a parser
 const PIECES: [&str; 72] = [
     "{", "}", "(", ")", "[", "]", "\"", "\"\"\"", "'", "\\", "\n", "\r\n", "\r", "|", "->", "=>", "=", ":", ",", ";", "..",
@@ -337,6 +360,16 @@ fn reads_like_the_other_one() {
         compare(&own, "mir", some);
     }
     compare(&own, "check", &[&files[..], &right, &packages].concat());
+    // The C code. That of the compiler itself is the same, so it can build
+    // itself, and the result is the same program again.
+    assert_eq!(compare_code(&own, &packages), packages.len());
+    let count = compare_code(&own, &right);
+    assert!(count * 10 > right.len() * 9, "only {count} of {} programs have code", right.len());
+    compare_code(&own, &[&files[..], &hard(&place), &rejected, &changed].concat());
+    let hello = place.join("hello");
+    let words = [Path::new(HERE).join("../examples/01_hello.ae"), "-o".into(), hello.clone()];
+    assert_eq!(say(&own, "build", &words), (String::new(), String::new(), Some(0)));
+    assert!(Command::new(hello).output().unwrap().stdout.starts_with(b"Hello"));
     let wrong = parts(&place, &["programs/ownership_rejected"]);
     let sources = [right, wrong, below("../examples")].concat();
     let upset = upset(&place, &sources);
@@ -347,12 +380,14 @@ fn reads_like_the_other_one() {
     }
     assert!(count[0] >= 5 && count[1] >= 20, "only {count:?} programs with wrong and right ownership");
     compare(&own, "mir", &upset);
+    compare_code(&own, &upset);
 
     let packages = changed_packages(&place, &packages);
     let whole = packages.iter().filter(|p| !say(rust, "types", std::slice::from_ref(p)).0.is_empty()).count();
     assert!(whole * 2 > packages.len(), "only {whole} of {} packages can be read", packages.len());
     compare(&own, "types", &packages);
     compare(&own, "mir", &packages);
+    compare_code(&own, &packages);
 
     // The library, where functions may have no bodies
     for file in below("std") {

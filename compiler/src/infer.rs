@@ -543,6 +543,18 @@ impl<'p> Infer<'p> {
         None
     }
 
+    /// The same for a type without anything unknown. The parameters of the
+    /// block are in a fixed order, with the types that they stand for.
+    pub fn known_impl(&mut self, t: Ty, a: AbilityId, args: &[Ty]) -> Option<(ImplId, Vec<(ParamId, Ty)>)> {
+        let (i, map) = self.find_impl(t, a, args)?;
+        let mut types: Vec<(ParamId, Ty)> = map.into_iter().collect();
+        types.sort_unstable();
+        for (_, t) in &mut types {
+            *t = self.full(*t);
+        }
+        Some((i, types))
+    }
+
     /// Matches `t` against the type of a `has` or `can` block.
     pub fn match_impl(&mut self, i: ImplId, t: Ty) -> Option<Map> {
         let info = self.p.impl_(i);

@@ -491,6 +491,14 @@ Builder has {
 
     // The value inside an optional or fallible one
     export payload(edit self, v: Local, option: bool, ty: Ty, span: Span): Local {
+        // If nobody uses it, it is cleaned up together with what it is in.
+        let all = self.decl(v).ty
+        let inside = when self.p.kind(all) {
+            Fallible(ok, _) -> ok
+            _ if option -> self.p.in_option(all) else ty
+            _ -> ty
+        }
+        if ty == UnitTy and not self.trivial(inside) { return self.constant(ty, span) }
         let from = self.operand(v)
         let made = self.make(ty, [from], None, Payload(option), span)
         if not self.trivial(ty) { self.set_seen(made, self.decl(v).seen) }

@@ -1,10 +1,11 @@
 // Takes a program through all steps that find out about it.
 import core.mem
 import std.{fs, io}
-import aetherc.{check, library, ownership, parser, program}
+import aetherc.{check, library, native, ownership, parser, program}
 import aetherc.check.{Checked, LocalInfo}
 import aetherc.facts.Facts
 import aetherc.library.{File, NoName}
+import aetherc.native.Compiled
 import aetherc.ownership.{Code, Owned}
 import aetherc.parser.Parsed
 import aetherc.program.Program
@@ -110,6 +111,15 @@ export checked(move a: Analysis, depth: Depth): Analysis {
     var a = Analysis(move sources, move program, move modules, Vec[Mistake].new(), move locals, true, move facts, Some(move code))
     a.sort_mistakes()
     a
+}
+
+// Writes a program without errors as C. What can't be compiled yet is in
+// `problems`.
+export compiled(move a: Analysis, runtime: str): Compiled? {
+    if not a.mistakes.is_empty() { return None }
+    let Analysis(sources, program, modules, _, _, _, facts, code) = move a
+    let Some(code) = move code else { return None }
+    Some(native.generate(move program, move facts, move code, move sources, modules, runtime))
 }
 
 Analysis has {

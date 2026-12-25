@@ -30,7 +30,7 @@ use crate::ownership::Code;
 use crate::program::*;
 use crate::types::*;
 
-pub const RUNTIME: &str = include_str!("runtime.h");
+pub const RUNTIME: &str = include_str!("../../std/runtime.h");
 
 /// What the C compiler has to be told: signed numbers wrap around where the
 /// generated code doesn't check, and memory may be seen as other types.
@@ -757,12 +757,9 @@ impl Gen<'_> {
         let self_ty = map.get(&self.p.ability(a).self_param).copied()?;
         let params = self.p.ability(a).params.clone();
         let args: Vec<Ty> = params.iter().map(|p| map.get(p).copied().unwrap_or(Ty::ERROR)).collect();
-        let (i, types) = self.infer().find_impl(self_ty, a, &args)?;
+        let (i, types) = self.infer().known_impl(self_ty, a, &args)?;
         let g = *self.p.impl_(i).fns.get(&sig.name)?;
         let mut types: Map = types.into_iter().collect();
-        for t in types.values_mut() {
-            *t = self.infer().full(*t);
-        }
         // The method's own parameters are the same, in this order.
         let other = self.p.func(g).sig.clone();
         for (a, b) in sig.generics[sig.outer..].iter().zip(&other.generics[other.outer..]) {

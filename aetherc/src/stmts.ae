@@ -1,0 +1,632 @@
+// Writes places, values and statements.
+import aetherc.ast.List
+import aetherc.facts.{Part, Place, Pointer}
+import aetherc.frames.{Frame, Slot, Special}
+import aetherc.mir.{How, Local, Operand, Origin, Result, Run, Spot, StmtKind, whole}
+import aetherc.native.{Gen, Glue, flat, wide}
+import aetherc.program.say
+import aetherc.types.{I64Ty, NoTy, StrTy, Ty, TyKind, UnitTy, UsizeTy}
+
+// Where a value is in C
+export type Loc {
+    export e: String
+    export ty: Ty
+    export is_cell: bool         // it has an address
+    export root: Local?          // it may be a part of this local's own memory
+} can Copy
+
+export cell_at(move e: String, ty: Ty): Loc = Loc(move e, ty, true, None)
+export value_of(move e: String, ty: Ty): Loc = Loc(move e, ty, false, None)
+
+Loc has {
+    export address(self): String {
+        if self.e.strip_prefix("(*") is Some(rest) and rest.strip_suffix(")") is Some(p) {
+            if p.chars().all(c => c.is_alphanumeric() or c == '_') { return String.from(p) }
+        }
+        "&{self.e}"
+    }
+}
+
+Gen has {
+    // ---- Places ----
+
+    export local(self, f: Frame, l: Local): Loc {
+        let s = f.slot(l)
+        Loc(if s.pointer { "(*l{l})" } else { "l{l}" }, s.ty, true, Some(l))
+    }
+
+    // How many steps of a place are the view itself, which C follows already
+    view_steps(self, f: Frame, s: Spot): usize {
+        let path = self.code.g.path(s)
+        if f.slot(s.local).is_view and path.first() is Some(Behind(Seen)) { 1 } else { 0 }
+    }
+
+    export place(edit self, edit f: Frame, s: Spot): Loc {
+        var loc = self.local(f, s.local)
+        for i in self.view_steps(f, s)..<usize(s.path.count) {
+            let part = self.code.g.path(s)[i]
+            loc = self.enter(edit f, move loc, part)
+        }
+        loc
+    }
+
+    // Gives a value an address.
+    export cell(edit self, edit f: Frame, move loc: Loc): Loc {
+        if loc.is_cell { return loc }
+        let t = self.fresh("t")
+        f.line.write_fmt("{self.c(loc.ty)} {t} = {loc.e}; ")
+        cell_at(move t, loc.ty)
+    }
+
+    export enter(edit self, edit f: Frame, move loc: Loc, step: Part): Loc {
+        let Loc(e, ty, is_cell, root) = move loc
+        var (e, ty) = (move e, ty)
+        // A pattern looks at the error alone.
+        if self.kind(ty) is Fallible(_, error) {
+            when step {
+                FieldPart(_) | VariantPart(_, _) | MemberPart(_) -> {
+                    e = "{e}.u.error"
+                    ty = error
+                }
+                _ -> {}
+            }
+        }
+        if self.kind(ty) is Refined(b, _, _) { ty = b }
+        when step {
+            MemberPart(i) -> if self.kind(ty) is ErrorSet(l) {
+                Loc("{e}.u.m{i}", self.types_in(l)[usize(i)], is_cell, root)
+            } else { Loc(move e, ty, is_cell, root) }
+            LenPart | FieldPart(0) if self.has_length(ty) -> {
+                if self.kind(ty) is Array(_, n) { return value_of("((size_t){self.const_int(n)})", UsizeTy) }
+                Loc("{e}.len", UsizeTy, is_cell, root)
+            }
+            LenPart -> Loc("{e}.len", UsizeTy, is_cell, root)
+            FieldPart(i) -> {
+                let k = usize(i)
+                var to = NoTy
+                when self.kind(ty) {
+                    Tuple(l) if i < l.count -> { to = self.types_in(l)[k] }
+                    Adt(id, args) -> {
+                        let parts = self.parts_of(id, args, None)
+                        if k < parts.len { to = parts[k].1 }
+                    }
+                    _ -> {}
+                }
+                Loc("{e}.f{i}", to, is_cell, root)
+            }
+            VariantPart(v, i) -> {
+                let k = usize(i)
+                var to = NoTy
+                if self.kind(ty) is Adt(id, args) {
+                    let parts = self.parts_of(id, args, Some(v))
+                    if k < parts.len { to = parts[k].1 }
+                }
+                Loc("{e}.u.v{v}.f{i}", to, is_cell, root)
+            }
+            Behind(how) -> {
+                let to = when self.kind(ty) { RegionPtr(to) | RawPtr(_, to) -> Some(to), _ -> self.owned(ty) }
+                let Some(to) = to else { return Loc(move e, ty, is_cell, root) }
+                if self.is_any(to) { return Loc(move e, to, is_cell, root) }
+                if how == Raw { e = "ae_not_null({e}, {self.at()})" }
+                let p = self.fresh("p")
+                f.line.write_fmt("{self.c(to)}* {p} = {e}; ")
+                cell_at("(*{p})", to)
+            }
+            ElementPart(k) -> self.element_at(edit f, Loc(move e, ty, is_cell, root), k)
+        }
+    }
+
+    has_length(self, t: Ty): bool = when self.kind(t) {
+        Str | Slice(_) | Array(_, _) -> true
+        _ -> when self.std(t) {
+            StdVec | StdString | StdFixedString | StdFormat | StdMap | StdSet | StdPool -> true
+            _ -> false
+        }
+    }
+
+    element_at(edit self, edit f: Frame, move loc: Loc, k: Place): Loc {
+        if k is AtLocal(l) and f.slot(l).special is ElementOf(t) {
+            let p = self.fresh("p")
+            f.line.write_fmt("{self.c(t)}* {p} = l{l}; ")
+            return cell_at("(*{p})", t)
+        }
+        let (e, ty) = self.peel(loc.e, loc.ty)
+        let root = if ty == loc.ty { loc.root } else { None }
+        let loc = self.cell(edit f, Loc(move e, ty, loc.is_cell, root))
+        let Some(elem) = self.element(ty) else {
+            self.missing("an element of `{self.p.show(ty)}`")
+            return loc
+        }
+        let (e, c, at) = (copy loc.e, self.c(elem), self.at())
+        var root: Local? = None
+        var fixed: i128? = None
+        var (data, len) = (String.new(), String.new())
+        when self.kind(ty) {
+            Array(_, n) -> {
+                let n = self.const_int(n)
+                root = loc.root
+                fixed = Some(n)
+                data = "{e}.a"
+                len = "(size_t){n}"
+            }
+            Str | Slice(_) -> {
+                data = "(({c}*){e}.ptr)"
+                len = "{e}.len"
+            }
+            _ -> {
+                len = "{e}.len"
+                if self.std(ty) == StdFixedString {
+                    root = loc.root
+                    data = "(({c}*){e}.a)"
+                } else { data = "(({c}*){e}.data)" }
+            }
+        }
+        // Bits of a view that came from elsewhere are gone with this frame.
+        if root is Some(r) and f.gives_views and f.slot(r).storage {
+            data = "(l{r} == &s{r} ? ae_box({data}, sizeof {data}) : {data})"
+        }
+        var (index, kind) = (String.new(), NoTy)
+        var ready: String? = None
+        when k {
+            AtNumber(n) if fixed is Some(most) and i128(n) < most -> { ready = Some("{n}") }
+            AtNumber(n) -> { ready = Some("ae_at({n}u, {len}, {at})") }
+            FromEnd(n) -> { ready = Some("{len} - {n}") }
+            AllBut(a, b) -> {
+                let ty = self.p.types.make(Slice(elem))
+                return value_of("(ae_slice){{(void*)(({c}*){data} + {a}), {len} - {a + b}}}", ty)
+            }
+            AtLocal(l) | AtVar(l) -> when f.slot(l).special {
+                Starting -> { ready = Some("l{l}") }
+                IndexOf(t) -> {
+                    index = "l{l}"
+                    kind = t
+                }
+                _ -> {
+                    let Loc(e, t, _, _) = self.local(f, l)
+                    index = move e
+                    kind = t
+                }
+            }
+        }
+        if ready.is_none() {
+            let (i, t) = self.peel(index, kind)
+            if self.std(t) == StdRange {
+                let s: String = "(ae_slice){{(void*){data}, {len}}}"
+                let limits: String = "({i}.has_lo ? {i}.lo : 0), ({i}.has_hi ? {i}.hi : (i128)({len}))"
+                if self.is_text(ty) { return value_of("ae_cut_text({s}, {limits}, {at})", StrTy) }
+                let ty = self.p.types.make(Slice(elem))
+                return value_of("ae_cut({s}, {limits}, sizeof({c}), {at})", ty)
+            }
+            let check = when self.int(t) {
+                Some(i) if i.bits == 128 -> "ae_at_wide"
+                Some(i) if i.signed -> "ae_at_signed"
+                _ -> "ae_at"
+            }
+            ready = Some("{check}({i}, {len}, {at})")
+        }
+        let p = self.fresh("p")
+        f.line.write_fmt("{c}* {p} = &(({c}*){data})[{ready else ""}]; ")
+        Loc("(*{p})", elem, true, root)
+    }
+
+    // Looks at a value as a certain type: an error alone, or one of a set.
+    export coerce(self, move loc: Loc, want: Ty): Loc {
+        if loc.ty == want { return loc }
+        if self.kind(want) is Fallible(_, _) { return loc }
+        when self.kind(loc.ty) {
+            Fallible(ok, _) if ok == want -> Loc("{loc.e}.u.ok", ok, loc.is_cell, loc.root)
+            Fallible(_, error) -> self.coerce(Loc("{loc.e}.u.error", error, loc.is_cell, loc.root), want)
+            ErrorSet(l) -> {
+                for (i, t) in self.types_in(l).enumerate() {
+                    if t == want { return Loc("{loc.e}.u.m{i}", want, loc.is_cell, loc.root) }
+                }
+                loc
+            }
+            _ -> loc
+        }
+    }
+
+    // ---- Values ----
+
+    // Which flag says that a place was moved out of, and what moving it sets
+    export moved_part(self, slot: Slot, s: Spot): usize? {
+        for (k, m) in slot.moved.enumerate() { if m == s.path { return Some(k) } }
+        None
+    }
+
+    // The value of an operand. `for_view`: nobody cleans up what is made of it.
+    export operand(edit self, edit f: Frame, o: Operand, want: Ty?, for_view: bool): (String, Ty) {
+        let s = o.spot()
+        let take = if o is Taken(_) { true } else { false }
+        var loc = self.place(edit f, s)
+        if want is Some(t) { loc = self.coerce(move loc, t) }
+        var gone = String.new()
+        if self.moved_part(f.slot(s.local), s) is Some(k) { gone = "m{s.local}_{k} = true; " } else if s.path.count == 0 and f.slot(s.local).flag {
+            gone = "a{s.local} = false; "
+        }
+        if take and not gone.is_empty() {
+            let t = self.fresh("t")
+            f.line.write_fmt("{self.c(loc.ty)} {t} = {loc.e}; {gone}")
+            return (move t, loc.ty)
+        }
+        let borrowed = not take or f.slot(s.local).pointer or s.path.count > 0 or f.slot(s.local).is_param
+        if not for_view and borrowed and loc.is_cell and self.drops(loc.ty) { return (self.duplicate(edit f, loc), loc.ty) }
+        let Loc(e, ty, _, _) = move loc
+        (move e, ty)
+    }
+
+    export duplicate(edit self, edit f: Frame, loc: Loc): String {
+        let t = self.fresh("t")
+        let c = self.c(loc.ty)
+        f.line.write_fmt("{c} {t}; {self.copy_at(t, loc.e, loc.ty)}")
+        t
+    }
+
+    // Cleans up what is left at `path` of a local.
+    export drop_rest(edit self, f: Frame, l: Local, e: str, ty: Ty, path: [Part]): String {
+        if not self.drops(ty) { return String.new() }
+        if f.slot(l).moved.is_empty() { return self.drop_at(e, ty) }
+        var here: usize? = None
+        var inside = false
+        for (k, m) in f.slot(l).moved.enumerate() {
+            let way = self.code.g.paths.items(m)
+            if here.is_none() and way == path { here = Some(k) }
+            if way.len > path.len and way.starts_with(path) { inside = true }
+        }
+        let all = if inside { self.drop_parts_left(f, l, e, ty, path) } else { self.drop_at(e, ty) }
+        if here is Some(k) { "if (!m{l}_{k}) {{ {all}}} " } else { all }
+    }
+
+    drop_deeper(edit self, f: Frame, l: Local, e: str, ty: Ty, path: [Part], step: Part): String {
+        var way = Vec[Part].from(path)
+        way.push(step)
+        self.drop_rest(f, l, e, ty, way)
+    }
+
+    drop_parts_left(edit self, f: Frame, l: Local, e: str, ty: Ty, path: [Part]): String {
+        when self.kind(ty) {
+            Tuple(ts) -> {
+                var to = String.new()
+                for i in 0..<ts.count {
+                    let t = self.types_in(ts)[usize(i)]
+                    to.push_str(self.drop_deeper(f, l, "{e}.f{i}", t, path, FieldPart(i)))
+                }
+                to
+            }
+            Fallible(ok, error) -> {
+                let (a, b) = (self.drop_at("{e}.u.ok", ok), self.drop_rest(f, l, "{e}.u.error", error, path))
+                "if ({e}.failed) {{ {b}}} else {{ {a}}} "
+            }
+            ErrorSet(ts) -> {
+                var to: String = "switch ({e}.tag) {{ "
+                for i in 0..<ts.count {
+                    let t = self.types_in(ts)[usize(i)]
+                    to.write_fmt("case {i}: {self.drop_deeper(f, l, "{e}.u.m{i}", t, path, MemberPart(i))}break; ")
+                }
+                to.push_str("}} ")
+                to
+            }
+            Adt(id, args) -> {
+                if self.owned(ty) is Some(of) {
+                    return "{self.drop_deeper(f, l, "(*({self.c(of)}*){e})", of, path, Behind(Owned))}ae_free({e}); "
+                }
+                var to = String.new()
+                if self.variants(id) is Some(vs) {
+                    to.write_fmt("switch ({self.tag(e, ty)}) {{ ")
+                    for v in 0..<vs.count {
+                        to.write_fmt("case {v}: ")
+                        for (i, (_, t)) in self.parts_of(id, args, Some(v)).enumerate() {
+                            to.push_str(self.drop_deeper(f, l, "{e}.u.v{v}.f{i}", t, path, VariantPart(v, u32(i))))
+                        }
+                        to.push_str("break; ")
+                    }
+                    to.push_str("}} ")
+                } else {
+                    for (i, (_, t)) in self.parts_of(id, args, None).enumerate() {
+                        to.push_str(self.drop_deeper(f, l, "{e}.f{i}", t, path, FieldPart(u32(i))))
+                    }
+                }
+                to
+            }
+            _ -> self.drop_at(e, ty)
+        }
+    }
+
+    // Everything at `path` has a value again.
+    whole_again(self, f: Frame, l: Local, path: List): String {
+        var to = String.new()
+        for (k, m) in f.slot(l).moved.enumerate() {
+            if self.code.g.paths.items(m).starts_with(self.code.g.paths.items(path)) { to.write_fmt("m{l}_{k} = false; ") }
+        }
+        to
+    }
+
+    // Gives a whole local a new value.
+    export set(edit self, edit f: Frame, l: Local, v: str) {
+        let (pointer, flag, storage, is_out, ty) = (f.slot(l).pointer, f.slot(l).flag, f.slot(l).storage, f.slot(l).is_out, f.slot(l).ty)
+        if f.slot(l).is_view and pointer {
+            if storage { f.line.write_fmt("s{l} = {v}; l{l} = &s{l}; ") } else { f.line.write_fmt("*l{l} = {v}; ") }
+            return
+        }
+        if not pointer and not flag { return f.line.write_fmt("l{l} = {v}; ") }
+        let c = copy f.slot(l).c
+        let target: String = if pointer { "*l{l}" } else { "l{l}" }
+        let t = self.fresh("t")
+        if flag {
+            let place: String = if pointer { "(*l{l})" } else { "l{l}" }
+            let old = self.drop_rest(f, l, place, ty, [])
+            let again = self.whole_again(f, l, whole(l).path)
+            return f.line.write_fmt("{c} {t} = {v}; if (a{l}) {{ {old}}} {target} = {t}; a{l} = true; {again}")
+        }
+        let old = self.drop_at("(*l{l})", ty)
+        if old.is_empty() { f.line.write_fmt("{target} = {v}; ") } else if is_out {
+            f.line.write_fmt("{c} {t} = {v}; if (o{l}) {{ {old}}} {target} = {t}; o{l} = true; ")
+        } else { f.line.write_fmt("{c} {t} = {v}; {old}{target} = {t}; ") }
+    }
+
+    // Stores a value of type `from`.
+    export assign(edit self, edit f: Frame, s: Spot, v: str, from: Ty) {
+        if s.path.count == 0 {
+            let v = self.convert(v, from, f.slot(s.local).ty)
+            return self.set(edit f, s.local, v)
+        }
+        let t = self.fresh("t")
+        f.line.write_fmt("{self.c(from)} {t} = {v}; ")
+        let loc = self.place(edit f, s)
+        let v = self.convert(t, from, loc.ty)
+        let path = Vec[Part].from(self.code.g.path(s))
+        let old = self.drop_rest(f, s.local, loc.e, loc.ty, path)
+        let again = self.whole_again(f, s.local, s.path)
+        if old.is_empty() { return f.line.write_fmt("{loc.e} = {v}; {again}") }
+        let t = self.fresh("t")
+        f.line.write_fmt("{self.c(loc.ty)} {t} = {v}; {old}{loc.e} = {t}; {again}")
+    }
+
+    // Makes a view lead to a place. Bits that another view holds itself are
+    // copied, since that view may get other ones.
+    export point(self, edit f: Frame, l: Local, loc: Loc) {
+        let at = loc.address()
+        if loc.root is Some(r) {
+            if f.slot(r).storage {
+                return f.line.write_fmt("if (l{r} == &s{r}) {{ s{l} = {loc.e}; l{l} = &s{l}; }} else l{l} = {at}; ")
+            }
+            if not f.slot(r).pointer { return f.line.write_fmt("s{l} = {loc.e}; l{l} = &s{l}; ") }
+        }
+        f.line.write_fmt("l{l} = {at}; ")
+    }
+
+    // ---- Statements ----
+
+    export statement(edit self, edit f: Frame, s: StmtKind) {
+        when s {
+            Assign(_, Make(_, _, Skip)) | Assign(_, Borrow(_, _, _, NoHow)) -> {}
+            Assign(p, Make(_, _, _)) if f.slot(p.local).special == TaskList -> {
+                f.line.write_fmt("ae_open_scope({self.local(f, p.local).address()}); ")
+            }
+            Assign(p, Make(from, into, op)) -> self.make(edit f, p, from, into, op)
+            Assign(p, Borrow(spot, changes, _, how)) -> {
+                let plain = if how is Plainly(_) { true } else { false }
+                if changes and plain and self.element_of(edit f, p.local, spot) { return }
+                self.borrow(edit f, p.local, spot, how)
+            }
+            Assign(p, Call(args, _, into, _, info)) -> {
+                let into = self.region_of(edit f, into)
+                self.call(edit f, p.local, args, info, into)
+            }
+            Dead(1) if f.is_drop -> {
+                let ty = f.slot(1).ty
+                if self.drops(ty) { f.line.write_fmt("if (a1) {{ a1 = false; {self.glue(Parts, ty)}(&l1); }} ") }
+            }
+            Dead(l) -> if f.slot(l).flag {
+                let old = self.drop_rest(f, l, "l{l}", f.slot(l).ty, [])
+                f.line.write_fmt("if (a{l}) {{ a{l} = false; {old}{self.whole_again(f, l, whole(l).path)}}} ")
+            }
+            RegionEnd(id) -> f.line.write_fmt("ae_region_end(r{id}); ")
+            RunIt(r) -> self.run(edit f, r)
+            // The end of a `scope`
+            Read(p) if self.graph(f.body).locals[usize(p.local)].kind == Tasks -> {
+                let close: String = "ae_close_scope(&l{p.local}, {self.at()})"
+                if f.stops { f.line.write_fmt("if (!{close}) goto stop; ") } else { f.line.write_fmt("{close}; ") }
+            }
+            Read(_) | FlowTo(_, _, _) | MustOwn(_, _) | Send(_) -> {}
+        }
+    }
+
+    export region_of(edit self, edit f: Frame, o: Origin): String = when o {
+        Heap -> say("0")
+        InRegion(id) -> "r{id}"
+        Lent(l) -> {
+            let spot = self.graph(f.body).loans[usize(l)].spot
+            let Loc(e, _, _, _) = self.place(edit f, spot)
+            e
+        }
+        _ -> say("amb")
+    }
+
+    run(edit self, edit f: Frame, r: Run) {
+        when r {
+            Set(l, b) -> f.line.write_fmt("l{l} = {b}; ")
+            Load(to, from) -> {
+                let loc = self.place(edit f, from)
+                f.slots[usize(to)].special = IndexOf(loc.ty)
+                f.line.write_fmt("l{to} = {loc.e}; ")
+            }
+            Subscript(to, base, args, info) -> self.subscript_call(edit f, to, base, args, info)
+            Count(state, range, _) -> self.start_count(edit f, state, range)
+            Start(index) -> {
+                f.slots[usize(index)].special = Starting
+                f.line.write_fmt("l{index} = (size_t)-1; ")
+            }
+            FailWith(value, from, to) -> {
+                let (from, to) = (self.ty(f, from), self.ty(f, to))
+                let o: Operand = if f.slot(value).is_view { Copied(whole(value)) } else { Taken(whole(value)) }
+                let for_view = f.slot(Result).is_view
+                let (e, t) = self.operand(edit f, o, Some(from), for_view)
+                let e = self.convert(e, t, to)
+                let Fallible(_, error) = self.kind(f.slot(Result).ty) else { return }
+                f.line.write_fmt("l0.failed = true; l0.u.error = {self.convert(e, to, error)}; ")
+                if f.slot(Result).flag { f.line.push_str("a0 = true; ") }
+            }
+            EnterRegion(id, None) -> f.add_front("    ae_region R{id} = {{}}; ae_region* r{id} = &R{id};")
+            EnterRegion(id, Some(l)) -> {
+                f.add_front("    ae_region* r{id} = 0;")
+                f.line.write_fmt("r{id} = {self.local(f, l).e}; ")
+            }
+            YieldIt(Some(p)) if self.graph(f.body).is_subscript -> {
+                let loc = self.cell(edit f, self.place(edit f, p))
+                f.line.write_fmt("return (void*){loc.address()}; ")
+            }
+            YieldIt(_) -> self.missing("a function with `yield`")
+            Cancel(l) -> f.line.write_fmt("ae_cancel_scope({self.local(f, l).address()}); ")
+        }
+    }
+
+    subscript_call(edit self, edit f: Frame, to: Local, base: Spot, args: List, info: u32) {
+        let call = self.code.g.infos[usize(info)]
+        let CallsFn(id) = call.callee else { return }
+        let func = self.function(id, self.type_args(f, call.types))
+        let object = self.place(edit f, base)
+        var text: String = "{self.name(func.name)}({self.ambient(func, "amb")}, {object.address()}"
+        let params = self.params(func.sig)
+        for (k, i) in args.indices().enumerate() {
+            if k + 1 >= params.len { break }
+            let p = params[k + 1]
+            let loc = self.coerce(self.place(edit f, self.code.g.spots[i]), p.ty)
+            text.write_fmt(", {self.pass(edit f, move loc, p)}")
+        }
+        f.slots[usize(to)].special = ElementOf(self.ty(f, call.result))
+        f.line.write_fmt("l{to} = {text}); ")
+        self.check_stop(edit f, info)
+    }
+
+    start_count(edit self, edit f: Frame, state: Local, range: Spot) {
+        let loc = self.place(edit f, range)
+        let (e, ty) = self.peel(loc.e, loc.ty)
+        let Some(elem) = self.p.first_of(ty, RangeType) else { return self.missing("a loop over `{self.p.show(ty)}`") }
+        let plain = range.path.count == 0 and f.plain.contains(range.local)
+        f.slots[usize(state)].special = CountOf(elem, plain)
+        let c = self.c(elem)
+        if plain { return f.line.write_fmt("l{state}.next = ({c}){e}.lo; l{state}.end = ({c}){e}.hi; ") }
+        let most = if self.int(elem) is Some(i) { i.max() } else { i128.MAX }
+        let last = wide(most.min(i128.MAX - 1))
+        f.line.push_str(flat("""
+            if (!{e}.has_lo) ae_trap({self.at()}, "this range has no start"); i128 hi = {e}.has_hi ? {e}.hi : (i128){last} + 1;
+            l{state}.next = ({c}){e}.lo; l{state}.more = {e}.lo < hi && hi > {last};
+            l{state}.end = l{state}.more ? ({c}){last} : {e}.lo < hi ? ({c})hi : l{state}.next;
+            """))
+        f.line.push(' ')
+    }
+
+    // What the types of a call stand for here; Gen.args
+    export type_args(edit self, f: Frame, types: List): List {
+        let module = self.graph(f.body).module.at()
+        var all = Vec.from(self.facts[module].type_args[types.indices()])
+        for i in all.indices() { all[i].1 = self.ty(f, all[i].1) }
+        self.args.add(all)
+    }
+
+    borrow(edit self, edit f: Frame, l: Local, spot: Spot, how: How) {
+        let to = f.slot(l).ty
+        let from = when how {
+            Plainly(t) -> self.ty(f, t)
+            ThroughOption(step) -> {
+                let v = self.optional_field(edit f, spot, step, to)
+                return self.set(edit f, l, v)
+            }
+            NextItem -> { return self.next_item(edit f, l, spot) }
+            NoHow -> { return }
+        }
+        var loc = self.coerce(self.place(edit f, spot), from)
+        let to_any = self.is_any(to)
+        let to_errors = if self.kind(to) is ErrorSet(_) { true } else { false }
+        if not to_any and not to_errors { loc = self.coerce(move loc, to) }
+        if f.slot(l).is_view and loc.is_cell and loc.ty == to { return f.line.write_fmt("l{l} = {loc.address()}; ") }
+        if to_any and not self.is_any(loc.ty) {
+            let loc = self.cell(edit f, move loc)
+            let (e, t) = self.peel(loc.e, loc.ty)
+            let v: String = if self.is_any(t) { e } else { "(ae_any){{&{e}, {self.any_id(t)}}}" }
+            return self.set(edit f, l, v)
+        }
+        if self.std(to) == StdFormat {
+            if self.is_text(loc.ty) and self.slice_of(loc.e, loc.ty) is Some(s) {
+                let t = self.fresh("t")
+                f.line.write_fmt("ae_slice {t} = {s}; ")
+                return self.set(edit f, l, "(ae_vec){{{t}.len, {t}.ptr, 0}}")
+            }
+            let loc = self.cell(edit f, move loc)
+            let t = self.fresh("t")
+            f.line.write_fmt("ae_vec {t} = {{}}; {self.display_at(loc.e, loc.ty, "&{t}")}")
+            return self.set(edit f, l, t)
+        }
+        let to_slice = when self.kind(to) { Str | Slice(_) -> true, _ -> false }
+        if to_slice {
+            let (e, t) = self.peel(loc.e, loc.ty)
+            if self.slice_of(e, t) is Some(s) { return self.set(edit f, l, s) }
+        }
+        if loc.ty == to and loc.is_cell and self.is_generator(to) {
+            // Generators are shared, and the last owner cleans up.
+            let v = self.duplicate(edit f, loc)
+            return self.set(edit f, l, v)
+        }
+        let v = self.convert(loc.e, loc.ty, to)
+        self.set(edit f, l, v)
+    }
+
+    // Lets a view lead to the element that a generator gave a copy of.
+    element_of(edit self, edit f: Frame, l: Local, spot: Spot): bool {
+        let path = Vec[Part].from(self.code.g.path(spot))
+        var start = 0usize
+        while start < path.len and path[start] == Behind(Seen) { start += 1 }
+        var steps = Vec[u32].new()
+        for i in start..<path.len {
+            let FieldPart(n) = path[i] else { break }
+            steps.push(n)
+        }
+        if not f.slot(spot.local).has or not f.slot(l).storage or steps.is_empty() { return false }
+        let own = self.place(edit f, spot)
+        if own.ty != f.slot(l).ty { return false }
+        f.line.write_fmt("l{l} = {own.address()}; static const uint8_t path[] = {{")
+        for (i, n) in steps.enumerate() { f.line.write_fmt("{if i > 0 { ", " } else { "" }}{n}") }
+        f.line.write_fmt("}}; int used = 0; void* w = ae_where(n{spot.local}, path, {steps.len}, &used); ")
+        for n in 1..=steps.len {
+            let part = self.code.g.start_of(spot, start + n)
+            let ty = self.place(edit f, part).ty
+            f.line.write_fmt("if (used == {n}) {{ {self.c(ty)}* e = w; ")
+            var loc = cell_at(say("(*e)"), ty)
+            for i in start + n..<path.len { loc = self.enter(edit f, move loc, path[i]) }
+            f.line.write_fmt("l{l} = {loc.address()}; }} ")
+        }
+        true
+    }
+
+    // Asks a generator for its next item.
+    export next_item(edit self, edit f: Frame, l: Local, generator: Spot) {
+        let g = self.place(edit f, generator).e
+        f.slots[usize(l)].has = true
+        f.line.write_fmt("n{l} = {g}; ")
+        if f.slot(l).is_view { f.line.write_fmt("h{l} = ae_next({g}, &s{l}); l{l} = &s{l}; ") } else if f.slot(l).flag {
+            let old = self.drop_at("l{l}", f.slot(l).ty)
+            f.line.write_fmt("if (a{l}) {{ {old}}} h{l} = ae_next({g}, &l{l}); a{l} = h{l} && {g}->owned; ")
+        } else { f.line.write_fmt("h{l} = ae_next({g}, &l{l}); ") }
+    }
+
+    export optional_field(edit self, edit f: Frame, spot: Spot, step: Part, to: Ty): String {
+        let loc = self.cell(edit f, self.place(edit f, spot))
+        let (e, ty) = self.peel(loc.e, loc.ty)
+        let r = self.fresh("t")
+        let c = self.c(to)
+        let Some(inner) = self.p.in_option(ty) else {
+            self.missing("this use of `?.`")
+            return say("0")
+        }
+        f.line.write_fmt("{c} {r} = {{}}; if ({e}.tag) {{ ")
+        let (e, ty) = self.peel("{e}.u.v1.f0", inner)
+        let part = self.enter(edit f, cell_at(move e, ty), step)
+        // An optional field gives no second layer.
+        if part.ty == to { f.line.write_fmt("{r} = {part.e}; }} ") } else {
+            let of = self.p.in_option(to) else part.ty
+            f.line.write_fmt("{r}.tag = 1; {r}.u.v1.f0 = {self.convert(part.e, part.ty, of)}; }} ")
+        }
+        r
+    }
+}
