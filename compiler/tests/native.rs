@@ -78,15 +78,7 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
     let _ = fs::remove_file(&file);
     // A program that goes on forever is a difference, too.
     let endless = wanted.trap.as_ref().is_some_and(|t| t.message.contains("the stack is full"));
-    let got = Command::new("timeout")
-        .arg(if endless { "3" } else { "20" })
-        .arg(&program)
-        .arg(&file)
-        .current_dir(dir)
-        .env("ASAN_OPTIONS", "detect_leaks=0:detect_stack_use_after_return=0")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let got = limited(if endless { 3 } else { 20 }, &program, &file, dir);
     RAN.fetch_add(1, Ordering::Relaxed);
     let (stdout, stderr) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
     // The C compiler may turn endless recursion into an endless loop.
@@ -126,6 +118,53 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
     }
 }
 
+/// What a program does if it is stopped after some seconds. Its status is 124
+/// then.
+#[cfg(unix)]
+fn limited(seconds: u64, program: &Path, file: &str, dir: &Path) -> std::process::Output {
+    Command::new("timeout")
+        .arg(seconds.to_string())
+        .arg(program)
+        .arg(file)
+        .current_dir(dir)
+        .env("ASAN_OPTIONS", "detect_leaks=0:detect_stack_use_after_return=0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Windows has no `timeout` that does this.
+#[cfg(windows)]
+fn limited(seconds: u64, program: &Path, file: &str, dir: &Path) -> std::process::Output {
+    use std::io::Read;
+    use std::os::windows::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+    let mut command = Command::new(program);
+    command.arg(file).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let all = |mut from: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = from.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let (stdout, stderr) = (all(Box::new(child.stdout.take().unwrap())), all(Box::new(child.stderr.take().unwrap())));
+    let end = Instant::now() + Duration::from_secs(seconds);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break std::process::ExitStatus::from_raw(124);
+            }
+        }
+    };
+    std::process::Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() }
+}
+
 /// Compares many programs, as many at a time as there are processors.
 fn compare_all(group: &str, programs: Vec<(String, String)>) {
     let Some(cc) = compiler() else {
@@ -155,7 +194,9 @@ fn compare_all(group: &str, programs: Vec<(String, String)>) {
 fn cases(file: &str) -> Vec<(String, String)> {
     let text = fs::read_to_string(format!("{HERE}/tests/run/{file}.ae")).unwrap();
     let cases = text.split("//// ").skip(1).map(|c| c.split_once('\n').unwrap());
-    cases.map(|(name, src)| (name.to_string(), src.to_string())).collect()
+    // Other systems give other numbers for the same mistake.
+    let here = |(name, _): &(&str, &str)| !name.ends_with("on Linux") || cfg!(target_os = "linux");
+    cases.filter(here).map(|(name, src)| (name.to_string(), src.to_string())).collect()
 }
 
 #[test]
@@ -200,6 +241,10 @@ fn repeatable() {
 #[test]
 fn c_functions() {
     let Some(cc) = compiler() else { return };
+    // It calls what only the C library of Unix has, such as `setenv`.
+    if !cfg!(unix) {
+        return eprintln!("skipped: this needs the C library of Unix");
+    }
     let src = fs::read_to_string(format!("{HERE}/tests/programs/c_functions.ae")).unwrap();
     let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c-functions-{}", std::process::id()));
     compile(cc, &native_code(&src).unwrap(), &to).unwrap();

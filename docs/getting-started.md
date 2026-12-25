@@ -2,7 +2,7 @@
 
 ## 1. Install
 
-AETHER runs on **Linux**. You need a recent [Rust](https://rustup.rs) (tested with 1.99) to build its compiler, and `clang` or `gcc`, which turn your programs into native ones.
+AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a recent [Rust](https://rustup.rs) (tested with 1.99) to build its compiler, and `clang` or `gcc`, which turn your programs into native ones.
 
 ```sh
 git clone https://github.com/Najeer-k11/aether-lang.git
@@ -19,6 +19,23 @@ aetherc            # shows what it can do
 ```
 
 If the shell says "command not found", add `~/.local/bin` to your `PATH`.
+
+### On Windows
+
+The compiler is built the same way, with Rust for Windows. `aetherc check` and `aetherc run` then work at once.
+
+`aetherc build` needs the gcc or clang of [MinGW-w64](https://www.mingw-w64.org), with its `bin` directory in your `PATH`. It was tested with gcc from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-x86_64-gcc`, then `C:\msys64\mingw64\bin`) and with clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). The clang of Visual Studio can't do it; if that one is found first, set `CC` to the other one.
+
+```powershell
+git clone https://github.com/Najeer-k11/aether-lang.git
+cd aether-lang\compiler
+cargo build --release
+.\target\release\aetherc.exe run ..\examples\01_hello.ae
+.\target\release\aetherc.exe build ..\examples\04_types.ae -o types    # makes types.exe
+.\types.exe
+```
+
+Files, the network and tasks work as on Linux. Apps with a window (chapter 4) don't work there yet, and of `std.os.posix` only `mmap` for memory does.
 
 ## 2. The first program
 
@@ -96,7 +113,7 @@ Windows need a few libraries and a graphics driver with Vulkan:
 | Fedora | `sudo dnf install clang SDL3-devel freetype-devel harfbuzz-devel fontconfig-devel fribidi-devel` |
 | Debian 13, Ubuntu 25.04 | `sudo apt install clang libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev` |
 
-Only Arch has been tested so far.
+Arch and Ubuntu 26.04 have been tested so far.
 
 Write this into `counter.ae`:
 

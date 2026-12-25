@@ -1,12 +1,28 @@
 // The part of every AETHER program that is always the same. `aetherc build`
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
+#ifdef _WIN32
+#define _WIN32_WINNT 0x0A00
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <shellapi.h>
+#else
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <ucontext.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -16,14 +32,469 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/epoll.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
+
+#ifdef _WIN32
+// ---- Windows --------------------------------------------------------------
+
+// Windows has other names for what the rest of this file asks of the system.
+// This part gives it the names of Linux, so that the rest is the same
+// everywhere. It needs the C compiler of MinGW-w64, as gcc or as clang.
+
+// Words that its headers take away
+#undef near
+#undef far
+#undef small
+
+// Names of files are UTF-8 here and UTF-16 there.
+static wchar_t* ae_w32_wide(const char* text) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, 0, 0);
+    wchar_t* wide = calloc((size_t)(n > 0 ? n : 1), sizeof *wide);
+    if (wide && n > 0) MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, n);
+    return wide;
+}
+
+static char* ae_w32_narrow(const wchar_t* wide) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, 0, 0, 0, 0);
+    char* text = calloc((size_t)(n > 0 ? n : 1), 1);
+    if (text && n > 0) WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, n, 0, 0);
+    return text;
+}
+
+// The kinds of mistakes that `io.Error` tells apart; all others are alike.
+static int ae_w32_fail(void) {
+    switch (GetLastError()) {
+        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_DRIVE:
+        case ERROR_BAD_NETPATH: case ERROR_BAD_NET_NAME: errno = ENOENT; break;
+        case ERROR_ACCESS_DENIED: errno = EACCES; break;
+        case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: errno = EEXIST; break;
+        default: errno = EIO;
+    }
+    return -1;
+}
+
+// Others may read, change and remove a file while it is open, as on Linux.
+static int ae_w32_open(const char* path, int flags, ...) {
+    wchar_t* wide = ae_w32_wide(path);
+    bool both = flags & O_RDWR, writes = flags & O_WRONLY;
+    DWORD access = both ? GENERIC_READ | GENERIC_WRITE : !writes ? GENERIC_READ : flags & O_APPEND ? FILE_APPEND_DATA : GENERIC_WRITE;
+    DWORD how = flags & O_CREAT ? (flags & O_TRUNC ? CREATE_ALWAYS : OPEN_ALWAYS) : flags & O_TRUNC ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    HANDLE file = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, how, FILE_ATTRIBUTE_NORMAL, 0);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return ae_w32_fail();
+    int fd = _open_osfhandle((intptr_t)file, (flags & O_APPEND ? _O_APPEND : 0) | (both || writes ? 0 : _O_RDONLY));
+    if (fd < 0) CloseHandle(file);
+    else _setmode(fd, _O_BINARY); // or every `\n` would become `\r\n`
+    return fd;
+}
+
+static int ae_w32_stat(const char* path, struct stat* info) {
+    wchar_t* wide = ae_w32_wide(path);
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    bool found = GetFileAttributesExW(wide, GetFileExInfoStandard, &data);
+    free(wide);
+    if (!found) return ae_w32_fail();
+    memset(info, 0, sizeof *info);
+    info->st_mode = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? S_IFDIR : S_IFREG;
+    info->st_size = (int64_t)(((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow);
+    return 0;
+}
+
+// The name is free at once, also while someone has the file open, as on
+// Linux. Windows before 10 only removes it when the last one has closed it.
+static int ae_w32_unlink(const char* path) {
+    wchar_t* wide = ae_w32_wide(path);
+    HANDLE file = CreateFileW(wide, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    DWORD how = 3; // remove it, and don't wait for the others
+    bool gone = file != INVALID_HANDLE_VALUE && SetFileInformationByHandle(file, 21 /* FileDispositionInfoEx */, &how, sizeof how);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (!gone) gone = DeleteFileW(wide);
+    DWORD e = GetLastError();
+    free(wide);
+    SetLastError(e);
+    return gone ? 0 : ae_w32_fail();
+}
+
+// Takes the place of a file that is there, also while someone has it open, as
+// on Linux. Windows before 10 can only do the first.
+static int ae_w32_rename(const char* from, const char* to) {
+    wchar_t *a = ae_w32_wide(from), *b = ae_w32_wide(to);
+    DWORD n = GetFullPathNameW(b, 0, 0, 0);
+    FILE_RENAME_INFO* how = calloc(1, sizeof *how + n * sizeof *b);
+    HANDLE file = CreateFileW(a, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    bool moved = false;
+    if (how && n && file != INVALID_HANDLE_VALUE) {
+        *(DWORD*)how = 3; // the new name is taken away from the old file at once
+        how->FileNameLength = GetFullPathNameW(b, n, how->FileName, 0) * sizeof *b;
+        moved = SetFileInformationByHandle(file, 22 /* FileRenameInfoEx */, how, (DWORD)(sizeof *how + n * sizeof *b));
+    }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (!moved) moved = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+    DWORD e = GetLastError();
+    free(how);
+    free(a);
+    free(b);
+    SetLastError(e);
+    return moved ? 0 : ae_w32_fail();
+}
+
+static ssize_t ae_w32_read(int fd, void* to, size_t n) {
+    return _read(fd, to, n > (1u << 30) ? 1u << 30 : (unsigned)n);
+}
+
+static ssize_t ae_w32_write(int fd, const void* from, size_t n) {
+    if (n > (1u << 30)) n = 1u << 30;
+    DWORD mode;
+    HANDLE to = (HANDLE)_get_osfhandle(fd);
+    if ((fd != 1 && fd != 2) || !n || !GetConsoleMode(to, &mode)) return _write(fd, from, (unsigned)n);
+    // A window shows UTF-16. A character that would be cut waits for the next time.
+    wchar_t wide[4096];
+    size_t k = n > 4096 ? 4096 : n;
+    while (k < n && k > 1 && ((unsigned char)((const char*)from)[k] & 0xC0) == 0x80) k--;
+    int m = MultiByteToWideChar(CP_UTF8, 0, from, (int)k, wide, 4096);
+    DWORD done;
+    if (m > 0 && WriteConsoleW(to, wide, (DWORD)m, &done, 0)) return (ssize_t)k;
+    errno = EIO;
+    return -1;
+}
+
+// The value of a variable, until the next call
+static char* ae_w32_getenv(const char* name) {
+    static char* last;
+    wchar_t* wide = ae_w32_wide(name);
+    const wchar_t* value = wide ? _wgetenv(wide) : 0;
+    free(wide);
+    free(last);
+    last = value ? ae_w32_narrow(value) : 0;
+    return last;
+}
+
+static char* ae_w32_strndup(const char* s, size_t n) {
+    char* copy = malloc(n + 1);
+    if (!copy) return 0;
+    memcpy(copy, s, n);
+    copy[n] = 0;
+    return copy;
+}
+
+static void* ae_w32_memmem(const void* all, size_t n, const void* part, size_t m) {
+    if (!m) return (void*)all;
+    for (const char* p = all; n >= m; p++, n--) {
+        const char* first = memchr(p, *(const char*)part, n - m + 1);
+        if (!first) return 0;
+        n -= (size_t)(first - p);
+        p = first;
+        if (!memcmp(p, part, m)) return (void*)p;
+    }
+    return 0;
+}
+
+// Time that only goes forward
+static int ae_w32_clock(struct timespec* out) {
+    static LARGE_INTEGER rate;
+    LARGE_INTEGER now;
+    if (!rate.QuadPart) QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    out->tv_sec = now.QuadPart / rate.QuadPart;
+    out->tv_nsec = (long)(now.QuadPart % rate.QuadPart * 1000000000 / rate.QuadPart);
+    return 0;
+}
+
+// The usual way to wait there is 16 milliseconds late.
+static int ae_w32_sleep(const struct timespec* t) {
+    static HANDLE timer;
+    if (!timer) timer = CreateWaitableTimerExW(0, 0, 2 /* high resolution */, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due = {.QuadPart = -((int64_t)t->tv_sec * 10000000 + t->tv_nsec / 100 + 1)};
+    if (timer && SetWaitableTimer(timer, &due, 0, 0, 0, false)) WaitForSingleObject(timer, INFINITE);
+    else Sleep((DWORD)(t->tv_sec * 1000 + t->tv_nsec / 1000000 + 1));
+    return 0;
+}
+
+// A socket isn't a file there, so its number gets a mark. `close` looks for it.
+#define AE_W32_SOCKET 0x40000000
+#define AE_W32_S(fd) ((SOCKET)((fd) & ~AE_W32_SOCKET))
+
+static void ae_w32_net(void) {
+    static bool started;
+    WSADATA data;
+    if (!started) WSAStartup(MAKEWORD(2, 2), &data);
+    started = true;
+}
+
+// The mistakes that `net.Error` tells apart, and those that the rest looks for
+static int ae_w32_net_errno(int e) {
+    switch (e) {
+        case WSAEWOULDBLOCK: return EWOULDBLOCK;
+        case WSAEINTR: return EINTR;
+        case WSAECONNREFUSED: return ECONNREFUSED;
+        case WSAECONNRESET: return ECONNRESET;
+        case WSAETIMEDOUT: return ETIMEDOUT;
+        case WSAENOTCONN: return ENOTCONN;
+        case WSAECONNABORTED: return ECONNABORTED;
+        default: return e;
+    }
+}
+
+static int ae_w32_net_fail(void) {
+    errno = ae_w32_net_errno(WSAGetLastError());
+    return -1;
+}
+
+// Those that wait for a socket. Linux keeps this list itself.
+typedef union { void* ptr; } epoll_data_t;
+struct epoll_event { uint32_t events; epoll_data_t data; };
+#define EPOLLIN 1u
+#define EPOLLOUT 4u
+#define EPOLLONESHOT (1u << 30)
+#define EPOLL_CLOEXEC 0
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+typedef struct { int fd; uint32_t events; void* who; } ae_w32_waiting;
+static struct { ae_w32_waiting* items; WSAPOLLFD* asked; size_t len, cap; } ae_w32_waits;
+
+static int epoll_create1(int flags) {
+    (void)flags;
+    ae_w32_net();
+    return 0;
+}
+
+static int epoll_ctl(int list, int what, int fd, struct epoll_event* e) {
+    (void)list;
+    size_t i = 0;
+    while (i < ae_w32_waits.len && ae_w32_waits.items[i].fd != fd) i++;
+    bool found = i < ae_w32_waits.len;
+    if (what == EPOLL_CTL_DEL) {
+        if (found) ae_w32_waits.items[i] = ae_w32_waits.items[--ae_w32_waits.len];
+        return 0;
+    }
+    if (found != (what == EPOLL_CTL_MOD)) {
+        errno = found ? EEXIST : ENOENT;
+        return -1;
+    }
+    int type, size = sizeof type;
+    if (!found && (!(fd & AE_W32_SOCKET) || getsockopt(AE_W32_S(fd), SOL_SOCKET, SO_TYPE, (char*)&type, &size))) {
+        errno = EPERM; // only sockets can be waited for
+        return -1;
+    }
+    if (!found && ae_w32_waits.len == ae_w32_waits.cap) {
+        size_t cap = ae_w32_waits.cap ? ae_w32_waits.cap * 2 : 64;
+        ae_w32_waiting* items = realloc(ae_w32_waits.items, cap * sizeof *items);
+        WSAPOLLFD* asked = items ? realloc(ae_w32_waits.asked, cap * sizeof *asked) : 0;
+        if (items) ae_w32_waits.items = items;
+        if (!asked) {
+            errno = ENOMEM;
+            return -1;
+        }
+        ae_w32_waits.asked = asked;
+        ae_w32_waits.cap = cap;
+    }
+    if (!found) ae_w32_waits.len++;
+    ae_w32_waits.items[i] = (ae_w32_waiting){fd, e->events, e->data.ptr};
+    return 0;
+}
+
+// Each one is told once, and then has to ask again.
+static int epoll_wait(int list, struct epoll_event* out, int most, int milliseconds) {
+    (void)list;
+    WSAPOLLFD* asked = ae_w32_waits.asked;
+    ULONG n = 0;
+    for (size_t i = 0; i < ae_w32_waits.len; i++) {
+        ae_w32_waiting* w = &ae_w32_waits.items[i];
+        if (!(w->events & (EPOLLIN | EPOLLOUT))) continue;
+        // Those that wait are at the front, in the same order as the questions.
+        ae_w32_waiting other = ae_w32_waits.items[n];
+        ae_w32_waits.items[n] = *w;
+        *w = other;
+        w = &ae_w32_waits.items[n];
+        asked[n++] = (WSAPOLLFD){AE_W32_S(w->fd), (w->events & EPOLLIN ? POLLRDNORM : 0) | (w->events & EPOLLOUT ? POLLWRNORM : 0), 0};
+    }
+    if (!n) {
+        Sleep(milliseconds < 0 ? INFINITE : (DWORD)milliseconds);
+        return 0;
+    }
+    if (WSAPoll(asked, n, milliseconds) <= 0) return 0;
+    int ready = 0;
+    for (ULONG i = 0; i < n && ready < most; i++) {
+        if (!asked[i].revents) continue;
+        ae_w32_waits.items[i].events = EPOLLONESHOT;
+        out[ready++].data.ptr = ae_w32_waits.items[i].who;
+    }
+    return ready;
+}
+
+// Only asks: nothing waits for a file here.
+static int ae_w32_poll(struct pollfd* files, unsigned long n, int milliseconds) {
+    (void)milliseconds;
+    int ready = 0;
+    for (unsigned long i = 0; i < n; i++) {
+        int fd = (int)files[i].fd;
+        WSAPOLLFD one = {AE_W32_S(fd), POLLRDNORM, 0};
+        if (fd & AE_W32_SOCKET && WSAPoll(&one, 1, 0) > 0 && !(one.revents & POLLNVAL)) ready++;
+    }
+    return ready;
+}
+
+// A socket that never blocks, and that programs started from here don't get
+static int ae_w32_socket(int family, int type, int protocol) {
+    ae_w32_net();
+    SOCKET s = WSASocketW(family, type, protocol, 0, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    u_long on = 1;
+    if (s == INVALID_SOCKET) return ae_w32_net_fail();
+    ioctlsocket(s, FIONBIO, &on);
+    return (int)s | AE_W32_SOCKET;
+}
+
+static int ae_w32_accept4(int fd, struct sockaddr* from, int* size, int flags) {
+    (void)flags;
+    SOCKET s = accept(AE_W32_S(fd), from, size);
+    u_long on = 1;
+    if (s == INVALID_SOCKET) return ae_w32_net_fail();
+    ioctlsocket(s, FIONBIO, &on);
+    return (int)s | AE_W32_SOCKET;
+}
+
+static int ae_w32_connect(int fd, const struct sockaddr* to, int size) {
+    if (!connect(AE_W32_S(fd), to, size)) return 0;
+    if (WSAGetLastError() != WSAEWOULDBLOCK) return ae_w32_net_fail();
+    errno = EINPROGRESS;
+    return -1;
+}
+
+static int ae_w32_bind(int fd, const struct sockaddr* to, int size) {
+    return bind(AE_W32_S(fd), to, size) ? ae_w32_net_fail() : 0;
+}
+
+static int ae_w32_listen(int fd, int waiting) {
+    return listen(AE_W32_S(fd), waiting) ? ae_w32_net_fail() : 0;
+}
+
+static int ae_w32_shutdown(int fd, int how) {
+    return shutdown(AE_W32_S(fd), how) ? ae_w32_net_fail() : 0;
+}
+
+static ssize_t ae_w32_recv(int fd, void* to, size_t n, int flags) {
+    int k = recv(AE_W32_S(fd), to, n > (1u << 30) ? 1 << 30 : (int)n, flags);
+    return k < 0 ? ae_w32_net_fail() : k;
+}
+
+static ssize_t ae_w32_send(int fd, const void* from, size_t n, int flags) {
+    int k = send(AE_W32_S(fd), from, n > (1u << 30) ? 1 << 30 : (int)n, flags);
+    return k < 0 ? ae_w32_net_fail() : k;
+}
+
+struct ae_w32_iovec { void* iov_base; size_t iov_len; };
+struct ae_w32_msghdr { struct ae_w32_iovec* msg_iov; size_t msg_iovlen; };
+
+static ssize_t ae_w32_sendmsg(int fd, const struct ae_w32_msghdr* m, int flags) {
+    WSABUF parts[16];
+    DWORD k = m->msg_iovlen < 16 ? (DWORD)m->msg_iovlen : 16, sent;
+    for (DWORD i = 0; i < k; i++) {
+        size_t n = m->msg_iov[i].iov_len;
+        parts[i] = (WSABUF){n > (1u << 30) ? 1u << 30 : (ULONG)n, m->msg_iov[i].iov_base};
+    }
+    return WSASend(AE_W32_S(fd), parts, k, &sent, (DWORD)flags, 0, 0) ? ae_w32_net_fail() : (ssize_t)sent;
+}
+
+// There a new program can always listen where an old one has just stopped,
+// and `SO_REUSEADDR` lets several listen at once, as `SO_REUSEPORT` does here.
+#define SO_REUSEPORT 0x7f01
+
+static int ae_w32_setsockopt(int fd, int level, int name, const void* value, int size) {
+    if (level == SOL_SOCKET && name == SO_REUSEADDR) return 0;
+    if (level == SOL_SOCKET && name == SO_REUSEPORT) name = SO_REUSEADDR;
+    return setsockopt(AE_W32_S(fd), level, name, value, size) ? ae_w32_net_fail() : 0;
+}
+
+static int ae_w32_getsockopt(int fd, int level, int name, void* value, int* size) {
+    if (getsockopt(AE_W32_S(fd), level, name, value, size)) return ae_w32_net_fail();
+    if (level == SOL_SOCKET && name == SO_ERROR) *(int*)value = ae_w32_net_errno(*(int*)value);
+    return 0;
+}
+
+static int ae_w32_close(int fd) {
+    if (fd < 0 || !(fd & AE_W32_SOCKET)) return _close(fd);
+    epoll_ctl(0, EPOLL_CTL_DEL, fd, 0);
+    return closesocket(AE_W32_S(fd)) ? ae_w32_net_fail() : 0;
+}
+
+// `mmap` for memory that no file stands behind, which is all that is asked for
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define MAP_SHARED 1
+#define MAP_PRIVATE 2
+#define MAP_FIXED 16
+#define MAP_ANONYMOUS 32
+#define MAP_NORESERVE 16384
+#define MAP_FAILED ((void*)-1)
+
+// Memory counts there when it is taken, not when it is used. So memory that
+// is mostly unused is only set aside, and its pages are taken one by one.
+#define AE_TAKE(p, n) VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE)
+
+static void* ae_w32_mmap(void* at, size_t n, int protection, int flags, int fd, int64_t from) {
+    (void)fd, (void)from;
+    static const DWORD how[] = {PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_READWRITE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE};
+    DWORD taken = flags & MAP_NORESERVE ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT;
+    void* p = flags & MAP_ANONYMOUS ? VirtualAlloc(at, n, taken, how[protection & 7]) : 0;
+    errno = flags & MAP_ANONYMOUS ? ENOMEM : ENOSYS;
+    return p ? p : MAP_FAILED;
+}
+
+static int ae_w32_munmap(void* p, size_t n) {
+    (void)n;
+    errno = EINVAL;
+    return VirtualFree(p, 0, MEM_RELEASE) ? 0 : -1;
+}
+
+// A fiber: a stack that Windows makes, and switches to when it is asked.
+typedef void* ucontext_t;
+
+static void swapcontext(ucontext_t* from, ucontext_t* to) {
+    (void)from; // Windows keeps the place of the one that leaves
+    SwitchToFiber(*to);
+}
+
+static void setcontext(ucontext_t* to) { SwitchToFiber(*to); }
+
+#define O_CLOEXEC 0
+#define MSG_NOSIGNAL 0
+#define SOCK_NONBLOCK 0
+#define SOCK_CLOEXEC 0
+#define iovec ae_w32_iovec
+#define msghdr ae_w32_msghdr
+#define open(path, ...) ae_w32_open(path, __VA_ARGS__)
+#define stat(path, info) ae_w32_stat(path, info)
+#define unlink(path) ae_w32_unlink(path)
+#define rename(from, to) ae_w32_rename(from, to)
+#define read(fd, to, n) ae_w32_read(fd, to, n)
+#define write(fd, from, n) ae_w32_write(fd, from, n)
+#define close(fd) ae_w32_close(fd)
+#define getenv(name) ae_w32_getenv(name)
+#define strndup(s, n) ae_w32_strndup(s, n)
+#define memmem(all, n, part, m) ae_w32_memmem(all, n, part, m)
+#define mmap(at, n, protection, flags, fd, from) ae_w32_mmap(at, n, protection, flags, fd, from)
+#define munmap(p, n) ae_w32_munmap(p, n)
+#define clock_gettime(clock, out) ae_w32_clock(out)
+#define nanosleep(t, left) ae_w32_sleep(t)
+#define poll(files, n, milliseconds) ae_w32_poll(files, n, milliseconds)
+#define socket(family, type, protocol) ae_w32_socket(family, type, protocol)
+#define accept4(fd, from, size, flags) ae_w32_accept4(fd, from, size, flags)
+#define connect(fd, to, size) ae_w32_connect(fd, to, size)
+#define bind(fd, to, size) ae_w32_bind(fd, to, size)
+#define listen(fd, waiting) ae_w32_listen(fd, waiting)
+#define shutdown(fd, how) ae_w32_shutdown(fd, how)
+#define recv(fd, to, n, flags) ae_w32_recv(fd, to, n, flags)
+#define send(fd, from, n, flags) ae_w32_send(fd, from, n, flags)
+#define sendmsg(fd, m, flags) ae_w32_sendmsg(fd, m, flags)
+#define setsockopt(fd, level, name, value, size) ae_w32_setsockopt(fd, level, name, value, size)
+#define getsockopt(fd, level, name, value, size) ae_w32_getsockopt(fd, level, name, value, size)
+#define inet_pton(family, text, out) (ae_w32_net(), inet_pton(family, text, out))
+#endif
 
 #define AE_COLD __attribute__((cold, noinline))
 #define AE_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -83,6 +554,9 @@ AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(cons
 #define AE_SMALL 512
 #define AE_PAGE ((size_t)1 << 16)
 #define AE_PAGES ((size_t)1 << 20)
+#ifndef AE_TAKE
+#define AE_TAKE(p, n) true // Linux takes memory when it is used
+#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 #define AE_ONLY_MALLOC
@@ -105,7 +579,7 @@ __attribute__((noinline, malloc)) static void* ae_alloc_more(size_t n) {
             char* m = mmap(0, AE_PAGE * AE_PAGES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             ae_small = m == MAP_FAILED ? (char*)1 : m;
         }
-        if (ae_small != (char*)1 && ae_small_used < AE_PAGE * AE_PAGES) {
+        if (ae_small != (char*)1 && ae_small_used < AE_PAGE * AE_PAGES && AE_TAKE(ae_small + ae_small_used, AE_PAGE)) {
             size_t c = (n + 15) / 16 + !n, size = c * 16;
             char* page = ae_small + ae_small_used;
             ae_page_size[ae_small_used / AE_PAGE] = (uint8_t)c;
@@ -289,12 +763,12 @@ static inline int ae_order(ae_slice a, ae_slice b) {
 // ---- Positions ------------------------------------------------------------
 
 AE_COLD __attribute__((noreturn)) static void ae_bad_index(int64_t i, size_t len, const char* at) {
-    ae_trap(at, "index %ld is out of bounds: the length is %zu", (long)i, len);
+    ae_trap(at, "index %lld is out of bounds: the length is %zu", (long long)i, len);
 }
 
 static inline size_t ae_at(uint64_t i, size_t len, const char* at) {
     if (AE_UNLIKELY(i >= len)) {
-        if ((int64_t)i < 0) ae_trap(at, "index %lu is out of bounds: the length is %zu", (unsigned long)i, len);
+        if ((int64_t)i < 0) ae_trap(at, "index %llu is out of bounds: the length is %zu", (unsigned long long)i, len);
         ae_bad_index((int64_t)i, len, at);
     }
     return i;
@@ -313,8 +787,8 @@ static inline size_t ae_at_signed(int64_t i, size_t len, const char* at) {
 // Elements from `from` up to `to`, which are positions that are checked here.
 static inline ae_slice ae_cut(ae_slice s, i128 from, i128 to, size_t size, const char* at) {
     if (AE_UNLIKELY(from < 0 || to > (i128)s.len))
-        ae_trap(at, "position %ld is out of bounds: the length is %zu", (long)(from < 0 ? from : to), s.len);
-    if (AE_UNLIKELY(from > to)) ae_trap(at, "the range starts at %ld but ends at %ld", (long)from, (long)to);
+        ae_trap(at, "position %lld is out of bounds: the length is %zu", (long long)(from < 0 ? from : to), s.len);
+    if (AE_UNLIKELY(from > to)) ae_trap(at, "the range starts at %lld but ends at %lld", (long long)from, (long long)to);
     return (ae_slice){(char*)s.ptr + (size_t)from * size, (size_t)(to - from)};
 }
 
@@ -1380,6 +1854,29 @@ static ae_task* ae_choose(void) {
 
 static void ae_task_main(void);
 
+#ifdef _WIN32
+static void CALLBACK ae_w32_task(void* nothing) {
+    (void)nothing;
+    ULONG room = 1 << 16; // for the message that the stack is full
+    SetThreadStackGuarantee(&room);
+    ae_task_main();
+}
+
+// A fiber that has finished can't start again, so each task gets a new one.
+static ae_stack* ae_new_stack(void) {
+    ae_stack* s = ae_spare_stacks;
+    if (s) {
+        ae_spare_stacks = s->next;
+        DeleteFiber(s->context);
+    } else {
+        s = ae_zeroed(sizeof *s);
+    }
+    // Only the memory that is used counts.
+    s->context = CreateFiberEx(0, AE_TASK_STACK, FIBER_FLAG_FLOAT_SWITCH, ae_w32_task, 0);
+    if (!s->context) ae_trap("memory", "there is no memory for one more task");
+    return s;
+}
+#else
 static ae_stack* ae_new_stack(void) {
     ae_stack* s = ae_spare_stacks;
     if (s) {
@@ -1398,6 +1895,7 @@ static ae_stack* ae_new_stack(void) {
     makecontext(&s->context, ae_task_main, 0);
     return s;
 }
+#endif
 
 // A finished task is still on its stack until the next one runs.
 static void ae_arrive(void) {
@@ -1833,6 +2331,49 @@ static bool ae_sleep(int64_t n, const char* at) {
     return true;
 }
 
+#ifdef _WIN32
+static LONG CALLBACK ae_on_fault(EXCEPTION_POINTERS* info) {
+    DWORD what = info->ExceptionRecord->ExceptionCode;
+    bool full = what == EXCEPTION_STACK_OVERFLOW;
+    if (!full && what != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    const char* message = full ? "stopped: the stack is full: the calls are nested too deeply\n"
+                               : "internal error: this program used memory that it must not use\n";
+    ae_flush();
+    ae_write_all(2, message, strlen(message));
+    _exit(full ? 101 : 102);
+}
+
+static void CALLBACK ae_w32_program(void* program) {
+    ULONG room = 1 << 16; // for the message that the stack is full
+    SetThreadStackGuarantee(&room);
+    ((void (*)(void))program)();
+    SwitchToFiber(ae_main_context);
+}
+
+static int ae_start(int argc, char** argv, void (*program)(void)) {
+    // What the program was started with is UTF-16 there.
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    argv = calloc((size_t)(wide ? argc : 0) + 1, sizeof *argv);
+    if (!wide || !argv) ae_trap("start", "there is no memory for the arguments");
+    for (int i = 0; i < argc; i++) argv[i] = ae_w32_narrow(wide[i]);
+    ae_argc = argc;
+    ae_argv = argv;
+    // Or every `\n` would become `\r\n`.
+    for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
+    ae_out.lines = isatty(1);
+    atexit(ae_flush); // a C function may end the program
+    clock_gettime(CLOCK_MONOTONIC, &ae_started);
+    AddVectoredExceptionHandler(1, ae_on_fault);
+    // A large stack of its own, which only takes the memory that it uses
+    ae_main_context = ConvertThreadToFiber(0);
+    ae_first_stack.context = CreateFiberEx(0, ae_stack_size, FIBER_FLAG_FLOAT_SWITCH, ae_w32_program, (void*)program);
+    if (!ae_main_context || !ae_first_stack.context) ae_trap("start", "there is no memory for the stack");
+    ae_first_task.stack = &ae_first_stack;
+    SwitchToFiber(ae_first_stack.context);
+    ae_flush();
+    return ae_status;
+}
+#else
 static void ae_on_fault(int signal, siginfo_t* info, void* context) {
     (void)context;
     char* at = info->si_addr;
@@ -1875,3 +2416,4 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_flush();
     return ae_status;
 }
+#endif

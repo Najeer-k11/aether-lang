@@ -154,12 +154,14 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     // `.` gets its name from the directory that it stands for.
-    let program = dir.join(module_name(&path.canonicalize().unwrap_or_else(|_| path.into())));
+    let mut program = dir.join(module_name(&path.canonicalize().unwrap_or_else(|_| path.into())));
+    if cfg!(windows) {
+        program.set_extension("exe");
+    }
     let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()]);
     if program.exists() {
-        use std::os::unix::process::ExitStatusExt;
         status = match std::process::Command::new(&program).args(args).status() {
-            Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)) as u8),
+            Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + signal(&s)) as u8),
             Err(e) => {
                 eprintln!("error: {}: {e}", program.display());
                 ExitCode::from(2)
@@ -169,6 +171,19 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir(&dir);
     status
+}
+
+/// The signal that stopped a program, which then has no status of its own.
+#[cfg(unix)]
+fn signal(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().unwrap_or(0)
+}
+
+/// Only Unix has signals; elsewhere every program ends with a status.
+#[cfg(not(unix))]
+fn signal(_: &std::process::ExitStatus) -> i32 {
+    0
 }
 
 fn build(args: &[String]) -> ExitCode {
@@ -209,7 +224,11 @@ fn build(args: &[String]) -> ExitCode {
     };
     // `src/hello.ae` becomes `hello` in the current directory.
     let name = path.canonicalize().ok().and_then(|p| p.file_stem().map(PathBuf::from)).unwrap_or("program".into());
-    let to = to.unwrap_or_else(|| if emit { name.with_extension("c") } else { name });
+    let mut to = to.unwrap_or_else(|| if emit { name.with_extension("c") } else { name });
+    // Windows only starts a program if its name ends like this.
+    if cfg!(windows) && !emit && to.extension().is_none() {
+        to.set_extension("exe");
+    }
     let done = if emit { std::fs::write(&to, &code.code).map_err(|e| e.to_string()) } else { compile(&code, &to) };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -236,6 +255,8 @@ fn compile(native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> 
         let _ = child.stdin.take().map(|mut pipe| pipe.write_all(native.code.as_bytes()));
         let status = child.wait().map_err(|e| format!("{c}: {e}"))?;
         let why = match native.libraries.is_empty() {
+            // The clang of Visual Studio is found first there, but can't do it.
+            true if cfg!(windows) => "it has to be gcc or clang of MinGW-w64: set CC to one of them".to_string(),
             true => "this is a mistake in aetherc".to_string(),
             false => format!("check that these libraries are installed: {}", native.libraries.join(", ")),
         };

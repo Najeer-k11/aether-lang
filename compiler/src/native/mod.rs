@@ -52,7 +52,9 @@ pub struct Compiled {
 impl Compiled {
     /// What the C compiler needs to know about the libraries
     pub fn links(&self) -> impl Iterator<Item = String> {
-        self.libraries.iter().map(|l| format!("-l{l}"))
+        // On Windows, sockets are in a library of their own.
+        let system = cfg!(windows).then(|| "-lws2_32".to_string());
+        self.libraries.iter().map(|l| format!("-l{l}")).chain(system)
     }
 }
 

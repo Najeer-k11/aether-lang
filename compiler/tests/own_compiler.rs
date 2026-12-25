@@ -35,6 +35,10 @@ fn below(dir: &str) -> Vec<PathBuf> {
 
 /// Builds the compiler, if there is a C compiler.
 fn built(place: &Path) -> Option<PathBuf> {
+    // To start the C compiler, it asks Linux for more than the library does.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let files = below("../aetherc/src");
     let name = |p: &PathBuf| format!("aetherc.{}", p.file_stem().unwrap().to_string_lossy());
     let texts: Vec<(String, String)> = files.iter().map(|p| (name(p), fs::read_to_string(p).unwrap())).collect();
@@ -321,7 +325,7 @@ fn reads_like_the_other_one() {
     let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("own-{}", std::process::id()));
     fs::create_dir_all(&place).unwrap();
     let Some(own) = built(&place) else {
-        eprintln!("skipped: there is no clang");
+        eprintln!("skipped: this needs clang, and Linux");
         return fs::remove_dir_all(place).unwrap();
     };
     let files: Vec<PathBuf> =
