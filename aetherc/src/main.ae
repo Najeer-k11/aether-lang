@@ -78,9 +78,8 @@ more_stack() { trust "it only raises a limit" { more_room_for_the_c_compiler() }
 // Builds a program in a place of its own, runs it, and ends with its status.
 run(words: [String]) {
     let path = words[0].as_str()
-    let place = env.get("TMPDIR") else (env.get("TEMP") else "/tmp")
     let number = trust "it only asks for a number" { number_of_this_program() }
-    let program: String = "{place}/aether-run-{number}-{program_name(path)}{library.suffix()}"
+    let program: String = "{library.temporary()}/aether-run-{number}-{program_name(path)}{library.suffix()}"
     var how = Vec[String].new()
     for w in [path, "-o", program.as_str()] { how.push(String.from(w)) }
     build(how)

@@ -60,6 +60,12 @@ parent(path: str): str from path {
     path[0..<end]
 }
 
+// A directory for files that are only needed for a moment
+export temporary(): String {
+    let named = if windows() { env.get("TEMP") } else { env.get("TMPDIR") }
+    String.from(named else "/tmp")
+}
+
 // A path from the root on, without `.` and `..`, or nothing if it isn't there
 export whole(path: str): String? {
     var b = [0u8; 4096]

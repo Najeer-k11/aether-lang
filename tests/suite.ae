@@ -1,0 +1,225 @@
+// Tests a compiler with nothing but itself and a C compiler. From the
+// directory of the repository:
+//
+//     aetherc run tests/suite.ae bin/aetherc            # all of it
+//     aetherc run tests/suite.ae bin/aetherc channels   # cases with this in their name
+//
+// It builds and runs the cases of `compiler/tests/run`, and compares what they
+// print with their `//>` lines; it checks that the programs of
+// `compiler/tests/programs/*rejected.ae` are refused with the messages that
+// stand below them; it checks and builds the examples; and it lets the
+// compiler build itself, to see that the result writes the same C code.
+import core.ptr
+import std.{env, fs, io}
+
+// `runtime.h` has all but the first two, for Linux and for Windows.
+extern "c" {
+    own_text(text: str): *var u8 = "strdup"
+    free_text(text: *var u8) = "free"
+    start_program(program: str, words: [*var u8], output: str, errors: str): i32 = "ae_sys_start_to"
+    suffix_of_programs(): *u8 = "ae_sys_suffix"
+    number_of_this_program(): i32 = "ae_sys_id"
+    make_folder(path: str): i32 = "ae_sys_make_folder"
+    remove_folder(path: str): i32 = "ae_sys_remove_folder"
+}
+
+const RunFiles: [str; 5] = ["language", "traps", "tasks", "programs", "files"]
+const RejectedFiles: [str; 2] = ["rejected", "ownership_rejected"]
+// These have no `main`, need a window, or wait for someone on the network.
+const NotRun: [str; 7] = ["11_async_net", "13_systems", "14_http_server", "16_window", "17_shapes", "18_counter", "19_chat"]
+const Stopped: i32 = 101
+
+type Suite {
+    compiler: String
+    place: String       // where files are written
+    suffix: String      // of programs: `.exe` on Windows
+    only: String        // a part of the names of the cases to run, or nothing
+    passed: usize
+    wrong: Vec[String]
+}
+
+// What a program printed, what it said about errors, and its status
+type Ended { output: String, errors: String, status: i32 }
+
+Suite has {
+    // Starts a program and waits for its end.
+    start(self, program: str, arguments: [str]): Ended {
+        let (output, errors): (String, String) = ("{self.place}/output.txt", "{self.place}/errors.txt")
+        var list = Vec[*var u8].new()
+        let status = trust "the list ends with a null, and all of it lives until the C function returns" {
+            list.push(own_text(program))
+            for a in arguments { list.push(own_text(a)) }
+            list.push(null)
+            let status = start_program(program, list, output, errors)
+            for t in list { free_text(t) }
+            status
+        }
+        Ended(text_of(output), text_of(errors), status)
+    }
+
+    wanted(self, name: str): bool = self.only.is_empty() or name.contains(self.only.as_str())
+
+    pass(edit self) { self.passed += 1 }
+
+    fail(edit self, name: str, why: str) {
+        print("FAILED {name}")
+        self.wrong.push("==== {name}\n{why}")
+    }
+
+    // A program that has to print its `//>` lines. `//! text` is a part of the
+    // message that stops it, and `//? n` is its status.
+    runs(edit self, name: str, src: str) {
+        var wanted = String.new()
+        var (stop, status) = (String.new(), 0)
+        for line in src.lines() {
+            if line.strip_prefix("//>") is Some(text) {
+                wanted.push_str(text.strip_prefix(" ") else text)
+                wanted.push('\n')
+            } else if line.strip_prefix("//! ") is Some(text) { stop = String.from(text) } else if line.strip_prefix("//? ") is Some(n) {
+                status = parse[i32](n.trim()) else 0
+            }
+        }
+        let (source, program, scratch): (String, String, String) =
+            ("{self.place}/test.ae", "{self.place}/test{self.suffix}", "{self.place}/scratch.txt")
+        fs.write(source, src.bytes()) catch { e -> return self.fail(name, "{source}: {e}") }
+        let built = self.start(self.compiler, ["build", source.as_str(), "-o", program.as_str()])
+        if built.status != 0 { return self.fail(name, "it wasn't built: status {built.status}\n{built.errors}") }
+        let ran = self.start(program, [scratch.as_str()])
+        fs.remove(program) catch { _ -> {} }
+        fs.remove(scratch) catch { _ -> {} }
+        let right = if stop.is_empty() { ran.status == status } else {
+            ran.status == Stopped and ran.errors.contains("stopped: ") and ran.errors.contains(stop.as_str())
+        }
+        if right and ran.output == wanted { return self.pass() }
+        var why: String = "status {ran.status}\n"
+        let (got, want): (Vec[str], Vec[str]) = (ran.output.lines().collect(), wanted.lines().collect())
+        for i in 0..<got.len.max(want.len) {
+            let (g, w) = (got.get(i) else "<nothing>", want.get(i) else "<nothing>")
+            if g != w { why.write_fmt("output line {i + 1}\n  got    {g}\n  wanted {w}\n") }
+        }
+        why.push_str(ran.errors)
+        self.fail(name, why)
+    }
+
+    // A program that has to be refused, with the `// error` lines below it.
+    refused(edit self, name: str, body: str) {
+        var (src, expected) = (String.new(), Vec[String].new())
+        for line in body.lines() {
+            if line.starts_with("// error ") { expected.push(String.from(line)) } else {
+                src.push_str(line)
+                src.push('\n')
+            }
+        }
+        let text: String = "{src.trim_end()}\n"
+        let source: String = "{self.place}/{name}.ae"
+        fs.write(source, text.bytes()) catch { e -> return self.fail(name, "{source}: {e}") }
+        let checked = self.start(self.compiler, ["check", "--lines", source.as_str()])
+        fs.remove(source) catch { _ -> {} }
+        var found = Vec[String].new()
+        for line in checked.output.lines() {
+            let parts: Vec[str] = line.split('\t').collect()
+            if parts.len < 8 or parts[0] != "error" { continue }
+            let help: String = if parts[7].is_empty() { String.new() } else { " [{parts[7]}]" }
+            found.push("// error {parts[2]}: {parts[6]}{help}")
+        }
+        if found == expected and checked.status == 1 { return self.pass() }
+        var why: String = "status {checked.status}\n"
+        for e in expected { why.write_fmt("  expected {e}\n") }
+        for f in found { why.write_fmt("  found    {f}\n") }
+        why.push_str(checked.errors)
+        self.fail(name, why)
+    }
+
+    // An example has to be accepted and built, and to run if it can.
+    example(edit self, name: str) {
+        let source: String = "examples/{name}.ae"
+        let checked = self.start(self.compiler, ["check", source.as_str()])
+        if checked.status != 0 { return self.fail(name, "it was refused:\n{checked.errors}") }
+        if name == "13_systems" { return self.pass() }
+        let program: String = "{self.place}/example{self.suffix}"
+        let built = self.start(self.compiler, ["build", source.as_str(), "-o", program.as_str()])
+        // Windows need libraries that may not be installed.
+        if built.status != 0 and built.errors.contains("check that these libraries are installed") {
+            print("skipped {name}: its libraries aren't installed")
+            return
+        }
+        if built.status != 0 { return self.fail(name, "it wasn't built: status {built.status}\n{built.errors}") }
+        // `09_files` counts the words of a file: its own source will do.
+        let ran = if NotRun.contains(name) { Ended(String.new(), String.new(), 0) } else { self.start(program, [source.as_str()]) }
+        fs.remove(program) catch { _ -> {} }
+        if ran.status == 0 { self.pass() } else { self.fail(name, "status {ran.status}\n{ran.errors}") }
+    }
+
+    // The compiler builds itself, and the result writes the same C code for
+    // itself as the one that built it.
+    itself(edit self) {
+        // The new compiler stands next to the old one, to find the same library.
+        var folder = 0usize
+        for (i, b) in self.compiler.bytes().enumerate() { if b == b'/' or b == b'\\' { folder = i + 1 } }
+        let (program, first, second): (String, String, String) =
+            ("{self.compiler[0..<folder]}aetherc-itself{self.suffix}", "{self.place}/first.c", "{self.place}/second.c")
+        let built = self.start(self.compiler, ["build", "aetherc", "-o", program.as_str()])
+        if built.status != 0 { return self.fail("itself", "it wasn't built: status {built.status}\n{built.errors}") }
+        let one = self.start(self.compiler, ["build", "aetherc", "--emit-c", "-o", first.as_str()])
+        let two = self.start(program, ["build", "aetherc", "--emit-c", "-o", second.as_str()])
+        let same = one.status == 0 and two.status == 0 and text_of(first) == text_of(second) and not text_of(first).is_empty()
+        for file in [program, first, second] { fs.remove(file) catch { _ -> {} } }
+        if same { self.pass() } else { self.fail("itself", "the C code isn't the same\n{one.errors}{two.errors}") }
+    }
+}
+
+// A file that may not be there, or may have bytes that aren't text
+text_of(path: str): String = String.from_utf8_lossy(fs.read(path) catch { _ -> Vec[u8].new() })
+
+// The cases of a file: each starts with `//// ` and its name.
+cases(path: str): Vec[(String, String)] {
+    var found = Vec[(String, String)].new()
+    let text = fs.read_text(path) catch { e -> {
+        print("{path}: {e}")
+        return found
+    } }
+    for case in text.split("//// ").skip(1) {
+        if case.split_once('\n') is Some((name, body)) { found.push((String.from(name.trim()), String.from(body))) }
+    }
+    found
+}
+
+main() {
+    let arguments: Vec[str] = env.args().skip(1).collect()
+    if arguments.is_empty() {
+        print("usage: aetherc run tests/suite.ae <the compiler to test> [a part of the names]")
+        return
+    }
+    let suffix = trust "the text is copied at once" { ptr.text(suffix_of_programs()) }
+    let number = trust "it only asks for a number" { number_of_this_program() }
+    // On Windows, `TMPDIR` may be a path of another shell.
+    let named = if suffix.is_empty() { env.get("TMPDIR") } else { env.get("TEMP") }
+    let place: String = "{named else "/tmp"}/aether-tests-{number}"
+    var s = Suite(String.from(arguments[0]), move place, move suffix, String.from(arguments.get(1) else ""), 0, Vec[String].new())
+    if trust "it only makes a directory" { make_folder(s.place) } != 0 {
+        print("{s.place}: this directory can't be made")
+        return fail_program()
+    }
+    for file in RunFiles {
+        for (name, src) in cases("compiler/tests/run/{file}.ae") {
+            // Other systems give other numbers for the same mistake.
+            if name.ends_with("on Linux") and not s.suffix.is_empty() { continue }
+            if s.wanted(name) { s.runs(name, src) }
+        }
+    }
+    for file in RejectedFiles {
+        for (name, body) in cases("compiler/tests/programs/{file}.ae") { if s.wanted(name) { s.refused(name, body) } }
+    }
+    for name in ["01_hello", "02_variables", "03_functions", "04_types", "05_generics", "06_errors", "07_patterns", "08_ownership",
+        "09_files", "10_threads", "11_async_net", "12_simd", "13_systems", "14_http_server", "15_allocator", "16_window",
+        "17_shapes", "18_counter", "19_chat"] { if s.wanted(name) { s.example(name) } }
+    if s.wanted("itself") { s.itself() }
+    for file in ["output.txt", "errors.txt", "test.ae"] { fs.remove("{s.place}/{file}") catch { _ -> {} } }
+    trust "it only removes an empty directory" { remove_folder(s.place) }
+    for w in s.wrong { print("\n{w}") }
+    print("{s.passed} passed, {s.wrong.len} failed")
+    if not s.wrong.is_empty() { fail_program() }
+}
+
+extern "c" { end_program(status: i32) = "exit" }
+fail_program() { trust "it only ends the program" { end_program(1) } }

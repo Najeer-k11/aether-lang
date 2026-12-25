@@ -2441,7 +2441,16 @@ static char* ae_w32_quoted(char* to, const char* word) {
     return to;
 }
 
-static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given) {
+static HANDLE ae_w32_output(const char* path, DWORD usual) {
+    SECURITY_ATTRIBUTES passed_on = {sizeof passed_on, 0, true};
+    if (!path) return GetStdHandle(usual);
+    wchar_t* wide = ae_w32_wide(path);
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &passed_on, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    free(wide);
+    return file;
+}
+
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given, const char* output, const char* errors) {
     (void)program; // the first word
     size_t room = 1;
     for (char** w = words; *w; w++) room += strlen(*w) * 2 + 3;
@@ -2450,6 +2459,8 @@ static int32_t ae_sys_started(const char* program, char** words, const uint8_t* 
     for (char** w = words; *w; w++) {
         if (w != words) *to++ = ' ';
         to = ae_w32_quoted(to, *w);
+        // Windows only finds a program in a directory if `\` stands between them.
+        for (char* c = line; w == words && c < to; c++) if (*c == '/') *c = '\\';
     }
     *to = 0;
     wchar_t* wide = ae_w32_wide(line);
@@ -2462,12 +2473,14 @@ static int32_t ae_sys_started(const char* program, char** words, const uint8_t* 
     }
     ae_flush();
     STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = from,
-                          .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE), .hStdError = GetStdHandle(STD_ERROR_HANDLE)};
+                          .hStdOutput = ae_w32_output(output, STD_OUTPUT_HANDLE), .hStdError = ae_w32_output(errors, STD_ERROR_HANDLE)};
     PROCESS_INFORMATION child;
     bool started = CreateProcessW(0, wide, 0, 0, true, 0, 0, 0, &start, &child);
     DWORD e = GetLastError();
     free(wide);
     if (given) CloseHandle(from);
+    if (output) CloseHandle(start.hStdOutput);
+    if (errors) CloseHandle(start.hStdError);
     if (!started) {
         if (given) CloseHandle(into);
         return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? -2 : -1;
@@ -2544,6 +2557,20 @@ AE_SYS const char* ae_sys_whole_path(const char* path, char* to) {
 }
 
 AE_SYS void ae_sys_more_stack(void) {} // the C compiler has a fixed stack there
+
+AE_SYS int32_t ae_sys_make_folder(const char* path) {
+    wchar_t* wide = ae_w32_wide(path);
+    bool made = CreateDirectoryW(wide, 0);
+    free(wide);
+    return made ? 0 : -1;
+}
+
+AE_SYS int32_t ae_sys_remove_folder(const char* path) {
+    wchar_t* wide = ae_w32_wide(path);
+    bool gone = RemoveDirectoryW(wide);
+    free(wide);
+    return gone ? 0 : -1;
+}
 AE_SYS const char* ae_sys_suffix(void) { return ".exe"; }
 AE_SYS int32_t ae_sys_id(void) { return (int32_t)GetCurrentProcessId(); }
 #else
@@ -2553,10 +2580,12 @@ AE_SYS int32_t ae_sys_id(void) { return (int32_t)GetCurrentProcessId(); }
 #include <sys/wait.h>
 extern char** environ;
 
-static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given) {
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given, const char* output, const char* errors) {
     posix_spawn_file_actions_t first;
     int file = -1;
     posix_spawn_file_actions_init(&first);
+    if (output) posix_spawn_file_actions_addopen(&first, 1, output, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (errors) posix_spawn_file_actions_addopen(&first, 2, errors, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (given) {
         // A file in memory, so that nothing waits for anything
         file = memfd_create("input", MFD_CLOEXEC);
@@ -2591,6 +2620,8 @@ AE_SYS const char* ae_sys_next_entry(void* folder) {
 AE_SYS int32_t ae_sys_close_folder(void* folder) { return closedir(folder); }
 AE_SYS int64_t ae_sys_program(char* to, size_t room) { return readlink("/proc/self/exe", to, room); }
 AE_SYS const char* ae_sys_whole_path(const char* path, char* to) { return realpath(path, to); }
+AE_SYS int32_t ae_sys_make_folder(const char* path) { return mkdir(path, 0777); }
+AE_SYS int32_t ae_sys_remove_folder(const char* path) { return rmdir(path); }
 
 // Code can be nested deeply, and a C compiler follows it by calling itself.
 AE_SYS void ae_sys_more_stack(void) {
@@ -2605,14 +2636,19 @@ AE_SYS int32_t ae_sys_id(void) { return (int32_t)getpid(); }
 #endif
 
 // Starts a program and waits for it. Its words begin with its name and end
-// with a null. `ae_sys_run` gives it `size` bytes to read; with `ae_sys_start`
-// it reads what this program would read. The result is its status, -1 if it
-// can't be started, or -2 if there is no such program.
+// with a null. `ae_sys_run` gives it `size` bytes to read; with the others it
+// reads what this program would read. `ae_sys_start_to` writes what it prints,
+// and what it says about errors, into two files. The result is its status, -1
+// if it can't be started, or -2 if there is no such program.
 AE_SYS int32_t ae_sys_run(const char* program, char** words, const uint8_t* input, size_t size) {
-    return ae_sys_started(program, words, input, size, true);
+    return ae_sys_started(program, words, input, size, true, 0, 0);
 }
 
-AE_SYS int32_t ae_sys_start(const char* program, char** words) { return ae_sys_started(program, words, 0, 0, false); }
+AE_SYS int32_t ae_sys_start(const char* program, char** words) { return ae_sys_started(program, words, 0, 0, false, 0, 0); }
+
+AE_SYS int32_t ae_sys_start_to(const char* program, char** words, const char* output, const char* errors) {
+    return ae_sys_started(program, words, 0, 0, false, output, errors);
+}
 
 // The whole input of this program as text with a zero at its end, which the
 // caller frees, or null if it can't be read.
