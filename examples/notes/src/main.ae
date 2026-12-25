@@ -1,0 +1,87 @@
+// Notes that a small server keeps in a file, and a client for it. One
+// program is both:
+//
+//     notes serve 127.0.0.1:8080 notes.txt
+//     notes add 127.0.0.1:8080 "water the plants"
+//     notes list 127.0.0.1:8080
+//     notes demo                      # a server and a client in one go
+import std.{env, fs, io, net}
+import notes.http
+import notes.store.Store
+
+const Usage: str = """
+    usage: notes serve <address> <file>
+           notes add <address> <text>
+           notes list <address>
+           notes demo
+    """
+
+// Answers the requests of clients, one after the other; `most` of them, or
+// all that ever come.
+serve(edit listener: net.TcpListener, edit kept: Store, most: usize?) ! net.Error {
+    var served = 0usize
+    while most.is_none() or served < (most else 0) {
+        var stream = try listener.accept()
+        served += 1
+        // A client that sends nonsense or leaves doesn't stop the server.
+        answer(edit stream, edit kept) catch { e -> print("a client left early: {e}") }
+    }
+}
+
+answer(edit stream: net.TcpStream, edit kept: Store) ! net.Error {
+    let Some(request) = try http.read_request(edit stream) else { return }
+    let (method, path) = (request.method.as_str(), request.path.as_str())
+    if method == "GET" and path == "/notes" {
+        try http.respond(edit stream, "200 OK", kept.list())
+    } else if method == "POST" and path == "/notes" {
+        if request.body.trim().is_empty() { return try http.respond(edit stream, "400 Bad Request", "a note needs some text\n") }
+        let saved = kept.add(request.body) catch { e -> {
+            return try http.respond(edit stream, "500 Internal Server Error", "the note can't be saved: {e}\n")
+        } }
+        try http.respond(edit stream, "201 Created", "note {saved} is kept\n")
+    } else {
+        try http.respond(edit stream, "404 Not Found", "there is only /notes here\n")
+    }
+}
+
+// What the server says, or what went wrong
+said(addr: net.SocketAddr, method: str, body: str): String {
+    let (status, text) = http.ask(addr, method, "/notes", body) catch { e -> return "the server can't be reached: {e}" }
+    if status.starts_with('2') { String.from(text.trim_end()) } else { "{status}: {text.trim_end()}" }
+}
+
+// A server and a client in one program: tasks take turns, so nothing waits.
+demo() ! (io.Error | net.Error) {
+    let file = "notes-demo.txt"
+    fs.remove(file) catch { _ -> {} }
+    let addr = try net.SocketAddr.parse("127.0.0.1:47631")
+    var listener = try net.TcpListener.bind(addr)
+    var kept = try Store.open(file)
+    scope {
+        spawn { serve(edit listener, edit kept, Some(5)) catch { e -> print("the server stopped: {e}") } }
+        print(said(addr, "POST", "write the report"))
+        print(said(addr, "POST", "water the plants"))
+        print(said(addr, "POST", "   "))
+        print(said(addr, "GET", ""))
+        print(said(addr, "DELETE", ""))
+    }
+    // The notes are in the file: a new server finds them again.
+    print("{(try Store.open(file)).notes.len} notes are in {file}")
+    try fs.remove(file)
+}
+
+main() ! (io.Error | net.Error) {
+    let words: Vec[str] = env.args().skip(1).collect()
+    let command = words.get(0) else ""
+    if command == "demo" { return try demo() }
+    let Some(place) = words.get(1) else { return eprint(Usage) }
+    let addr = net.SocketAddr.parse(place) catch { _ -> return eprint("`{place}` isn't an address like 127.0.0.1:8080") }
+    if command == "serve" and words.len == 3 {
+        var kept = try Store.open(words[2])
+        var listener = try net.TcpListener.bind(addr)
+        print("{kept.notes.len} notes in {words[2]}; listening on {addr}")
+        try serve(edit listener, edit kept, None)
+    } else if command == "add" and words.len == 3 { print(said(addr, "POST", words[2])) } else if command == "list" and words.len == 2 {
+        print(said(addr, "GET", ""))
+    } else { eprint(Usage) }
+}

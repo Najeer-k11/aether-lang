@@ -1,0 +1,64 @@
+// Just enough of HTTP: one request and one answer on each connection.
+import std.net
+
+export type Request { export method: String, export path: String, export body: String }
+
+// The place of the empty line that ends the head
+head_end(bytes: [u8]): usize? = bytes.find(b"\r\n\r\n")
+
+// How long the body is, as the head says
+body_size(head: str): usize {
+    for line in head.split("\r\n") {
+        if line.split_once(':') is Some((name, value)) and name.eq_ignore_case("content-length") {
+            return parse[usize](value.trim()) else 0
+        }
+    }
+    0
+}
+
+// Reads until the other side has sent a head and all of its body, or stops.
+read_message(edit stream: net.TcpStream): (String, String) ! net.Error {
+    var got = Vec[u8].new()
+    var chunk = [0u8; 4096]
+    repeat {
+        if head_end(got) is Some(end) {
+            let head = String.from_utf8_lossy(got[0..<end])
+            if got.len >= end + 4 + body_size(head) {
+                let body = String.from_utf8_lossy(got[end + 4..<got.len])
+                return (move head, move body)
+            }
+        }
+        let n = try stream.read(edit chunk)
+        if n == 0 { break }
+        got.extend_from(chunk[..<n])
+    }
+    // The other side stopped: what came is all there is.
+    let end = head_end(got) else got.len
+    (String.from_utf8_lossy(got[0..<end]), String.from_utf8_lossy(got[(end + 4).min(got.len)..<got.len]))
+}
+
+// The request of a client, or nothing if it sent none
+export read_request(edit stream: net.TcpStream): Request? ! net.Error {
+    let (head, body) = try read_message(edit stream)
+    let first = head.split("\r\n").next() else ""
+    var words = first.split(' ')
+    let (Some(method), Some(path)) = (words.next(), words.next()) else { return None }
+    Some(Request(String.from(method), String.from(path), move body))
+}
+
+export respond(edit stream: net.TcpStream, status: str, body: str) ! net.Error {
+    let head: String = "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n"
+    try stream.write_vectored([head.bytes(), body.bytes()])
+}
+
+// Sends a request and returns the status and the body of the answer.
+export ask(addr: net.SocketAddr, method: str, path: str, body: str): (String, String) ! net.Error {
+    var stream = try net.TcpStream.connect(addr)
+    let head: String = "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n"
+    try stream.write_vectored([head.bytes(), body.bytes()])
+    let (answer, text) = try read_message(edit stream)
+    // `HTTP/1.1 200 OK`: the status is what follows the first space.
+    let first = answer.split("\r\n").next() else ""
+    let status = if first.split_once(' ') is Some((_, status)) { status } else { first }
+    (String.from(status), move text)
+}
