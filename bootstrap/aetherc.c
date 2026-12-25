@@ -19052,7 +19052,7 @@ static struct Entry147_133* find_Entry147_133(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_133* e = (struct Entry147_133*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static T1578 lib_insert_2181(ae_region* amb, const char* at, ae_map* a0, T147 a1, T133 a2) {
@@ -19850,7 +19850,7 @@ static struct Entry147_470* find_Entry147_470(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_470* e = (struct Entry147_470*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2267(ae_gen* head, void* out) {
@@ -19881,7 +19881,7 @@ static struct Entry147_467* find_Entry147_467(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_467* e = (struct Entry147_467*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2274(ae_gen* head, void* out) {
@@ -19909,7 +19909,7 @@ static struct Entry147_475* find_Entry147_475(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_475* e = (struct Entry147_475*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2288(ae_gen* head, void* out) {
@@ -22072,7 +22072,7 @@ static struct Entry147_520* find_Entry147_520(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_520* e = (struct Entry147_520*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2431(ae_gen* head, void* out) {
@@ -22094,7 +22094,7 @@ static struct Entry147_523* find_Entry147_523(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_523* e = (struct Entry147_523*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2442(ae_gen* head, void* out) {
@@ -22119,7 +22119,7 @@ static struct Entry147_526* find_Entry147_526(ae_map* m, T147* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry147_526* e = (struct Entry147_526*)t->entries + (n - 1);
-        if (e->hash == h && equal_147(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_147(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2456(ae_gen* head, void* out) {
@@ -22153,7 +22153,7 @@ static struct Entry329_528* find_Entry329_528(ae_map* m, T329* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry329_528* e = (struct Entry329_528*)t->entries + (n - 1);
-        if (e->hash == h && equal_329(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_329(&e->k, &(*k))) return e;
     }
 }
 static T2005 lib_get_2485(ae_region* amb, const char* at, ae_map* a0, T329* a1) {
@@ -25802,7 +25802,7 @@ static struct Entry307_145* find_Entry307_145(ae_map* m, T307* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry307_145* e = (struct Entry307_145*)t->entries + (n - 1);
-        if (e->hash == h && equal_307(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_307(&e->k, &(*k))) return e;
     }
 }
 static bool next_Gen2859(ae_gen* head, void* out) {
@@ -29973,7 +29973,7 @@ static struct Entry343_148* find_Entry343_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry343_148* e = (struct Entry343_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_343(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_343(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_3489(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -30086,7 +30086,7 @@ static struct Entry327_145* find_Entry327_145(ae_map* m, T327* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry327_145* e = (struct Entry327_145*)t->entries + (n - 1);
-        if (e->hash == h && equal_327(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_327(&e->k, &(*k))) return e;
     }
 }
 static T155 lib_insert_3508(ae_region* amb, const char* at, ae_map* a0, T327 a1, uint32_t a2) {
@@ -30115,7 +30115,7 @@ static struct Entry435_145* find_Entry435_145(ae_map* m, T435* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry435_145* e = (struct Entry435_145*)t->entries + (n - 1);
-        if (e->hash == h && equal_435(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_435(&e->k, &(*k))) return e;
     }
 }
 static T155 lib_insert_3514(ae_region* amb, const char* at, ae_map* a0, T435 a1, uint32_t a2) {
@@ -30141,7 +30141,7 @@ static struct Entry437_145* find_Entry437_145(ae_map* m, T437* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry437_145* e = (struct Entry437_145*)t->entries + (n - 1);
-        if (e->hash == h && equal_437(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_437(&e->k, &(*k))) return e;
     }
 }
 static T155 lib_insert_3520(ae_region* amb, const char* at, ae_map* a0, T437 a1, uint32_t a2) {
@@ -31279,7 +31279,7 @@ static struct Entry83_8* find_Entry83_8(ae_map* m, ae_vec* k, uint64_t* hash) {
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry83_8* e = (struct Entry83_8*)t->entries + (n - 1);
-        if (e->hash == h && equal_83(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_83(&e->k, &(*k))) return e;
     }
 }
 static T235 lib_insert_3696(ae_region* amb, const char* at, ae_map* a0, ae_vec a1, uint64_t a2) {
@@ -31302,7 +31302,7 @@ static struct Entry8_2* find_Entry8_2(ae_map* m, uint64_t* k, uint64_t* hash) {
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry8_2* e = (struct Entry8_2*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static uint64_t hash_Entry8_2(const void* e) { return ae_mix(ae_seed[0], (uint64_t)((const struct Entry8_2*)e)->k); }
@@ -31320,7 +31320,7 @@ static struct Entry8_549* find_Entry8_549(ae_map* m, uint64_t* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry8_549* e = (struct Entry8_549*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static void* lib_subscript_3742(ae_region* amb, const char* at, ae_map* a0, uint64_t a1) {
@@ -47454,7 +47454,7 @@ static struct Entry253_83* find_Entry253_83(ae_map* m, T253* k, uint64_t* hash) 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry253_83* e = (struct Entry253_83*)t->entries + (n - 1);
-        if (e->hash == h && equal_253(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_253(&e->k, &(*k))) return e;
     }
 }
 static T347 lib_get_5646(ae_region* amb, const char* at, ae_map* a0, T253* a1) {
@@ -47675,7 +47675,7 @@ static struct Entry441_83* find_Entry441_83(ae_map* m, T441* k, uint64_t* hash) 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry441_83* e = (struct Entry441_83*)t->entries + (n - 1);
-        if (e->hash == h && equal_441(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_441(&e->k, &(*k))) return e;
     }
 }
 static T347 lib_get_5688(ae_region* amb, const char* at, ae_map* a0, T441* a1) {
@@ -49260,7 +49260,7 @@ static struct Entry145_83* find_Entry145_83(ae_map* m, uint32_t* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_83* e = (struct Entry145_83*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static T347 lib_get_6037(ae_region* amb, const char* at, ae_map* a0, uint32_t a1) {
@@ -50548,7 +50548,7 @@ static struct Entry280_148* find_Entry280_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry280_148* e = (struct Entry280_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_280(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_280(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_6197(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -50687,7 +50687,7 @@ static struct Entry570_253* find_Entry570_253(ae_map* m, T570* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry570_253* e = (struct Entry570_253*)t->entries + (n - 1);
-        if (e->hash == h && equal_570(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_570(&e->k, &(*k))) return e;
     }
 }
 static T278 lib_get_6208(ae_region* amb, const char* at, ae_map* a0, T570* a1) {
@@ -74151,7 +74151,7 @@ static struct Entry294_148* find_Entry294_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry294_148* e = (struct Entry294_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_294(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_294(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_8266(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -74264,7 +74264,7 @@ static struct Entry565_148* find_Entry565_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry565_148* e = (struct Entry565_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_565(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_565(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_8279(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -74374,7 +74374,7 @@ static struct Entry566_148* find_Entry566_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry566_148* e = (struct Entry566_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_566(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_566(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_8291(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -76414,7 +76414,7 @@ static struct Entry423_422* find_Entry423_422(ae_map* m, T423* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry423_422* e = (struct Entry423_422*)t->entries + (n - 1);
-        if (e->hash == h && equal_423(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_423(&e->k, &(*k))) return e;
     }
 }
 static T1855 lib_get_8573(ae_region* amb, const char* at, ae_map* a0, T423* a1) {
@@ -90570,7 +90570,7 @@ static struct Entry927_148* find_Entry927_148(ae_map* m, ae_vec* k, uint64_t* ha
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry927_148* e = (struct Entry927_148*)t->entries + (n - 1);
-        if (e->hash == h && equal_927(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_927(&e->k, &(*k))) return e;
     }
 }
 static T152 lib_get_10823(ae_region* amb, const char* at, ae_map* a0, ae_vec* a1) {
@@ -109938,7 +109938,7 @@ static struct Entry145_325* find_Entry145_325(ae_map* m, uint32_t* k, uint64_t* 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_325* e = (struct Entry145_325*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static T1734 lib_get_12114(ae_region* amb, const char* at, ae_map* a0, uint32_t a1) {
@@ -110990,7 +110990,7 @@ static struct Entry145_332* find_Entry145_332(ae_map* m, uint32_t* k, uint64_t* 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_332* e = (struct Entry145_332*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static T1805 lib_get_12297(ae_region* amb, const char* at, ae_map* a0, uint32_t a1) {
@@ -111010,7 +111010,7 @@ static struct Entry144_331* find_Entry144_331(ae_map* m, T144* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry144_331* e = (struct Entry144_331*)t->entries + (n - 1);
-        if (e->hash == h && equal_144(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_144(&e->k, &(*k))) return e;
     }
 }
 static T1716 lib_get_12302(ae_region* amb, const char* at, ae_map* a0, T144* a1) {
@@ -111030,7 +111030,7 @@ static struct Entry145_326* find_Entry145_326(ae_map* m, uint32_t* k, uint64_t* 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_326* e = (struct Entry145_326*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static T1793 lib_get_12315(ae_region* amb, const char* at, ae_map* a0, uint32_t a1) {
@@ -111051,7 +111051,7 @@ static struct Entry144_330* find_Entry144_330(ae_map* m, T144* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry144_330* e = (struct Entry144_330*)t->entries + (n - 1);
-        if (e->hash == h && equal_144(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_144(&e->k, &(*k))) return e;
     }
 }
 static T1712 lib_get_12324(ae_region* amb, const char* at, ae_map* a0, T144* a1) {
@@ -114423,7 +114423,7 @@ static struct Entry145_2* find_Entry145_2(ae_map* m, uint32_t* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_2* e = (struct Entry145_2*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static bool lib_contains_12578(ae_region* amb, const char* at, ae_map* a0, uint32_t a1) {
@@ -123446,7 +123446,7 @@ static struct Entry253_3* find_Entry253_3(ae_map* m, T253* k, uint64_t* hash) {
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry253_3* e = (struct Entry253_3*)t->entries + (n - 1);
-        if (e->hash == h && equal_253(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_253(&e->k, &(*k))) return e;
     }
 }
 static T849 lib_get_13805(ae_region* amb, const char* at, ae_map* a0, T253* a1) {
@@ -127554,7 +127554,7 @@ static struct Entry83_2* find_Entry83_2(ae_map* m, ae_vec* k, uint64_t* hash) {
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry83_2* e = (struct Entry83_2*)t->entries + (n - 1);
-        if (e->hash == h && equal_83(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_83(&e->k, &(*k))) return e;
     }
 }
 static bool lib_insert_14471(ae_region* amb, const char* at, ae_map* a0, ae_vec a1) {
@@ -148887,7 +148887,7 @@ static struct Entry145_263* find_Entry145_263(ae_map* m, uint32_t* k, uint64_t* 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_263* e = (struct Entry145_263*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static uint64_t hash_Entry145_263(const void* e) { return ae_mix(ae_seed[0], (uint64_t)((const struct Entry145_263*)e)->k); }
@@ -154721,7 +154721,7 @@ static struct Entry144_309* find_Entry144_309(ae_map* m, T144* k, uint64_t* hash
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry144_309* e = (struct Entry144_309*)t->entries + (n - 1);
-        if (e->hash == h && equal_144(&e->k, &(*k)) && !ae_gone(t, n - 1)) return e;
+        if (e->hash == h && !ae_gone(t, n - 1) && equal_144(&e->k, &(*k))) return e;
     }
 }
 static T1838 lib_insert_17028(ae_region* amb, const char* at, ae_map* a0, T144 a1, T309 a2) {
@@ -158417,7 +158417,7 @@ static struct Entry145_241* find_Entry145_241(ae_map* m, uint32_t* k, uint64_t* 
         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
         n &= (uint32_t)t->mask;
         struct Entry145_241* e = (struct Entry145_241*)t->entries + (n - 1);
-        if (e->k == (*k) && !ae_gone(t, n - 1)) return e;
+        if (!ae_gone(t, n - 1) && e->k == (*k)) return e;
     }
 }
 static uint64_t hash_Entry145_241(const void* e) { return ae_mix(ae_seed[0], (uint64_t)((const struct Entry145_241*)e)->k); }
@@ -288679,7 +288679,7 @@ b6:;
     { l60 = &l8; }
     { l61 = l51; }
     { l62 = &l29; }
-    { ae_vec t33998 = {}; ae_reserve(&t33998, 480, 1); ae_put(&t33998, "", 0); display_83(&(*l57), &t33998); ae_put(&t33998, " {\012    uint64_t h = ", 20); display_83(&(*l58), &t33998); ae_put(&t33998, ";\012    *hash = h;\012    ae_table* t = m->table;\012    if (!t) return 0;\012    for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {\012        uint32_t n = t->index[i];\012        if (!n) return 0;\012        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;\012        n &= (uint32_t)t->mask;\012        struct ", 310); display_83(&(*l59), &t33998); ae_put(&t33998, "* e = (struct ", 14); display_83(&(*l60), &t33998); ae_put(&t33998, "*)t->entries + (n - 1);\012        if (", 36); ae_put(&t33998, (l61).ptr, (l61).len); display_83(&(*l62), &t33998); ae_put(&t33998, " && !ae_gone(t, n - 1)) return e;\012    }\012}", 41); ae_vec t33999 = t33998; if (a63) { drop_83(&l63); } l63 = t33999; a63 = true; }
+    { ae_vec t33998 = {}; ae_reserve(&t33998, 480, 1); ae_put(&t33998, "", 0); display_83(&(*l57), &t33998); ae_put(&t33998, " {\012    uint64_t h = ", 20); display_83(&(*l58), &t33998); ae_put(&t33998, ";\012    *hash = h;\012    ae_table* t = m->table;\012    if (!t) return 0;\012    for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {\012        uint32_t n = t->index[i];\012        if (!n) return 0;\012        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;\012        n &= (uint32_t)t->mask;\012        struct ", 310); display_83(&(*l59), &t33998); ae_put(&t33998, "* e = (struct ", 14); display_83(&(*l60), &t33998); ae_put(&t33998, "*)t->entries + (n - 1);\012        if (", 36); ae_put(&t33998, (l61).ptr, (l61).len); ae_put(&t33998, "!ae_gone(t, n - 1) && ", 22); display_83(&(*l62), &t33998); ae_put(&t33998, ") return e;\012    }\012}", 19); ae_vec t33999 = t33998; if (a63) { drop_83(&l63); } l63 = t33999; a63 = true; }
     { l64 = l1; }
     { s65 = (ae_slice){(l63).data, (l63).len}; l65 = &s65; }
     { f_putcode_5762(amb, l64, (*l65)); }

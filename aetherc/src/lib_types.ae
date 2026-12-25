@@ -417,7 +417,7 @@ Gen has {
                         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
                         n &= (uint32_t)t->mask;
                         struct {e}* e = (struct {e}*)t->entries + (n - 1);
-                        if ({same}{equal} && !ae_gone(t, n - 1)) return e;
+                        if ({same}!ae_gone(t, n - 1) && {equal}) return e;
                     }}
                 }}
                 """)

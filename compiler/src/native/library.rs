@@ -410,7 +410,7 @@ impl Gen<'_> {
                 "{head} {{\n    uint64_t h = {hash};\n    *hash = h;\n    ae_table* t = m->table;\n    if (!t) return 0;\n    \
                  for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {{\n        uint32_t n = t->index[i];\n        \
                  if (!n) return 0;\n        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;\n        n &= (uint32_t)t->mask;\n        struct {e}* e = (struct {e}*)t->entries + (n - 1);\n        \
-                 if ({same}{equal} && !ae_gone(t, n - 1)) return e;\n    }}\n}}"
+                 if ({same}!ae_gone(t, n - 1) && {equal}) return e;\n    }}\n}}"
             );
         }
         Some((name, e, k, v))
