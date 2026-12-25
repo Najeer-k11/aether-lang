@@ -1,0 +1,747 @@
+// A text that is changed: its lines, the cursor, and how to undo things.
+import editor.cells
+
+export type Spot { export line: usize, export at: usize } can Eq, Copy, Debug
+export is_before(a: Spot, b: Spot): bool = a.line < b.line or a.line == b.line and a.at < b.at
+
+// One change: `old` was between `from` and `to_old`, and `new` is now between
+// `from` and `to_new`.
+type Change { from: Spot, to_old: Spot, to_new: Spot, old: String, new: String }
+
+// Changes that are undone together, and the cursor before and after them
+type Step { changes: Vec[Change], before: (Spot, Spot), after: (Spot, Spot), kind: Kind, state_before: u64, state_after: u64 }
+
+// Changes of the same kind that follow each other are one step.
+export type Kind = Single | Typed | Erased
+Kind can Eq, Copy
+
+export type Document {
+    export lines: Vec[String]           // without what ends them; there is always one
+    export at: Spot, export from: Spot  // the cursor, and the other end of what is selected
+    export goal: usize?                 // the column where Up and Down want to go
+    export tab: usize                   // how wide a tab is, or how many spaces are used instead
+    export spaces: bool
+    export single: bool                 // it has one line, like a field
+    done: Vec[Step], undone: Vec[Step], last: Kind, open: bool
+    state: u64, next: u64, saved: u64   // each state of the text has a number
+    export changed_from: usize          // the first line that has changed since somebody has set this
+    export times: u64                   // how often the text has changed
+}
+
+const NoLine: usize = 1_000_000_000
+
+export sort_of(b: u8): i32 = when b {
+    0..=32 -> 0
+    48..=57 | 65..=90 | 95 | 97..=122 | 128..=255 -> 2
+    else -> 1
+}
+
+// How many bytes at the start are spaces and tabs
+export margin(text: str): usize {
+    for (i, b) in text.bytes().enumerate() { if b != 32 and b != 9 { return i } }
+    text.len
+}
+
+// What ends something that starts with this sign, or 0
+closing_of(c: u8): u8 = when c { 40 -> 41, 91 -> 93, 123 -> 125, 34 -> 34, 39 -> 39, 96 -> 96, else -> 0 }
+is_closing(c: u8): bool = when c { 41 | 93 | 125 | 34 | 39 | 96 -> true, else -> false }
+
+Document has {
+    export new(text: str): Document {
+        var d = Document(
+            split(text), Spot(0, 0), Spot(0, 0), None, 4, true, false, Vec[Step].new(), Vec[Step].new(), Single, false, 0, 1, 0, 0, 0
+        )
+        d.guess_tab()
+        d
+    }
+    export field(): Document {
+        var d = Document.new("")
+        d.single = true
+        d
+    }
+
+    // Finds out how the lines are indented.
+    guess_tab(edit self) {
+        var (tabs, spaces) = (0, 0)
+        var steps = [0usize; 9]
+        var before = 0usize
+        for (i, l) in self.lines.enumerate() {
+            if i >= 2000 { break }
+            let text = l.as_str()
+            let n = margin(text)
+            if n == text.len { continue }
+            if n > 0 and text.bytes()[0] == 9 { tabs += 1 } else {
+                if n > 0 { spaces += 1 }
+                if n > before and n - before <= 8 { steps[n - before] += 1 }
+                before = n
+            }
+        }
+        if tabs > spaces { self.spaces = false }
+        var best = 0usize
+        for n in [2usize, 4, 8, 3] { if steps[n] > best { best = steps[n]; self.tab = n } }
+        if not self.spaces { self.tab = 4 }
+    }
+
+    export text(self): String = self.between(Spot(0, 0), self.end())
+    export end(self): Spot = Spot(self.lines.len - 1, self.lines[self.lines.len - 1].len)
+    export line(self): str = self.lines[self.at.line]
+    export is_changed(self): bool = self.state != self.saved
+    export was_saved(edit self) {
+        self.saved = self.state
+        self.last = Single
+    }
+
+    export selected(self): (Spot, Spot) = if is_before(self.at, self.from) { (self.at, self.from) } else { (self.from, self.at) }
+    export has_selected(self): bool = self.at != self.from
+
+    export between(self, from: Spot, to: Spot): String {
+        if from.line == to.line { return String.from(self.lines[from.line][from.at..<to.at]) }
+        var text = String.from(self.lines[from.line][from.at..<self.lines[from.line].len])
+        for n in from.line + 1..<to.line {
+            text.push('\n')
+            text.push_str(self.lines[n])
+        }
+        text.push('\n')
+        text.push_str(self.lines[to.line][0..<to.at])
+        text
+    }
+    export selected_text(self): String {
+        let (from, to) = self.selected()
+        self.between(from, to)
+    }
+
+    // ---- Changes
+
+    // Puts `new` in the place of what is between two places. Returns its end.
+    put(edit self, from: Spot, to: Spot, new: str): Spot {
+        self.changed_from = self.changed_from.min(from.line)
+        self.times += 1
+        let head = String.from(self.lines[from.line][0..<from.at])
+        let tail = String.from(self.lines[to.line][to.at..<self.lines[to.line].len])
+        if not new.contains("\n") {
+            let end = Spot(from.line, from.at + new.len)
+            self.lines[from.line] = "{head}{new}{tail}"
+            self.cut_lines(from.line + 1, to.line + 1)
+            return end
+        }
+        var parts = split_plain(new)
+        let end = Spot(from.line + parts.len - 1, parts[parts.len - 1].len)
+        parts[0] = "{head}{parts[0]}"
+        let last = parts.len - 1
+        parts[last] = "{parts[last]}{tail}"
+        // The lines after it make room, once for all new ones.
+        var rest = Vec[String].new()
+        while self.lines.len > to.line + 1 { if self.lines.pop() is Some(l) { rest.push(move l) } }
+        self.lines.truncate(from.line)
+        for l in parts { self.lines.push(copy l) }
+        while rest.pop() is Some(l) { self.lines.push(move l) }
+        end
+    }
+
+    cut_lines(edit self, from: usize, to: usize) {
+        if from >= to { return }
+        let count = to - from
+        for n in to..<self.lines.len { self.lines.swap(n - count, n) }
+        self.lines.truncate(self.lines.len - count)
+    }
+
+    // Starts a step. All changes until `finish` are undone together.
+    export start(edit self, kind: Kind = Single) {
+        let goes_on = kind != Single and kind == self.last and not self.done.is_empty() and
+            self.done[self.done.len - 1].after == (self.at, self.from) and self.state != self.saved
+        if not goes_on {
+            self.done.push(Step(Vec[Change].new(), (self.at, self.from), (self.at, self.from), kind, self.state, self.state))
+        }
+        self.undone.clear()
+        self.last = kind
+        self.open = true
+    }
+
+    export finish(edit self) {
+        self.open = false
+        self.goal = None
+        let last = self.done.len - 1
+        if self.done[last].changes.is_empty() {
+            self.done.pop()
+            self.last = Single
+            return
+        }
+        self.state = self.next
+        self.next += 1
+        self.done[last].after = (self.at, self.from)
+        self.done[last].state_after = self.state
+    }
+
+    // Changes something as a part of a step. The cursor stays where it is.
+    export change(edit self, from: Spot, to: Spot, new: str): Spot {
+        if from == to and new.is_empty() { return from }
+        let old = self.between(from, to)
+        let end = self.put(from, to, new)
+        let last = self.done.len - 1
+        self.done[last].changes.push(Change(from, to, end, move old, String.from(new)))
+        end
+    }
+
+    // Changes something as a step of its own, with the cursor after it.
+    export replace(edit self, from: Spot, to: Spot, new: str, kind: Kind = Single) {
+        self.start(kind)
+        self.at = self.change(from, to, new)
+        self.from = self.at
+        self.finish()
+    }
+
+    export undo(edit self): bool {
+        if self.done.pop() is Some(s) {
+            for c in s.changes.each().rev() { self.put(c.from, c.to_new, c.old) }
+            self.at = s.before.0
+            self.from = s.before.1
+            self.state = s.state_before
+            self.undone.push(move s)
+            self.rest()
+            return true
+        }
+        false
+    }
+    export redo(edit self): bool {
+        if self.undone.pop() is Some(s) {
+            for c in s.changes { self.put(c.from, c.to_old, c.new) }
+            self.at = s.after.0
+            self.from = s.after.1
+            self.state = s.state_after
+            self.done.push(move s)
+            self.rest()
+            return true
+        }
+        false
+    }
+    rest(edit self) {
+        self.last = Single
+        self.goal = None
+    }
+
+    // ---- The cursor
+
+    export go(edit self, to: Spot, selecting: bool) {
+        self.at = to
+        if not selecting { self.from = to }
+        self.last = Single
+        self.goal = None
+    }
+    export select(edit self, from: Spot, to: Spot) {
+        self.go(to, false)
+        self.from = from
+    }
+    export select_all(edit self) { self.select(Spot(0, 0), self.end()) }
+
+    export column(self): usize = cells.column_of(self.line(), self.at.at, self.tab)
+
+    export left(self, s: Spot): Spot {
+        if s.at > 0 { return Spot(s.line, cells.before(self.lines[s.line], s.at)) }
+        if s.line == 0 { s } else { Spot(s.line - 1, self.lines[s.line - 1].len) }
+    }
+    export right(self, s: Spot): Spot {
+        if s.at < self.lines[s.line].len { return Spot(s.line, cells.after(self.lines[s.line], s.at)) }
+        if s.line + 1 == self.lines.len { s } else { Spot(s.line + 1, 0) }
+    }
+    export word_left(self, s: Spot): Spot {
+        if s.at == 0 { return self.left(s) }
+        let b = self.lines[s.line].bytes()
+        var i = s.at
+        while i > 0 and sort_of(b[i - 1]) == 0 { i -= 1 }
+        if i > 0 {
+            let sort = sort_of(b[i - 1])
+            while i > 0 and sort_of(b[i - 1]) == sort { i -= 1 }
+        }
+        Spot(s.line, i)
+    }
+    export word_right(self, s: Spot): Spot {
+        let b = self.lines[s.line].bytes()
+        if s.at == b.len { return self.right(s) }
+        var i = s.at
+        while i < b.len and sort_of(b[i]) == 0 { i += 1 }
+        if i < b.len {
+            let sort = sort_of(b[i])
+            while i < b.len and sort_of(b[i]) == sort { i += 1 }
+        }
+        Spot(s.line, i)
+    }
+    // The word at a place, or the spaces or signs there
+    export word_at(self, s: Spot): (Spot, Spot) {
+        let b = self.lines[s.line].bytes()
+        if b.len == 0 { return (s, s) }
+        // At the end of a word, that word counts.
+        var i = s.at.min(b.len - 1)
+        if s.at > 0 and sort_of(b[i]) != 2 and sort_of(b[s.at - 1]) == 2 { i = s.at - 1 }
+        let sort = sort_of(b[i])
+        var (from, to) = (i, i)
+        while from > 0 and sort_of(b[from - 1]) == sort { from -= 1 }
+        while to < b.len and sort_of(b[to]) == sort { to += 1 }
+        (Spot(s.line, from), Spot(s.line, to))
+    }
+
+    // Moves by one letter or word, or to the end of what is selected.
+    export step(edit self, back: bool, word: bool, selecting: bool) {
+        let (low, high) = self.selected()
+        let to = if low != high and not selecting and not word {
+            if back { low } else { high }
+        } else if word {
+            if back { self.word_left(self.at) } else { self.word_right(self.at) }
+        } else if back { self.left(self.at) } else { self.right(self.at) }
+        self.go(to, selecting)
+    }
+
+    // Moves up or down and stays in its column if it can.
+    export move_lines(edit self, by: i64, selecting: bool) {
+        let goal = if self.goal is Some(g) { g } else { self.column() }
+        let to = i64(self.at.line) + by
+        let last = self.lines.len - 1
+        if to < 0 { self.go(Spot(0, 0), selecting) } else if to > i64(last) { self.go(self.end(), selecting) } else {
+            let line = usize(to)
+            self.go(Spot(line, cells.at_column(self.lines[line], f32(goal), self.tab)), selecting)
+        }
+        self.goal = Some(goal)
+    }
+
+    // To the first letter of the line, or to its start if it is there
+    export home(edit self, selecting: bool) {
+        let first = margin(self.line())
+        self.go(Spot(self.at.line, if self.at.at == first { 0 } else { first }), selecting)
+    }
+    export to_line_end(edit self, selecting: bool) {
+        self.go(Spot(self.at.line, self.line().len), selecting)
+        self.goal = Some(NoLine)
+    }
+
+    // The bracket that belongs to the one at or before the cursor: both places
+    export brackets(self, is_code: (Spot) -> bool): (Spot, Spot)? {
+        let b = self.line().bytes()
+        for at in [self.at.at, self.at.at.wrapping_sub(1)] {
+            if at >= b.len { continue }
+            let (c, here) = (b[at], Spot(self.at.line, at))
+            let other = when c { 40 -> 41u8, 41 -> 40, 91 -> 93, 93 -> 91, 123 -> 125, 125 -> 123, else -> 0 }
+            if other == 0 or not is_code(here) { continue }
+            let on = c == 40 or c == 91 or c == 123
+            if self.partner(here, c, other, on, is_code) is Some(there) { return Some((here, there)) }
+        }
+        None
+    }
+
+    partner(self, from: Spot, open: u8, close: u8, on: bool, is_code: (Spot) -> bool): Spot? {
+        var depth = 0
+        var line = from.line
+        for _ in 0..<3000 {
+            let b = self.lines[line].bytes()
+            var i = if line == from.line { from.at } else if on { 0 } else { b.len.wrapping_sub(1) }
+            while i < b.len {
+                if (b[i] == open or b[i] == close) and is_code(Spot(line, i)) {
+                    depth += if b[i] == open { 1 } else { -1 }
+                    if depth == 0 { return Some(Spot(line, i)) }
+                }
+                i = if on { i + 1 } else { i.wrapping_sub(1) }
+            }
+            if on {
+                if line + 1 == self.lines.len { return None }
+                line += 1
+            } else {
+                if line == 0 { return None }
+                line -= 1
+            }
+        }
+        None
+    }
+
+    // ---- What keys do
+
+    erase_selected(edit self): bool {
+        if not self.has_selected() { return false }
+        let (from, to) = self.selected()
+        self.replace(from, to, "")
+        true
+    }
+
+    // Puts text at the cursor, as if it was pasted.
+    export insert(edit self, text: str) {
+        let (from, to) = self.selected()
+        var clean = String.new()
+        for c in text.chars() {
+            if c == '\r' { continue }
+            clean.push(if c == '\n' and self.single { ' ' } else { c })
+        }
+        self.replace(from, to, clean)
+    }
+
+    // One letter, or a few from an input method
+    export typed(edit self, text: str) {
+        let (from, to) = self.selected()
+        let b = text.bytes()
+        if b.len == 0 { return }
+        let line = self.lines[to.line].bytes()
+        let next = if to.at < line.len { line[to.at] } else { 0 }
+        let before = if from.at > 0 { self.lines[from.line].bytes()[from.at - 1] } else { 0u8 }
+        if not self.single and b.len == 1 {
+            let end = closing_of(b[0])
+            let quote = end == b[0]
+            if from != to and end != 0 {
+                // Goes around what is selected.
+                self.start()
+                let close = String.from(when end { 41 -> ")", 93 -> "]", 125 -> "}}", 34 -> "\"", 39 -> "'", else -> "`" })
+                self.change(to, to, close)
+                self.change(from, from, text)
+                self.from = Spot(from.line, from.at + 1)
+                self.at = if to.line == from.line { Spot(to.line, to.at + 1) } else { to }
+                self.finish()
+                return
+            }
+            // It is there already.
+            if from == to and is_closing(b[0]) and next == b[0] {
+                self.at = Spot(to.line, to.at + 1)
+                self.from = self.at
+                return
+            }
+            let room = next <= 32 or next == 41 or next == 93 or next == 125 or next == 44 or next == 59
+            if end != 0 and room and not (quote and (sort_of(before) == 2 or before == b[0])) {
+                let close = when end { 41 -> "()", 93 -> "[]", 125 -> "{{}}", 34 -> "\"\"", 39 -> "''", else -> "``" }
+                self.start(Typed)
+                self.change(from, to, close)
+                self.at = Spot(from.line, from.at + 1)
+                self.from = self.at
+                self.finish()
+                return
+            }
+            // A bracket that ends a block goes back to where that starts.
+            if b[0] == 125 or b[0] == 41 or b[0] == 93 {
+                if from == to and from.at > 0 and margin(self.lines[from.line]) == from.at {
+                    let open = when b[0] { 125 -> 123u8, 41 -> 40, else -> 91 }
+                    if self.opener(from, open, b[0]) is Some(there) {
+                        let l = self.lines[there.line].as_str()
+                        let room = String.from(l[0..<margin(l)])
+                        self.start()
+                        self.at = self.change(Spot(from.line, 0), to, "{room}{text}")
+                        self.from = self.at
+                        self.finish()
+                        return
+                    }
+                }
+            }
+        }
+        // Words are undone one by one.
+        if b[0] == 32 and before != 32 { self.last = Single }
+        self.replace(from, to, text, Typed)
+    }
+
+    // The bracket before a place that isn't closed yet
+    opener(self, from: Spot, open: u8, close: u8): Spot? {
+        var depth = 1
+        var line = from.line
+        for _ in 0..<3000 {
+            let b = self.lines[line].bytes()
+            var i = if line == from.line { from.at } else { b.len }
+            while i > 0 {
+                i -= 1
+                if b[i] == close { depth += 1 } else if b[i] == open {
+                    depth -= 1
+                    if depth == 0 { return Some(Spot(line, i)) }
+                }
+            }
+            if line == 0 { return None }
+            line -= 1
+        }
+        None
+    }
+
+    step_text(self): String = if self.spaces { " ".repeat(self.tab) } else { String.from("\t") }
+
+    // A new line that starts below the first letter of this one, or further
+    // in after an open bracket
+    export enter(edit self) {
+        let (from, to) = self.selected()
+        let line = self.lines[from.line].as_str()
+        let room = String.from(line[0..<margin(line).min(from.at)])
+        let head = line[0..<from.at].trim_end()
+        let opens = head.ends_with("\u{7B}") or head.ends_with("(") or head.ends_with("[") or head.ends_with(":")
+        let nothing = head.is_empty()
+        let rest = self.lines[to.line][to.at..<self.lines[to.line].len].trim_start()
+        let closes = rest.starts_with("\u{7D}") or rest.starts_with(")") or rest.starts_with("]")
+        // Spaces that would be left at the end, or before the rest
+        let end = if to.at < self.lines[to.line].len and not rest.is_empty() { Spot(to.line, self.lines[to.line].len - rest.len) } else { to }
+        self.start()
+        let inner: String = if opens { "{room}{self.step_text()}" } else { copy room }
+        let start = if nothing { Spot(from.line, 0) } else { from }
+        self.at = self.change(start, end, "\n{inner}")
+        if opens and closes { self.change(self.at, self.at, "\n{room}") }
+        self.from = self.at
+        self.finish()
+    }
+
+    export new_line(edit self, above: bool) {
+        if above {
+            let line = self.line()
+            let room = String.from(line[0..<margin(line)])
+            self.start()
+            self.change(Spot(self.at.line, 0), Spot(self.at.line, 0), "{room}\n")
+            self.at = Spot(self.at.line, room.len)
+            self.from = self.at
+            self.finish()
+        } else {
+            self.go(Spot(self.at.line, self.line().len), false)
+            self.enter()
+        }
+    }
+
+    export backspace(edit self, word: bool) {
+        if self.erase_selected() { return }
+        let at = self.at
+        if word {
+            self.replace(self.word_left(at), at, "")
+            return
+        }
+        if at == Spot(0, 0) { return }
+        let line = self.line()
+        let b = line.bytes()
+        if at.at > 0 and at.at < b.len and closing_of(b[at.at - 1]) == b[at.at] and b[at.at] != 0 and not self.single {
+            self.start(Erased)
+            self.change(Spot(at.line, at.at - 1), Spot(at.line, at.at + 1), "")
+            self.at = Spot(at.line, at.at - 1)
+            self.from = self.at
+            self.finish()
+            return
+        }
+        var to = self.left(at)
+        if self.spaces and at.at > 0 and margin(line) >= at.at and b[at.at - 1] == 32 {
+            // Back to the last step
+            var i = at.at - 1
+            while i % self.tab != 0 and b[i - 1] == 32 { i -= 1 }
+            to = Spot(at.line, i)
+        } else if at.at > 0 { to = Spot(at.line, to.at + last_sign(line[to.at..<at.at])) }
+        self.replace(to, at, "", Erased)
+    }
+    export delete(edit self, word: bool) {
+        if self.erase_selected() { return }
+        self.replace(self.at, if word { self.word_right(self.at) } else { self.right(self.at) }, "", Erased)
+    }
+
+    // The lines that are selected. One where the selection only ends isn't.
+    export selected_lines(self): (usize, usize) {
+        let (from, to) = self.selected()
+        (from.line, if to.at == 0 and to.line > from.line { to.line - 1 } else { to.line })
+    }
+
+    // Tab and Shift+Tab
+    export indent(edit self, back: bool) {
+        let (from, to) = self.selected()
+        if not back and from.line == to.line {
+            let column = cells.column_of(self.lines[from.line], from.at, self.tab)
+            let step = if self.spaces { " ".repeat(self.tab - column % self.tab) } else { String.from("\t") }
+            self.replace(from, to, step)
+            return
+        }
+        let (first, last) = self.selected_lines()
+        let step = self.step_text()
+        self.start()
+        for n in first..=last {
+            let line = self.lines[n].as_str()
+            if back {
+                var i = 0usize
+                let b = line.bytes()
+                while i < b.len and i < self.tab and b[i] == 32 { i += 1 }
+                if i == 0 and b.len > 0 and b[0] == 9 { i = 1 }
+                self.change(Spot(n, 0), Spot(n, i), "")
+                if self.at.line == n { self.at.at = self.at.at.saturating_sub(i) }
+                if self.from.line == n { self.from.at = self.from.at.saturating_sub(i) }
+            } else if not line.is_empty() {
+                self.change(Spot(n, 0), Spot(n, 0), step)
+                if self.at.line == n and self.at.at > 0 { self.at.at += step.len }
+                if self.from.line == n and self.from.at > 0 { self.from.at += step.len }
+            }
+        }
+        self.finish()
+    }
+
+    // Makes comments of the selected lines, or text of comments.
+    export comment(edit self, sign: str) {
+        if sign.is_empty() { return }
+        let (first, last) = self.selected_lines()
+        var (all, least, any_text) = (true, NoLine, false)
+        for n in first..=last {
+            let line = self.lines[n].as_str()
+            let m = margin(line)
+            if m == line.len { continue }
+            any_text = true
+            least = least.min(m)
+            if not line[m..<line.len].starts_with(sign) { all = false }
+        }
+        if not any_text { return }
+        self.start()
+        for n in first..=last {
+            let line = self.lines[n].as_str()
+            let m = margin(line)
+            if m == line.len { continue }
+            if all {
+                let after = m + sign.len
+                let to = if line[after..<line.len].starts_with(" ") { after + 1 } else { after }
+                self.change(Spot(n, m), Spot(n, to), "")
+                self.at = moved(self.at, n, m, to, 0)
+                self.from = moved(self.from, n, m, to, 0)
+            } else {
+                self.change(Spot(n, least), Spot(n, least), "{sign} ")
+                self.at = moved(self.at, n, least, least, sign.len + 1)
+                self.from = moved(self.from, n, least, least, sign.len + 1)
+            }
+        }
+        self.finish()
+    }
+
+    // Moves the selected lines up or down.
+    export carry(edit self, up: bool) {
+        let (first, last) = self.selected_lines()
+        if up and first == 0 or not up and last + 1 == self.lines.len { return }
+        self.start()
+        if up {
+            let other = copy self.lines[first - 1]
+            self.change(Spot(last, self.lines[last].len), Spot(last, self.lines[last].len), "\n{other}")
+            self.change(Spot(first - 1, 0), Spot(first, 0), "")
+            self.at.line -= 1
+            self.from.line -= 1
+        } else {
+            let other = copy self.lines[last + 1]
+            self.change(Spot(last, self.lines[last].len), Spot(last + 1, self.lines[last + 1].len), "")
+            self.change(Spot(first, 0), Spot(first, 0), "{other}\n")
+            self.lower(1)
+        }
+        self.finish()
+    }
+
+    // Writes the selected lines a second time, above or below.
+    export double(edit self, up: bool) {
+        let (first, last) = self.selected_lines()
+        let end = Spot(last, self.lines[last].len)
+        let text = self.between(Spot(first, 0), end)
+        self.start()
+        self.change(end, end, "\n{text}")
+        if not up {
+            self.lower(last + 1 - first)
+        }
+        self.finish()
+    }
+
+    // The cursor goes down with its lines. The selection may end where the next
+    // line starts, and now there may be none.
+    lower(edit self, by: usize) {
+        self.at.line += by
+        self.from.line += by
+        if self.at.line >= self.lines.len { self.at = self.end() }
+        if self.from.line >= self.lines.len { self.from = self.end() }
+    }
+
+    // The selected lines with what ends them
+    whole_lines(self): (Spot, Spot) {
+        let (first, last) = self.selected_lines()
+        if last + 1 < self.lines.len { return (Spot(first, 0), Spot(last + 1, 0)) }
+        if first == 0 { return (Spot(0, 0), self.end()) }
+        (Spot(first - 1, self.lines[first - 1].len), self.end())
+    }
+    export remove_lines(edit self) {
+        let column = self.column()
+        let (from, to) = self.whole_lines()
+        let first = self.selected_lines().0
+        self.start()
+        self.change(from, to, "")
+        let line = first.min(self.lines.len - 1)
+        self.at = Spot(line, cells.at_column(self.lines[line], f32(column), self.tab))
+        self.from = self.at
+        self.finish()
+    }
+    export select_line(edit self) {
+        let (from, to) = self.selected()
+        let end = if to.line + 1 < self.lines.len { Spot(to.line + 1, 0) } else { self.end() }
+        self.select(Spot(from.line, 0), end)
+    }
+
+    // What Ctrl+C takes: without a selection, the whole line
+    export taken(self): String {
+        if self.has_selected() { self.selected_text() } else if self.single { String.new() } else { "{self.line()}\n" }
+    }
+    export cut(edit self): String {
+        let text = self.taken()
+        if self.has_selected() { self.erase_selected() } else if not self.single { self.remove_lines() }
+        text
+    }
+    // A whole line goes above the one with the cursor.
+    export paste(edit self, text: str, whole: bool) {
+        if whole and not self.has_selected() and not self.single {
+            let at = Spot(self.at.line, 0)
+            self.start()
+            self.change(at, at, text)
+            self.at.line += text.bytes().count(b => b == 10)
+            self.from = self.at
+            self.finish()
+        } else { self.insert(text) }
+    }
+
+    // Replaces the whole text, for example because the file has changed. Only
+    // the part that differs is touched, so the cursor keeps its place.
+    export become(edit self, text: str) {
+        let new = split_plain(text)
+        let (old_count, new_count) = (self.lines.len, new.len)
+        var top = 0usize
+        while top < old_count and top < new_count and self.lines[top] == new[top] { top += 1 }
+        if top == old_count and top == new_count { return }
+        var low = 0usize
+        while low < old_count - top and low < new_count - top and self.lines[old_count - 1 - low] == new[new_count - 1 - low] { low += 1 }
+        var middle = String.new()
+        for n in top..<new_count - low {
+            middle.push_str(new[n])
+            middle.push('\n')
+        }
+        let (at, from) = (self.at, self.from)
+        self.start()
+        if low > 0 { self.change(Spot(top, 0), Spot(old_count - low, 0), middle) } else {
+            // The last line has no end.
+            let start = if top == 0 { Spot(0, 0) } else { Spot(top - 1, self.lines[top - 1].len) }
+            let whole: String = if top == 0 or middle.is_empty() { copy middle } else { "\n{middle}" }
+            let cut = if middle.is_empty() { 0 } else { 1 }
+            self.change(start, self.end(), whole[0..<whole.len - cut])
+        }
+        let place = (s: Spot) => {
+            let line = if s.line < top { s.line } else if s.line >= old_count - low { s.line + new_count - old_count } else { s.line.min(new_count - 1) }
+            Spot(line, floor(self.lines[line], s.at))
+        }
+        self.at = place(at)
+        self.from = place(from)
+        self.finish()
+    }
+}
+
+// A place that isn't inside of a letter
+export floor(text: str, at: usize): usize {
+    var i = at.min(text.len)
+    let b = text.bytes()
+    while i > 0 and i < b.len and b[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+// Where a place is after `from..<to` in its line became `new` bytes
+moved(s: Spot, line: usize, from: usize, to: usize, new: usize): Spot {
+    if s.line != line or s.at < from { return s }
+    Spot(line, if s.at < to { from + new } else { s.at - (to - from) + new })
+}
+
+// Of a letter that was typed as several signs, Backspace only removes the last
+// one. Emoji are removed as a whole.
+last_sign(part: str): usize {
+    var last = 0usize
+    for (i, c) in part.char_indices() {
+        if u32(c) >= 0x1F000 or c == '\u{200D}' or c == '\u{FE0F}' { return 0 }
+        last = i
+    }
+    last
+}
+
+// The lines of a text. Those of Windows end with two signs.
+export split(text: str): Vec[String] = split_plain(text)
+
+split_plain(text: str): Vec[String] {
+    var lines = Vec[String].new()
+    for l in text.split("\n") { lines.push(String.from(l)) }
+    lines
+}

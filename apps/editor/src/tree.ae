@@ -1,0 +1,102 @@
+// The files at the side, and the list of all files in the folder.
+import std.ui
+import std.ui.{Rect, Point, Color}
+import editor.{files, pane}
+import editor.config.Config
+
+type Line { name: String, path: String, depth: usize, folder: bool, open: bool }
+
+export type Tree {
+    export root: String
+    open: Set[String]
+    lines: Vec[Line], read_at: f64
+    scroll: ui.Scroll
+}
+
+Tree has {
+    export new(root: str): Tree = Tree(String.from(root), Set[String].new(), Vec[Line].new(), -100.0, ui.Scroll.new())
+
+    read(edit self) {
+        self.lines.clear()
+        self.read_at = ui.seconds()
+        self.add(copy self.root, 0)
+    }
+    add(edit self, folder: String, depth: usize) {
+        if depth > 40 { return }
+        for i in files.list(folder) {
+            if i.name == ".git" { continue }
+            let path: String = "{folder}/{i.name}"
+            let open = i.folder and self.open.contains(path)
+            self.lines.push(Line(copy i.name, copy path, depth, i.folder, open))
+            if open { self.add(path, depth + 1) }
+        }
+    }
+
+    // Draws it. Returns a file that was clicked.
+    export frame(edit self, area: Rect, config: Config, size: f32, shown: str): String? {
+        // Other programs make files too.
+        if ui.in_front() and ui.seconds() - self.read_at > 2.0 { self.read() }
+        ui.fill(area, config.side)
+        let cell = ui.grid_size(pane.font_of(size))
+        let row = ui.whole_pixels(cell.y * 1.4)
+        let place = Rect(area.x, area.y + 6.0, area.w, area.h - 6.0)
+        let most = (f32(self.lines.len) * row + 12.0 - place.h).max(0.0)
+        let at = f32(self.scroll.at)
+        self.scroll.at += f64(self.scroll.advance(place, at, most - at))
+        let top = ui.whole_pixels(place.y - f32(self.scroll.at))
+        let (m, i) = (ui.mouse(), ui.input())
+        let over = ui.hovered(place) and m.y >= top
+        let under = usize(((m.y - top) / row).max(0.0))
+        var chosen: usize? = None
+        ui.clip(place) {
+            let first = usize(((place.y - top) / row).max(0.0))
+            for n in first..<self.lines.len {
+                let y = top + f32(n) * row
+                if y > place.y + place.h { break }
+                let l = self.lines[n]
+                let here = l.path == shown
+                if here or over and n == under { ui.fill(Rect(area.x + 6.0, y, area.w - 12.0, row), config.here.alpha(if here { 1.0 } else { 0.6 }), radius: 5.0) }
+                let x = area.x + 14.0 + f32(l.depth) * 14.0
+                let middle = y + row / 2.0
+                if l.folder {
+                    let c = config.quiet
+                    if l.open {
+                        ui.line(Point(x, middle - 2.0), Point(x + 4.0, middle + 2.0), c, width: 1.4)
+                        ui.line(Point(x + 4.0, middle + 2.0), Point(x + 8.0, middle - 2.0), c, width: 1.4)
+                    } else {
+                        ui.line(Point(x + 2.0, middle - 4.0), Point(x + 6.0, middle), c, width: 1.4)
+                        ui.line(Point(x + 6.0, middle), Point(x + 2.0, middle + 4.0), c, width: 1.4)
+                    }
+                }
+                let ink = if here { config.ink } else { config.quiet }
+                pane.draw_line(l.name, Point(ui.whole_pixels(x + 14.0), ui.whole_pixels(y + (row - cell.y) / 2.0)), cell, size, 4, false, 0, 200, usize.MAX, _ => ink)
+            }
+            if over and i.pressed and under < self.lines.len { chosen = Some(under) }
+        }
+        let Some(n) = chosen else { return None }
+        if not self.lines[n].folder { return Some(copy self.lines[n].path) }
+        let path = copy self.lines[n].path
+        if self.lines[n].open { self.open.remove(path) } else { self.open.insert(move path) }
+        self.read()
+        None
+    }
+}
+
+// Goes through all folders, a little in each frame.
+export type Walk { root: String, todo: Vec[String], export found: Vec[String], export started: f64 }
+
+Walk has {
+    export new(root: str): Walk = Walk(String.from(root), [String.new()], Vec[String].new(), ui.seconds())
+
+    export go_on(edit self, enough: () -> bool): bool {
+        while not self.todo.is_empty() and self.found.len < 200_000 {
+            let Some(folder) = self.todo.pop() else { return true }
+            for i in files.list("{self.root}/{folder}") {
+                let name: String = if folder.is_empty() { copy i.name } else { "{folder}/{i.name}" }
+                if not i.folder { self.found.push(move name) } else if not files.is_hidden(i.name) { self.todo.push(move name) }
+            }
+            if enough() { return false }
+        }
+        true
+    }
+}

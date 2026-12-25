@@ -43,7 +43,7 @@ AETHER is one answer.
 - **Fast and safe, but easier to read.** It has no garbage collector, like Rust, but also no lifetimes to write. Words such as `edit`, `move` and `when` say what happens, instead of symbols that have to be learned first.
 - **Its own look.** The first drafts looked too much like Rust, and a version with indentation instead of braces didn't feel right. Both were thrown away.
 - **For apps, not only for programs.** Some apps, like Telegram, feel so smooth that one wonders how they do it. AETHER should make that normal, so windows, text and smooth scrolling belong to the language's own library.
-- **Used for real.** The goal is to replace the tools that one works with every day: first [the terminal](apps/terminal/), which works, and next the code editor.
+- **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/) and [the code editor](apps/editor/).
 
 It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](benchmarks/README.md) say so.
 
@@ -62,11 +62,15 @@ cargo build --release
 
 [Getting started](docs/getting-started.md) goes on from here: your first program, your first app with a window, and programs with several files.
 
-## A real app: a terminal
+## Real apps: a terminal and a code editor
 
 ![The terminal, showing a picture made of letters](docs/terminal.png)
 
 [`apps/terminal`](apps/terminal/) is written in AETHER, about 5,000 lines on top of the language's own UI library. It has tabs, search, ligatures and pictures, and is drawn by the graphics card. [Compared with kitty](benchmarks/terminals.md), it is faster at text, in all scripts, and needs less memory; kitty is faster at control codes and pictures, and starts a little sooner.
+
+![The code editor](docs/editor.png)
+
+[`apps/editor`](apps/editor/) is a code editor, about 3,000 lines. It has tabs, colors for 24 languages, a list of files, find and replace, and saves by itself. A file with a million lines doesn't slow it down. It is new, and doesn't have several cursors, wrapping of long lines, or errors while typing yet.
 
 ## How fast is it?
 

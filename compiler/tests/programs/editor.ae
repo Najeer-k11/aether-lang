@@ -1,0 +1,221 @@
+// What the code editor does with text. See apps/editor.
+import editor.{cells, document, find, syntax}
+import editor.document.{Document, Spot}
+import editor.languages.Book
+
+show(name: str, d: Document) {
+    print("{name}: {d.at.line}:{d.at.at} {d.from.line}:{d.from.at} changed {d.is_changed()}")
+    for l in d.lines { print("  {l}|") }
+}
+
+type_all(edit d: Document, text: str) { for c in text.chars() { if c == '\n' { d.enter() } else { d.typed(String.from("{c}")) } } }
+
+// Undoes everything and does it again; both have to give the same as before.
+there_and_back(name: str, edit d: Document) {
+    let (now, at) = (d.text(), d.at)
+    var steps = 0
+    while d.undo() { steps += 1 }
+    let old = d.text()
+    let clean = not d.is_changed()
+    while d.redo() { }
+    print("{name}: {steps} steps, the same {d.text() == now} {d.at == at}, clean at the start {clean}, {old.len} bytes")
+}
+
+letters() {
+    for text in ["plain", "a\tb", "é漢字x", "e\u{301}x", "👩\u{200D}💻👍🏽x", "🇮🇳🇩🇪", "\u{301}a", ""] {
+        var line = String.new()
+        cells.each_cell(text, 4) { c =>
+            line.push_str("{c.from}-{c.to}@{c.column}+{c.wide} ")
+            true
+        }
+        print("{text:?}: {line}wide {cells.width(text, 4)}")
+        var at = 0usize
+        while at < text.len {
+            let to = cells.after(text, at)
+            assert(cells.before(text, to) == at)
+            assert(cells.at_column(text, f32(cells.column_of(text, at, 4)), 4) == at)
+            at = to
+        }
+    }
+}
+
+writing() {
+    var d = Document.new("")
+    type_all(edit d, "main() \u{7B}\nlet s = \"hi\"\nprint(s)")
+    show("typed", d)
+    there_and_back("typed", edit d)
+    d.go(Spot(1, 4), false)
+    d.go(Spot(2, 12), true)
+    d.comment("//")
+    show("comment", d)
+    d.comment("//")
+    d.indent(false)
+    show("no comment, further in", d)
+    d.indent(true)
+    d.carry(true)
+    show("carried up", d)
+    d.double(false)
+    show("twice", d)
+    d.remove_lines()
+    show("removed", d)
+    there_and_back("all", edit d)
+    d.go(Spot(1, 100.min(d.lines[1].len)), false)
+    type_all(edit d, "\nif x \u{7B}\ny\n\u{7D}")
+    show("block", d)
+    d.select_all()
+    d.typed("(")
+    show("around", d)
+    there_and_back("around", edit d)
+}
+
+moving() {
+    var d = Document.new("one two_three  four.five\n\n    in\nlast")
+    d.go(Spot(0, 0), false)
+    var line = String.new()
+    for _ in 0..<9 { d.step(false, true, false); line.push_str("{d.at.line}:{d.at.at} ") }
+    for _ in 0..<9 { d.step(true, true, false); line.push_str("{d.at.line}:{d.at.at} ") }
+    print("words {line}")
+    d.go(Spot(0, 6), false)
+    line.clear()
+    for _ in 0..<4 { d.move_lines(1, false); line.push_str("{d.at.line}:{d.at.at} ") }
+    for _ in 0..<4 { d.move_lines(-1, false); line.push_str("{d.at.line}:{d.at.at} ") }
+    print("lines {line}")
+    d.go(Spot(2, 6), false)
+    d.home(false)
+    let first = d.at.at
+    d.home(false)
+    print("home {first} {d.at.at}, word {d.word_at(Spot(0, 7)):?} {d.word_at(Spot(0, 13)):?} {d.word_at(Spot(1, 0)):?}")
+    d.go(Spot(2, 4), false)
+    d.backspace(false)
+    d.backspace(true)
+    show("erased", d)
+    d.go(Spot(1, 0), false)
+    let taken = d.cut()
+    d.paste(taken, true)
+    d.paste("a\r\nb", false)
+    show("pasted", d)
+    d.become("one two_three  four.five\na\nb!\nlast\n")
+    show("became", d)
+    d.become("")
+    show("became nothing", d)
+    d.become("x\ny")
+    show("became something", d)
+    there_and_back("became", edit d)
+    var e = Document.new("f(a[1], \")\") \u{7B}\n    x()\n\u{7D}")
+    e.go(Spot(0, 1), false)
+    print("{e.brackets(s => s != Spot(0, 9)):?}")
+    e.go(Spot(2, 1), false)
+    print("{e.brackets(s => true):?}")
+    var tabs = Document.new("a\n\tb\n\t\tc")
+    var two = Document.new("a\n  b\n    c\n  d")
+    print("tabs {tabs.spaces} {tabs.tab}, spaces {two.spaces} {two.tab}")
+}
+
+// Many changes at random places. Undoing all has to give the first text.
+random() {
+    var seed = 7u32
+    let next = (below: usize) => {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        usize(seed >> 8) % below.max(1)
+    }
+    var good = 0
+    for _ in 0..<40 {
+        let start = "fn a() \u{7B}\n    é漢👍🏽 \"x\"\n\n\tend\n\u{7D}"
+        var d = Document.new(start)
+        for _ in 0..<60 {
+            let line = next(d.lines.len)
+            let at = document.floor(d.lines[line], next(d.lines[line].len + 1))
+            d.go(Spot(line, at), next(3) == 0)
+            when next(16) {
+                0 -> d.typed("\u{7D}")
+                1 -> d.typed("(")
+                2 | 3 -> d.typed("w")
+                4 -> d.enter()
+                5 -> d.backspace(next(2) == 0)
+                6 -> d.delete(next(2) == 0)
+                7 -> d.indent(next(2) == 0)
+                8 -> d.comment("#")
+                9 -> d.carry(next(2) == 0)
+                10 -> d.double(next(2) == 0)
+                11 -> d.remove_lines()
+                12 -> { if next(2) == 0 { d.paste("1\n2\n", true) } else { d.paste("1\n2\n漢", false) } }
+                13 -> d.new_line(next(2) == 0)
+                14 -> d.become("fn b\n    x\n\n\u{7D}\n")
+                else -> { d.undo() }
+            }
+            for s in [d.at, d.from] {
+                assert(s.line < d.lines.len and s.at <= d.lines[s.line].len)
+                assert(document.floor(d.lines[s.line], s.at) == s.at)
+            }
+        }
+        while d.redo() { }
+        let now = d.text()
+        while d.undo() { }
+        if d.text() == start and not d.is_changed() { good += 1 }
+        while d.redo() { }
+        if d.text() == now { good += 1 }
+    }
+    print("random: {good} of 80 good")
+}
+
+colors() {
+    let book = Book.new()
+    let code = [
+        ("ae", "export fill(edit b: Vec[u8], n: usize) \u{7B} // all\n    let s = \"a \u{7B}n + f(1)\u{7D} \\n\"\n    /* one /* two */\n    */ b.len = MAX_SIZE\n\u{7D}"),
+        ("rs", "fn a<'a>(x: &'a str) -> char \u{7B} println!(\"\u{7B}x\u{7D}\"); 'c' \u{7D} r#\"a \"b\" \"#"),
+        ("py", "def f(x):  # note\n    \"\"\"long\n    text\"\"\"\n    return x.y + 0x1F"),
+        ("json", "\u{7B}\"name\": [1.5, true, \"x\"]\u{7D}"),
+        ("toml", "[package]\nname = \"a\" # b"),
+        ("yaml", "- on: push\n  jobs: 3"),
+        ("md", "# Title\nsome `code` and **bold** [a](b)\n```py\nif x: pass\n```\nend"),
+        ("html", "<p class=\"a\">x &amp; y</p><!-- n\n -->"),
+        ("diff", "+ a\n- b"),
+        ("sh", "if [ $HOME ]; then echo \"a#b\" # c"),
+        ("zzz", "just text")
+    ]
+    var parts = Vec[syntax.Part].new()
+    for (ends, text) in code {
+        var state = 0u32
+        for line in text.split("\n") {
+            state = syntax.scan(book, book.named(ends) else 0, line, state, edit parts)
+            var said = String.new()
+            var from = 0usize
+            for p in parts {
+                if p.kind != Plain { said.push_str("{p.kind:?}<{line[from..<p.to]}> ") }
+                from = p.to
+            }
+            assert(from == line.len)
+            print("{ends}: {said}")
+        }
+        print("{ends}: goes on with {state}")
+    }
+}
+
+finding() {
+    let d = Document.new("One two one\nÉone\nonone")
+    var s = find.Search.new()
+    for text in ["one", "One", "ne\n", ""] {
+        s.look(d, text, () => false)
+        var line = String.new()
+        for f in s.found { line.push_str("{f.from.line}:{f.from.at}-{f.to.at} ") }
+        print("find {text:?}: {line}")
+    }
+    var names = ["src/screen.ae", "src/search.ae", "README.md", "docs/scr/een.txt", "tests/run.rs"]
+    for typed in ["scr", "see", "rm", "tr", "zz"] {
+        var best = Vec[(i32, usize)].new()
+        for (i, n) in names.enumerate() { if find.fits(n, typed) is Some(p) { best.push((p, i)) } }
+        best.sort_by((a, b) => b.0.cmp(a.0))
+        var line = String.new()
+        for (_, i) in best { line.push_str("{names[i]} ") }
+        print("{typed}: {line}")
+    }
+}
+
+main() {
+    letters()
+    writing()
+    moving()
+    random()
+    finding()
+    colors()
+}

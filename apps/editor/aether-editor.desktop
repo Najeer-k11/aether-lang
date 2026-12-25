@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AETHER Editor
+Comment=A fast code editor
+Exec=HOME/.local/bin/aether-editor %F
+Icon=aether-editor
+Categories=Development;TextEditor;
+MimeType=text/plain;
+StartupWMClass=aether-editor

@@ -1,0 +1,418 @@
+// Gives colors to code, line by line. What a line starts in, such as a long
+// comment, is a number that the line before it returns.
+import editor.languages.{Kind, Language, Book}
+
+// Up to `to`, starting where the part before ends
+export type Part { export to: usize, export kind: Kind } can Copy, Eq, Debug
+
+// The lowest 8 bits say what goes on, the next 8 how deep it is, and all above
+// which language a block of code in Markdown has.
+const InComment: u32 = 1
+const InDouble: u32 = 2 // """
+const InSingle: u32 = 3 // '''
+const InBack: u32 = 4
+const InTag: u32 = 5
+
+add(edit parts: Vec[Part], to: usize, kind: Kind) {
+    let from = if parts.last() is Some(p) { p.to } else { 0 }
+    if to <= from { return }
+    if parts.len > 0 and parts[parts.len - 1].kind == kind { parts[parts.len - 1].to = to } else { parts.push(Part(to, kind)) }
+}
+
+is_letter(b: u8): bool = b >= 97 and b <= 122 or b >= 65 and b <= 90 or b == 95 or b >= 128
+is_digit(b: u8): bool = b >= 48 and b <= 57
+has_at(text: str, at: usize, part: str): bool = not part.is_empty() and at + part.len <= text.len and text.bytes()[at..<at + part.len] == part.bytes()
+find_from(text: str, at: usize, part: str): usize? {
+    if part.is_empty() { return None }
+    let (t, p) = (text.bytes(), part.bytes())
+    var i = at
+    while i + p.len <= t.len {
+        if t[i] == p[0] and t[i..<i + p.len] == p { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+// Finds the parts of a line and returns what the next line starts in.
+export scan(book: Book, number: usize, text: str, state: u32, edit parts: Vec[Part]): u32 {
+    parts.clear()
+    let l = book.all[number]
+    // A line that long isn't written by people.
+    if text.len > 20_000 {
+        add(edit parts, text.len, Plain)
+        return state
+    }
+    let next = when l.way {
+        Code | Data -> code(l, text, 0, text.len, state, edit parts, 0)
+        Markdown -> markdown(book, text, state, edit parts)
+        Markup -> markup(l, text, state, edit parts)
+        Changes -> {
+            let kind: Kind = if text.starts_with("+") { Added } else if text.starts_with("-") { Removed } else if text.starts_with("@@") { Heading } else { Plain }
+            add(edit parts, text.len, kind)
+            0
+        }
+    }
+    add(edit parts, text.len, Plain)
+    next
+}
+
+// Goes on with a long comment. Returns where it ends, or the end of the line,
+// and how deep it still is.
+comment(l: Language, text: str, from: usize, end: usize, deep: u32): (usize, u32) {
+    var (i, deep) = (from, deep)
+    while i < end {
+        if has_at(text, i, l.close) {
+            i += l.close.len
+            deep -= 1
+            if deep == 0 { return (i, 0) }
+        } else if l.nested and has_at(text, i, l.open) {
+            i += l.open.len
+            deep += 1
+        } else { i += 1 }
+    }
+    (end, deep)
+}
+
+// Goes on with text until `close`. Returns whether it has ended, and where.
+quoted(l: Language, text: str, from: usize, end: usize, close: str, raw: bool, edit parts: Vec[Part], level: i32): (bool, usize) {
+    let b = text.bytes()
+    var i = from
+    while i < end {
+        if has_at(text, i, close) and i + close.len <= end {
+            add(edit parts, i + close.len, Text)
+            return (true, i + close.len)
+        }
+        if b[i] == 92 and not raw {
+            add(edit parts, i, Text)
+            // \n, \x41 or \u{1F600}
+            var to = i + 2
+            if i + 1 < end and b[i + 1] == 120 { to = i + 4 }
+            if i + 2 < end and b[i + 1] == 117 and b[i + 2] == 123 {
+                to = i + 3
+                while to < end and b[to] != 125 and b[to] != 34 { to += 1 }
+                if to < end and b[to] == 125 { to += 1 }
+            }
+            i = to.min(end)
+            while i < end and b[i] & 0xC0 == 0x80 { i += 1 }
+            add(edit parts, i, Escape)
+            continue
+        }
+        if not raw and has_at(text, i, l.inserts) and level < 4 {
+            let start = i + l.inserts.len
+            if start < end and b[start] == 123 {
+                // {{ is a sign
+                add(edit parts, i, Text)
+                i = start + 1
+                add(edit parts, i, Escape)
+                continue
+            }
+            // Up to the bracket that closes it
+            var (deep, to) = (1, start)
+            while to < end {
+                if b[to] == 123 { deep += 1 } else if b[to] == 125 {
+                    deep -= 1
+                    if deep == 0 { break }
+                }
+                to += 1
+            }
+            if to < end {
+                add(edit parts, i, Text)
+                add(edit parts, start, Escape)
+                code(l, text, start, to, 0, edit parts, level + 1)
+                add(edit parts, to + 1, Escape)
+                i = to + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    add(edit parts, end, Text)
+    (false, end)
+}
+
+code(l: Language, text: str, from: usize, end: usize, state: u32, edit parts: Vec[Part], level: i32): u32 {
+    let b = text.bytes()
+    var i = from
+    let kept = state & 0xFFFF_0000
+    let mode = state & 255
+    if mode == InComment {
+        let (to, deep) = comment(l, text, 0, end, (state >> 8 & 255).max(1))
+        add(edit parts, to, Comment)
+        if deep > 0 { return kept | deep.min(255) << 8 | InComment }
+        i = to
+    } else if mode != 0 {
+        let close = when mode { InDouble -> "\"\"\"", InSingle -> "'''", else -> "`" }
+        let (done, to) = quoted(l, text, 0, end, close, false, edit parts, level)
+        if not done { return state }
+        i = to
+    }
+    let first = i
+    if l.way == Data and level == 0 and i == 0 { i = data_start(text, end, edit parts) }
+    var fresh = true // whether a word that starts a line is next
+    while i < end {
+        let c = b[i]
+        if c == 32 or c == 9 {
+            i += 1
+            continue
+        }
+        // Everything between two parts is plain or a sign.
+        if has_at(text, i, l.line) and (l.line != "#" or i == first or b[i - 1] == 32 or b[i - 1] == 9 or l.way == Code and b[i - 1] == 59) {
+            add(edit parts, i, Plain)
+            add(edit parts, end, Comment)
+            return kept
+        }
+        if has_at(text, i, l.open) {
+            add(edit parts, i, Plain)
+            let (to, deep) = comment(l, text, i + l.open.len, end, 1)
+            add(edit parts, to, Comment)
+            if deep > 0 { return kept | deep.min(255) << 8 | InComment }
+            i = to
+            continue
+        }
+        if c == 34 or c == 39 or c == 96 {
+            let sign = if c == 34 { "\"" } else if c == 39 { "'" } else { "`" }
+            if c == 96 and l.back or c != 96 and l.quotes.contains(sign) {
+                add(edit parts, i, Plain)
+                let three = if c == 34 { "\"\"\"" } else { "'''" }
+                if l.long and c != 96 and has_at(text, i, three) {
+                    let (done, to) = quoted(l, text, i + 3, end, three, false, edit parts, level)
+                    if not done { return kept | (if c == 34 { InDouble } else { InSingle }) }
+                    i = to
+                    continue
+                }
+                // A lifetime in Rust, such as 'a, isn't text.
+                if c == 39 and l.name == "Rust" and i + 2 < end and is_letter(b[i + 1]) and b[i + 2] != 39 {
+                    i += 1
+                    while i < end and (is_letter(b[i]) or is_digit(b[i])) { i += 1 }
+                    add(edit parts, i, Builtin)
+                    continue
+                }
+                let (done, to) = quoted(l, text, i + 1, end, sign, false, edit parts, level)
+                if not done and c == 96 { return kept | InBack }
+                // The names in JSON
+                if l.name == "JSON" and text[to..<end].trim_start().starts_with(":") {
+                    parts.pop()
+                    while parts.last() is Some(p) and p.to > i { parts.pop() }
+                    add(edit parts, to, Property)
+                }
+                i = to
+                continue
+            }
+        }
+        if is_digit(c) {
+            add(edit parts, i, Plain)
+            i += 1
+            while i < end and (is_letter(b[i]) or is_digit(b[i]) or b[i] == 46 and i + 1 < end and is_digit(b[i + 1])) { i += 1 }
+            add(edit parts, i, Number)
+            continue
+        }
+        if is_letter(c) or c == 64 and i + 1 < end and is_letter(b[i + 1]) or c == 36 and l.name == "Shell" or c == 35 and l.name == "C" {
+            add(edit parts, i, Plain)
+            let start = i
+            i += 1
+            while i < end and (is_letter(b[i]) or is_digit(b[i]) or b[i] == 45 and l.name == "CSS") { i += 1 }
+            let word = text[start..<i]
+            let after_dot = start > from and b[start - 1] == 46 and (start < from + 2 or b[start - 2] != 46)
+            let kind: Kind = if c == 64 or c == 35 { Builtin } else if c == 36 { Property } else { kind_of_word(l, word, after_dot, text[i..<end]) }
+            // r"\d" and r#"a "word""#
+            if (word == "r" or word == "br") and i < end and (b[i] == 34 or b[i] == 35) and l.types {
+                var signs = 0usize
+                while i + signs < end and b[i + signs] == 35 { signs += 1 }
+                if i + signs < end and b[i + signs] == 34 {
+                    let close: String = "\"{"#".repeat(signs)}"
+                    let (_, to) = quoted(l, text, i + signs + 1, end, close, true, edit parts, level)
+                    i = to
+                    continue
+                }
+            }
+            add(edit parts, i, kind)
+            fresh = false
+            continue
+        }
+        // Signs, but not the start of something else
+        add(edit parts, i, Plain)
+        i += 1
+        while i < end and b[i] & 0xC0 == 0x80 { i += 1 }
+        add(edit parts, i, Sign)
+    }
+    add(edit parts, end, Plain)
+    kept
+}
+
+kind_of_word(l: Language, word: str, after_dot: bool, rest: str): Kind {
+    let calls = rest.starts_with("(") or rest.starts_with("!(") or rest.starts_with("::<")
+    if not after_dot or l.name == "SQL" {
+        if l.words.get(String.from(word)) is Some(k) { return k }
+    }
+    if l.way == Data { return Kind.Plain }
+    let first = word.bytes()[0]
+    if first >= 65 and first <= 90 and l.types {
+        // MAX_SIZE, but not T
+        if word.len > 1 and word.bytes().all(b => b >= 65 and b <= 90 or b == 95 or is_digit(b)) { return Constant }
+        return Type
+    }
+    if calls or l.name == "AETHER" and rest.starts_with("[") and rest.contains("](") and not after_dot { return Function }
+    if after_dot { return Property }
+    if l.name == "CSS" and rest.trim_start().starts_with(":") { return Property }
+    Kind.Plain
+}
+
+// The name at the start of a line in TOML, YAML and settings. Returns where it
+// ends.
+data_start(text: str, end: usize, edit parts: Vec[Part]): usize {
+    let b = text.bytes()
+    var i = 0usize
+    while i < end and (b[i] == 32 or b[i] == 9 or b[i] == 45 and i + 1 < end and b[i + 1] == 32) { i += 1 }
+    if i < end and b[i] == 91 and text.trim_end().ends_with("]") and not text.contains(",") and not text.contains("\"") {
+        add(edit parts, end, Heading)
+        return end
+    }
+    let start = i
+    while i < end and (is_letter(b[i]) or is_digit(b[i]) or b[i] == 45 or b[i] == 46 or b[i] == 34) { i += 1 }
+    if i == start { return 0 }
+    let rest = text[i..<end].trim_start()
+    if rest.starts_with("=") or rest.starts_with(":") or i < end and b[i] == 32 and start == 0 {
+        add(edit parts, start, Sign)
+        add(edit parts, i, Property)
+        return i
+    }
+    0
+}
+
+markdown(book: Book, text: str, state: u32, edit parts: Vec[Part]): u32 {
+    let start = text.trim_start()
+    // A block of code: the number of its language, and what that goes on with
+    if state >> 16 != 0 {
+        if start.starts_with("```") {
+            add(edit parts, text.len, Sign)
+            return 0
+        }
+        let n = usize(state >> 16) - 1
+        if n > 0 and book.all[n].way != Markdown { return code(book.all[n], text, 0, text.len, state, edit parts, 0) }
+        add(edit parts, text.len, Text)
+        return state
+    }
+    if start.starts_with("```") {
+        let name = start[3..<start.len].trim()
+        add(edit parts, text.len - start.len + 3, Sign)
+        add(edit parts, text.len, Type)
+        return u32(book.named(name) else 0) + 1 << 16
+    }
+    if start.starts_with("#") and text.len - start.len < 4 and start.trim_start().contains(" ") {
+        add(edit parts, text.len, Heading)
+        return 0
+    }
+    let b = text.bytes()
+    var i = 0usize
+    if start.starts_with("- ") or start.starts_with("* ") or start.starts_with("> ") or start.starts_with("+ ") {
+        i = text.len - start.len + 1
+        add(edit parts, i, Sign)
+    }
+    while i < b.len {
+        let c = b[i]
+        if c == 92 {
+            add(edit parts, i, Plain)
+            i = (i + 2).min(b.len)
+            while i < b.len and b[i] & 0xC0 == 0x80 { i += 1 }
+            add(edit parts, i, Escape)
+            continue
+        }
+        if c == 96 {
+            if find_from(text, i + 1, "`") is Some(to) {
+                add(edit parts, i, Plain)
+                add(edit parts, to + 1, Text)
+                i = to + 1
+                continue
+            }
+        }
+        if c == 42 and has_at(text, i, "**") {
+            if find_from(text, i + 2, "**") is Some(to) {
+                add(edit parts, i, Plain)
+                add(edit parts, to + 2, Strong)
+                i = to + 2
+                continue
+            }
+        }
+        if c == 91 {
+            // [text](place)
+            if find_from(text, i, "](") is Some(middle) {
+                if find_from(text, middle, ")") is Some(to) {
+                    add(edit parts, i, Plain)
+                    add(edit parts, i + 1, Sign)
+                    add(edit parts, middle, Strong)
+                    add(edit parts, middle + 2, Sign)
+                    add(edit parts, to, Link)
+                    add(edit parts, to + 1, Sign)
+                    i = to + 1
+                    continue
+                }
+            }
+        }
+        if c == 104 and (has_at(text, i, "https://") or has_at(text, i, "http://")) {
+            add(edit parts, i, Plain)
+            while i < b.len and b[i] > 32 and b[i] != 41 and b[i] != 62 { i += 1 }
+            add(edit parts, i, Link)
+            continue
+        }
+        i += 1
+    }
+    0
+}
+
+markup(l: Language, text: str, state: u32, edit parts: Vec[Part]): u32 {
+    let b = text.bytes()
+    var i = 0usize
+    var inside = state & 255 == InTag
+    if state & 255 == InComment {
+        let (to, deep) = comment(l, text, 0, text.len, 1)
+        add(edit parts, to, Comment)
+        if deep > 0 { return state }
+        i = to
+    }
+    while i < b.len {
+        let c = b[i]
+        if not inside {
+            if has_at(text, i, l.open) {
+                add(edit parts, i, Plain)
+                let (to, deep) = comment(l, text, i + l.open.len, text.len, 1)
+                add(edit parts, to, Comment)
+                if deep > 0 { return InComment }
+                i = to
+                continue
+            }
+            if c == 60 and i + 1 < b.len and (is_letter(b[i + 1]) or b[i + 1] == 47 or b[i + 1] == 33 or b[i + 1] == 63) {
+                add(edit parts, i, Plain)
+                i += 2
+                add(edit parts, if is_letter(b[i - 1]) { i - 1 } else { i }, Sign)
+                while i < b.len and (is_letter(b[i]) or is_digit(b[i]) or b[i] == 45 or b[i] == 58) { i += 1 }
+                add(edit parts, i, Keyword)
+                inside = true
+                continue
+            }
+            if c == 38 {
+                if find_from(text, i, ";") is Some(to) and to < i + 10 {
+                    add(edit parts, i, Plain)
+                    i = to + 1
+                    add(edit parts, i, Escape)
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        add(edit parts, i, Plain)
+        if c == 62 {
+            i += 1
+            add(edit parts, i, Sign)
+            inside = false
+        } else if c == 34 or c == 39 {
+            let sign = if c == 34 { "\"" } else { "'" }
+            i = if find_from(text, i + 1, sign) is Some(to) { to + 1 } else { b.len }
+            add(edit parts, i, Text)
+        } else if is_letter(c) {
+            while i < b.len and (is_letter(b[i]) or is_digit(b[i]) or b[i] == 45 or b[i] == 58) { i += 1 }
+            add(edit parts, i, Property)
+        } else { i += 1 }
+    }
+    if inside { InTag } else { 0 }
+}

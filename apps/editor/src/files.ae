@@ -1,0 +1,142 @@
+// Files and folders, as the editor needs them.
+import core.ptr
+import std.{env, fs}
+
+// What the system knows about a file, on Linux for x86-64
+@repr(C)
+type Facts {
+    device: u64, number: u64, links: u64, mode: u32, user: u32, group: u32, unused: u32, kind: u64
+    size: i64, block: i64, blocks: i64, read: [i64; 2], changed: [i64; 2], moved: [i64; 2], more: [i64; 3]
+}
+
+extern "c" {
+    open_folder(name: str): *var u8 = "opendir"
+    next_entry(folder: *var u8): *u8 = "readdir"
+    close_folder(folder: *var u8): i32 = "closedir"
+    ask(name: str, edit facts: Facts): i32 = "stat"
+    allow(name: str, mode: u32): i32 = "chmod"
+    rename_file(from: str, to: str): i32 = "rename"
+    delete_file(name: str): i32 = "unlink"
+    real_name(name: str, edit to: [u8]): *var u8 = "realpath"
+    my_number(): u32 = "geteuid"
+    process(): i32 = "getpid"
+    set_variable(name: str, value: str, again: i32): i32 = "setenv"
+}
+
+export set_env(name: str, value: str) { trust "there are no other threads yet" { set_variable(name, value, 1) } }
+
+export type Item { export name: String, export folder: bool } can Copy
+
+// When a file was changed, and its size. It differs if somebody else writes it.
+export type Mark { size: i64, second: i64, part: i64, number: u64 } can Eq, Copy, Debug
+
+facts(name: str): Facts? {
+    var f = Facts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [0; 2], [0; 2], [0; 2], [0; 3])
+    trust "it has the size that the system writes" { if ask(name, edit f) != 0 { return None } }
+    Some(f)
+}
+
+export mark(name: str): Mark? {
+    let Some(f) = facts(name) else { return None }
+    Some(Mark(f.size, f.changed[0], f.changed[1], f.number))
+}
+export is_folder(name: str): bool = if facts(name) is Some(f) { f.mode & 0o170000 == 0o040000 } else { false }
+
+// The whole name of a file, without links, . and .. in it
+export whole_name(name: str): String {
+    var buffer = Vec[u8].filled(0, len: 4097)
+    trust "the longest name has 4096 bytes" {
+        if not real_name(name, edit buffer).is_null() { return String.from(text_of(buffer)) }
+    }
+    if name.starts_with("/") { return String.from(name) }
+    // It doesn't exist yet, but its folder may.
+    let (folder, file) = parts(name)
+    trust "the longest name has 4096 bytes" {
+        if not real_name(if folder.is_empty() { "." } else { folder }, edit buffer).is_null() { return "{text_of(buffer)}/{file}" }
+    }
+    String.from(name)
+}
+
+text_of(b: [u8]): str {
+    var n = 0usize
+    while n < b.len and b[n] != 0 { n += 1 }
+    str.from_utf8(b[0..<n]) else ""
+}
+
+// The folder of a file, and its name in there
+export parts(name: str): (str, str) {
+    let b = name.bytes()
+    var i = b.len
+    while i > 0 and b[i - 1] != 47 { i -= 1 }
+    (name[0..<(if i > 1 { i - 1 } else { i })], name[i..<name.len])
+}
+
+// What is in a folder: folders first, by their names
+export list(folder: str): Vec[Item] {
+    var found = Vec[Item].new()
+    trust "every entry is only used until the next one" {
+        let d = open_folder(folder)
+        if d.is_null() { return found }
+        while true {
+            let e = next_entry(d)
+            if e.is_null() { break }
+            // The kind and the name are at these places of an entry.
+            let kind = e.offset(18).read()
+            let name = ptr.text(e.offset(19))
+            if name.is_empty() or name == "." or name == ".." { continue }
+            // Links say what they are only when they are followed.
+            let folder = if kind == 10 or kind == 0 { is_folder("{folder}/{name}") } else { kind == 4 }
+            found.push(Item(String.from(name), folder))
+        }
+        close_folder(d)
+    }
+    found.sort_by((a, b) => {
+        if a.folder != b.folder { return if a.folder { Less } else { Greater } }
+        a.name.to_lowercase().cmp(b.name.to_lowercase())
+    })
+    found
+}
+
+// Folders whose files nobody wants to open by their name
+export is_hidden(name: str): bool = when name {
+    ".git" | "node_modules" | "target" | "build" | ".dart_tool" | "__pycache__" | ".venv" | ".gradle" | ".idea" | ".cache" | ".next" | "dist" -> true
+    else -> false
+}
+
+export type Problem { export text: String } can Debug
+
+// Reads a file that is text.
+export read(name: str): String ! Problem {
+    if is_folder(name) { fail Problem(String.from("this is a folder")) }
+    let bytes = fs.read(name) catch { e -> fail Problem("{e}") }
+    if bytes.contains(0) { fail Problem(String.from("this isn't text")) }
+    let text = str.from_utf8(bytes) else { fail Problem(String.from("this isn't text in UTF-8")) }
+    String.from(text)
+}
+
+wrote(name: str, text: str): bool {
+    fs.write(name, text.bytes()) catch { _ -> return false }
+    true
+}
+
+// Writes a file so that either the old or the new one is there if the power
+// goes. Files that somebody else owns, or that have several names, are written
+// in place, because a new file would change that.
+export write(name: str, text: str) ! Problem {
+    let name = whole_name(name)
+    let old = facts(name)
+    let own = if old is Some(f) { trust "this only asks" { f.user == my_number() } and f.links == 1 } else { true }
+    if own {
+        let (folder, file) = parts(name)
+        let number = trust "this only asks" { process() }
+        let part: String = "{folder}/.{file}.{number}.part"
+        if wrote(part, text) {
+            trust "these only need the names" {
+                let kept = if old is Some(f) { allow(part, f.mode & 0o7777) == 0 } else { true }
+                if kept and rename_file(part, name) == 0 { return }
+            }
+        }
+        trust "this only needs the name" { delete_file(part) }
+    }
+    fs.write(name, text.bytes()) catch { e -> fail Problem("{e}") }
+}

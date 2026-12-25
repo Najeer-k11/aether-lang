@@ -183,7 +183,7 @@ aetherc build shop -o shop/shop
 
 prints `2 things for 7.70`.
 
-[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines.
+[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines, and [`apps/editor`](../apps/editor/) a code editor in about 3,000.
 
 ## 6. Colors in the editor
 

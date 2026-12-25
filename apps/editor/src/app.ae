@@ -1,0 +1,723 @@
+// The editor: its files, and everything around them.
+import std.{env, fs, ui}
+import std.ui.{Rect, Point, Color, KeyPress, gpu}
+import editor.{cells, config, document, files, find, keys, pane, tree}
+import editor.config.Config
+import editor.document.{Document, Spot}
+import editor.keys.Command
+import editor.languages.Book
+import editor.pane.Pane
+import editor.tree.{Tree, Walk}
+
+// What has the keys instead of the file
+type Mode = Text | Finding | Replacing | Line | Name | Files | Orders | Ask
+Mode can Eq, Copy
+
+export type App {
+    config: Config, book: Book
+    panes: Vec[Pane], shown: usize
+    size: f32
+    tree: Tree, sidebar: bool, side: f32 // how far it is open
+    walk: Walk
+    mode: Mode
+    field: Document, other: Document     // what is typed: to find, a name or a number; and to replace it with
+    second: bool                         // the second field has the cursor
+    sought: String                       // what was looked for last
+    list: Vec[usize], chosen: usize, listed: (u64, usize) // in the list: numbers of files or commands
+    list_scroll: ui.Scroll
+    leaving: bool                        // the app ends after the questions
+    copied: String                       // a whole line that was copied, to paste it as one
+    said: String, said_at: f64
+    looked: f64
+    title: String
+}
+
+const Bottom: f32 = 24.0
+
+App has {
+    export new(config: Config, root: str): App = App(
+        copy config, Book.new(), Vec[Pane].new(), 0, config.font_size, Tree.new(root), config.sidebar, if config.sidebar { 1.0 } else { 0.0 },
+        Walk.new(root), Text, Document.field(), Document.field(), false, String.new(), Vec[usize].new(), 0, (0, 0), ui.Scroll.new(),
+        false, String.new(), String.new(), 0.0, 0.0, String.new()
+    )
+
+    say(edit self, text: str) {
+        self.said = String.from(text)
+        self.said_at = ui.seconds()
+        ui.redraw_after(4.0)
+    }
+
+    // Opens a file, or shows it if it is open. `line` counts from 1.
+    export open(edit self, name: str, line: usize) {
+        let whole = files.whole_name(name)
+        var found = self.panes.len
+        for (i, p) in self.panes.enumerate() { if p.file == whole { found = i } }
+        if found == self.panes.len {
+            let text = if files.mark(whole).is_none() { String.new() } else {
+                files.read(whole) catch {
+                    e -> {
+                        self.say("{name}: {e.text}")
+                        return
+                    }
+                }
+            }
+            var pane = Pane.new(text, whole, self.book)
+            if text.is_empty() and self.config.tab is Some(n) { pane.doc.tab = n }
+            // An empty new file makes room for it.
+            if self.panes.len == 1 and self.panes[0].file.is_empty() and not self.panes[0].doc.is_changed() { self.panes.pop() }
+            found = if self.panes.is_empty() { 0 } else { self.shown + 1 }
+            self.panes.insert(found, move pane)
+        }
+        self.shown = found
+        if line > 0 { self.to_line(line) }
+        ui.animate()
+    }
+
+    export new_file(edit self) {
+        var pane = Pane.new("", "", self.book)
+        if self.config.tab is Some(n) { pane.doc.tab = n }
+        let at = if self.panes.is_empty() { 0 } else { self.shown + 1 }
+        self.panes.insert(at, move pane)
+        self.shown = at
+    }
+
+    to_line(edit self, line: usize) {
+        let n = line.max(1).min(self.panes[self.shown].doc.lines.len) - 1
+        self.panes[self.shown].show(Spot(n, 0), Spot(n, 0))
+    }
+
+    show(edit self, i: usize) {
+        self.shown = i
+        self.mode = Text
+        self.panes[i].look_at_file()
+    }
+
+    // Closes a file, or asks if something would be lost.
+    close(edit self, i: usize) {
+        self.shown = i
+        if self.panes[i].doc.is_changed() {
+            let can_save = self.config.autosave and not self.panes[i].file.is_empty() and not self.panes[i].stale
+            let empty = self.panes[i].file.is_empty() and self.panes[i].doc.end() == Spot(0, 0)
+            if not empty and not (can_save and self.panes[i].save()) {
+                self.mode = Ask
+                return
+            }
+        }
+        self.drop_shown()
+    }
+    drop_shown(edit self) {
+        self.panes.remove(self.shown)
+        self.mode = Text
+        if self.panes.is_empty() { self.new_file() } else if self.shown > 0 { self.shown -= 1 }
+        if self.leaving { self.leave() }
+    }
+    // Closes all files one after the other, and then the window.
+    leave(edit self) {
+        self.leaving = true
+        for i in 0..<self.panes.len {
+            if self.panes[i].doc.is_changed() {
+                self.close(i)
+                return
+            }
+        }
+        ui.close()
+    }
+
+    save(edit self) {
+        let p = self.shown
+        if self.panes[p].file.is_empty() {
+            self.ask_name()
+            return
+        }
+        self.panes[p].look_at_file()
+        if self.panes[p].stale {
+            self.mode = Ask
+            return
+        }
+        if self.panes[p].save() { self.say("Saved") } else { self.say(copy self.panes[p].problem) }
+    }
+    ask_name(edit self) {
+        self.mode = Name
+        let file = self.panes[self.shown].file
+        self.fill_field(if file.is_empty() { "{self.tree.root}/" } else { copy file })
+        self.field.go(self.field.end(), false)
+    }
+    save_as(edit self, name: str) {
+        let whole = files.whole_name(name)
+        if whole.is_empty() or whole.ends_with("/") { return }
+        if whole != self.panes[self.shown].file and files.mark(whole).is_some() {
+            self.say("There is a file with this name already")
+            return
+        }
+        let p = self.shown
+        let old = copy self.panes[p].file
+        self.panes[p].file = copy whole
+        if self.panes[p].save() {
+            let language = self.book.of_file(whole, self.panes[p].doc.lines[0])
+            self.panes[p].speak(self.book, language)
+            self.mode = Text
+            self.say("Saved")
+            if self.leaving { self.leave() }
+        } else {
+            self.say(copy self.panes[p].problem)
+            self.panes[p].file = move old
+        }
+    }
+
+    fill_field(edit self, text: String) {
+        self.field.select_all()
+        self.field.insert(text)
+        self.field.select_all()
+    }
+
+    run(edit self, c: Command) {
+        let p = self.shown
+        // In a field, these belong to it.
+        if self.mode != Text and self.mode != Ask {
+            if self.second { if keys.change(edit self.other, c, false) { return } } else if keys.change(edit self.field, c, false) { return }
+        }
+        if self.mode == Ask and c != Quit { return }
+        when c {
+            Cut | Copy -> {
+                let whole = not self.panes[p].doc.has_selected()
+                self.copied = if whole { self.panes[p].doc.taken() } else { String.new() }
+                keys.change(edit self.panes[p].doc, c, false)
+            }
+            Paste -> {
+                let whole = not self.copied.is_empty() and ui.clipboard() == self.copied
+                keys.change(edit self.panes[p].doc, c, whole)
+            }
+            Undo | Redo | SelectAll -> { keys.change(edit self.panes[p].doc, c, false) }
+            OpenFile -> self.open_list(Files)
+            Commands -> self.open_list(Orders)
+            NewFile -> self.new_file()
+            Save -> self.save()
+            SaveAs -> self.ask_name()
+            CloseTab -> self.close(p)
+            NextTab -> self.show((p + 1) % self.panes.len)
+            LastTab -> self.show((p + self.panes.len - 1) % self.panes.len)
+            Sidebar -> { self.sidebar = not self.sidebar }
+            Quit -> self.leave()
+            FindText | ReplaceText -> {
+                self.mode = if c == FindText { Finding } else { Replacing }
+                self.second = false
+                let (from, to) = self.panes[p].doc.selected()
+                let text = if from.line == to.line and from != to { self.panes[p].doc.selected_text() } else { copy self.sought }
+                self.fill_field(text)
+            }
+            FindNext -> self.find_next(false)
+            FindLast -> self.find_next(true)
+            GoToLine -> {
+                self.mode = Line
+                self.fill_field(String.new())
+            }
+            GoToBracket -> {
+                if self.panes[p].doc.brackets(s => true) is Some((_, there)) { self.panes[p].show(there, there) }
+            }
+            SelectLine -> self.panes[p].doc.select_line()
+            Comment -> {
+                let sign = copy self.book.all[self.panes[p].language].line
+                if sign.is_empty() { self.say("This language has no comments of one line") } else { self.panes[p].doc.comment(sign) }
+            }
+            RemoveLines -> self.panes[p].doc.remove_lines()
+            LinesUp -> self.panes[p].doc.carry(true)
+            LinesDown -> self.panes[p].doc.carry(false)
+            DoubleUp -> self.panes[p].doc.double(true)
+            DoubleDown -> self.panes[p].doc.double(false)
+            LineBelow -> self.panes[p].doc.new_line(false)
+            LineAbove -> self.panes[p].doc.new_line(true)
+            Further -> self.shift(false)
+            Back -> self.shift(true)
+            Larger -> { self.size = (self.size + 1.0).min(80.0) }
+            Smaller -> { self.size = (self.size - 1.0).max(6.0) }
+            UsualSize -> { self.size = self.config.font_size }
+            Reload -> { if not self.panes[p].file.is_empty() and self.panes[p].reload() { self.say("Read again") } }
+            Settings -> {
+                let home = env.get("HOME") else ""
+                self.open("{home}/.config/aether/editor.conf", 0)
+            }
+        }
+        ui.animate()
+    }
+
+    // Moves whole lines, also if only a part of one is selected.
+    shift(edit self, back: bool) {
+        let p = self.shown
+        if not back and not self.panes[p].doc.has_selected() {
+            let at = self.panes[p].doc.at
+            self.panes[p].doc.go(Spot(at.line, document.margin(self.panes[p].doc.line())), false)
+            self.panes[p].doc.indent(false)
+        } else { self.panes[p].doc.indent(back) }
+    }
+
+    find_next(edit self, back: bool) {
+        let p = self.shown
+        if self.sought.is_empty() { return }
+        self.panes[p].search.look(self.panes[p].doc, self.sought, () => false)
+        let count = self.panes[p].search.found.len
+        if count == 0 { return }
+        let (from, to) = self.panes[p].doc.selected()
+        var i = self.panes[p].search.at_or_after(from)
+        let here = i < count and self.panes[p].search.found[i].from == from and self.panes[p].search.found[i].to == to
+        i = if back { (i + count - 1) % count } else if here { (i + 1) % count } else { i % count }
+        let f = self.panes[p].search.found[i]
+        self.panes[p].show(f.from, f.to)
+    }
+
+    replace_one(edit self, all: bool) {
+        let p = self.shown
+        let new = self.other.text()
+        self.panes[p].search.look(self.panes[p].doc, self.sought, () => false)
+        if all {
+            let count = self.panes[p].search.found.len
+            if count == 0 { return }
+            self.panes[p].doc.start()
+            for k in 0..<count {
+                let f = self.panes[p].search.found[count - 1 - k]
+                self.panes[p].doc.change(f.from, f.to, new)
+            }
+            let at = self.panes[p].search.found[0].from
+            self.panes[p].doc.at = at
+            self.panes[p].doc.from = at
+            self.panes[p].doc.finish()
+            self.say("{count} replaced")
+            return
+        }
+        let (from, to) = self.panes[p].doc.selected()
+        let i = self.panes[p].search.at_or_after(from)
+        if i < self.panes[p].search.found.len and self.panes[p].search.found[i] == find.Found(from, to) { self.panes[p].doc.replace(from, to, new) }
+        self.find_next(false)
+    }
+
+    // ---- Keys
+
+    key(edit self, k: KeyPress) {
+        let p = self.shown
+        if keys.command_of(k) is Some(c) {
+            // Enter with Ctrl replaces all in that field.
+            if self.mode == Replacing and c == LineBelow { self.replace_one(true) } else { self.run(c) }
+            return
+        }
+        when self.mode {
+            Text -> {
+                when k.key {
+                    Enter -> self.panes[p].doc.enter()
+                    Tab -> self.panes[p].doc.indent(k.shift)
+                    Escape -> { let at = self.panes[p].doc.at; self.panes[p].doc.go(at, false) }
+                    Up | Down -> { if k.ctrl { self.panes[p].scroll_lines(if k.key == Up { -1.0 } else { 1.0 }) } else { keys.press(edit self.panes[p].doc, k, 1) } }
+                    else -> { let page = self.panes[p].page(); keys.press(edit self.panes[p].doc, k, page) }
+                }
+            }
+            Ask -> {
+                when k.key {
+                    Enter -> self.answer(0)
+                    Escape -> self.answer(2)
+                    Letter('d') -> self.answer(1)
+                    else -> { }
+                }
+            }
+            else -> {
+                let listing = self.mode == Files or self.mode == Orders
+                when k.key {
+                    Escape -> { self.mode = Text; self.leaving = false }
+                    Enter -> self.enter(k.shift)
+                    Tab -> { if self.mode == Replacing { self.second = not self.second } }
+                    Up | Down -> {
+                        if listing and not self.list.is_empty() {
+                            let n = self.list.len
+                            self.chosen = if k.key == Up { (self.chosen + n - 1) % n } else { (self.chosen + 1) % n }
+                        } else if self.mode == Finding { self.find_next(k.key == Up) }
+                    }
+                    else -> { if self.second { keys.press(edit self.other, k, 1) } else { keys.press(edit self.field, k, 1) } }
+                }
+            }
+        }
+    }
+
+    enter(edit self, back: bool) {
+        when self.mode {
+            Finding -> self.find_next(back)
+            Replacing -> { if self.second { self.replace_one(false) } else { self.find_next(back) } }
+            Line -> {
+                let n = parse[usize](self.field.line()) else 0
+                if n > 0 { self.to_line(n) }
+                self.mode = Text
+            }
+            Name -> { let name = self.field.text(); self.save_as(name) }
+            Files -> {
+                self.mode = Text
+                if self.chosen < self.list.len {
+                    let name: String = "{self.tree.root}/{self.walk.found[self.list[self.chosen]]}"
+                    self.open(name, 0)
+                }
+            }
+            Orders -> {
+                self.mode = Text
+                if self.chosen < self.list.len { self.run(keys.shown(self.list[self.chosen]).0) }
+            }
+            else -> { }
+        }
+    }
+
+    // The answers to a question: save, or don't, or go on as before
+    answer(edit self, n: usize) {
+        let p = self.shown
+        let stale = self.panes[p].stale
+        self.mode = Text
+        when n {
+            0 -> {
+                if self.panes[p].file.is_empty() {
+                    self.ask_name()
+                    return
+                }
+                if self.panes[p].save() {
+                    if self.leaving { self.leave() } else { self.say("Saved") }
+                } else {
+                    self.say(copy self.panes[p].problem)
+                    self.leaving = false
+                }
+            }
+            1 -> { if stale and not self.leaving { self.panes[p].reload() } else { self.drop_shown() } }
+            else -> { self.leaving = false }
+        }
+    }
+
+    // ---- Lists: files and commands
+
+    open_list(edit self, mode: Mode) {
+        self.mode = mode
+        self.second = false
+        self.fill_field(String.new())
+        self.listed = (0, usize.MAX)
+        self.list_scroll = ui.Scroll.new()
+        if mode == Files and ui.seconds() - self.walk.started > 5.0 { self.walk = Walk.new(self.tree.root) }
+    }
+
+    // Finds what fits to what was typed, the best first.
+    fill_list(edit self) {
+        if self.mode == Files {
+            let start = gpu.seconds()
+            if not self.walk.go_on(() => gpu.seconds() - start > 0.004) { ui.animate() }
+        }
+        let count = if self.mode == Files { self.walk.found.len } else { keys.count() }
+        if self.listed == (self.field.times, count) { return }
+        let typed_more = self.listed.0 != self.field.times
+        self.listed = (self.field.times, count)
+        let typed = self.field.text()
+        var best = Vec[(i32, usize)].new()
+        for i in 0..<count {
+            let name = if self.mode == Files { self.walk.found[i].as_str() } else { keys.shown(i).1 }
+            if find.fits(name, typed) is Some(points) { best.push((points, i)) }
+        }
+        if typed.is_empty() and self.mode == Files {
+            best.sort_by((a, b) => self.walk.found[a.1].cmp(self.walk.found[b.1]))
+        } else { best.sort_by((a, b) => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }) }
+        self.list.clear()
+        for (_, i) in best { if self.list.len < 200 { self.list.push(i) } }
+        self.chosen = if typed_more { 0 } else { self.chosen.min(self.list.len.max(1) - 1) }
+    }
+
+    draw_list(edit self) {
+        self.fill_list()
+        let c = copy self.config
+        let size = c.font_size
+        let cell = ui.grid_size(pane.font_of(size))
+        let row = ui.whole_pixels(cell.y * 1.5)
+        let wide = (ui.size().x - 40.0).min(640.0)
+        let rows = f32(self.list.len).min(12.0)
+        let box = Rect(ui.whole_pixels((ui.size().x - wide) / 2.0), 48.0, wide, row * (rows + 1.0) + 22.0)
+        ui.shadow(box, ui.Black.alpha(0.45), blur: 28.0, radius: 10.0)
+        ui.fill(box, c.side, radius: 10.0)
+        ui.outline(box, c.here, radius: 10.0)
+        self.draw_field(Rect(box.x + 14.0, box.y + 8.0, wide - 28.0, row), false, if self.mode == Files { "Name of a file" } else { "Command" }, cell, size)
+        let area = Rect(box.x, box.y + row + 14.0, wide, row * rows)
+        let i = ui.input()
+        // The chosen one stays in sight.
+        let y = f64(f32(self.chosen) * row)
+        if i.key.is_some() { self.list_scroll = ui.Scroll.new(at: self.list_scroll.at.min(y).max(y + f64(row - area.h)).max(0.0)) }
+        let at = f32(self.list_scroll.at)
+        let most = (f32(self.list.len) * row - area.h).max(0.0)
+        self.list_scroll.at += f64(self.list_scroll.advance(area, at.min(most), most - at.min(most)))
+        let top = ui.whole_pixels(area.y - f32(self.list_scroll.at))
+        var clicked = false
+        ui.clip(area) {
+            for n in 0..<self.list.len {
+                let place = Rect(area.x + 6.0, top + f32(n) * row, wide - 12.0, row)
+                if place.y + row < area.y or place.y > area.y + area.h { continue }
+                if ui.hovered(place) {
+                    ui.fill(place, c.here.alpha(0.6), radius: 6.0)
+                    if i.pressed { self.chosen = n; clicked = true }
+                }
+                if n == self.chosen { ui.fill(place, c.here, radius: 6.0) }
+                let y = ui.whole_pixels(place.y + (row - cell.y) / 2.0)
+                let room = usize((wide - 40.0) / cell.x)
+                if self.mode == Files {
+                    let (folder, file) = files.parts(self.walk.found[self.list[n]])
+                    pane.draw_line(file, Point(place.x + 10.0, y), cell, size, 4, false, 0, room, usize.MAX, _ => c.ink)
+                    let used = cells.width(file, 4) + 2
+                    if used < room { pane.draw_line(folder, Point(place.x + 10.0 + f32(used) * cell.x, y), cell, size, 4, false, 0, room - used, usize.MAX, _ => c.number) }
+                } else {
+                    let (_, name, key) = keys.shown(self.list[n])
+                    pane.draw_line(name, Point(place.x + 10.0, y), cell, size, 4, false, 0, room, usize.MAX, _ => c.ink)
+                    pane.draw_line(key, Point(ui.whole_pixels(place.x + place.w - 10.0 - f32(key.len) * cell.x), y), cell, size, 4, false, 0, room, usize.MAX, _ => c.number)
+                }
+            }
+        }
+        if clicked { self.enter(false) } else if i.pressed and not ui.hovered(box) { self.mode = Text }
+    }
+
+    // ---- What is around the file
+
+    draw_field(edit self, place: Rect, second: bool, hint: str, cell: Point, size: f32) {
+        let c = copy self.config
+        let i = ui.input()
+        let focus = self.second == second
+        if ui.hovered(place) {
+            ui.text_mouse()
+            if i.pressed { self.second = second }
+        }
+        let d = if second { self.other } else { self.field }
+        let column = f32(d.column()) * cell.x
+        // A long text moves so that its cursor can be seen.
+        let x = ui.whole_pixels(place.x - (column + cell.x - place.w).max(0.0))
+        let y = ui.whole_pixels(place.y + (place.h - cell.y) / 2.0)
+        ui.clip(place) {
+            let (from, to) = d.selected()
+            if from != to and focus {
+                let (a, b) = (cells.column_of(d.line(), from.at, 4), cells.column_of(d.line(), to.at, 4))
+                ui.fill(Rect(x + f32(a) * cell.x, y, f32(b - a) * cell.x, cell.y), c.marked)
+            }
+            if d.line().is_empty() { pane.draw_line(hint, Point(x, y), cell, size, 4, false, 0, 200, usize.MAX, _ => c.number) }
+            pane.draw_line(d.line(), Point(x, y), cell, size, 4, false, 0, 10_000, usize.MAX, _ => c.ink)
+            if focus {
+                let caret = Rect(ui.whole_pixels(x + column), y, 2.0, cell.y)
+                ui.fill(caret, c.cursor)
+                if not i.composing.is_empty() { ui.draw_text(i.composing, Point(caret.x + 3.0, y), c.ink, pane.font_of(size)) }
+                ui.type_at(caret)
+            }
+        }
+    }
+
+    draw_button(self, name: str, at: Point, main: bool): (bool, f32) {
+        let font = ui.Font(size: 13.0)
+        let size = ui.measure(name, font)
+        let place = Rect(at.x, at.y, ui.whole_pixels(size.x + 24.0), 28.0)
+        let back = if main { self.config.good } else { self.config.here }
+        ui.fill(place, if ui.hovered(place) { back.mix(self.config.ink, 0.15) } else { back }, radius: 6.0)
+        ui.draw_label(name, place, if main { self.config.side } else { self.config.ink }, font)
+        (ui.hovered(place) and ui.input().pressed, place.w)
+    }
+
+    // How high the bar below the text is
+    find_height(self): f32 {
+        let row = ui.whole_pixels(ui.grid_size(pane.font_of(self.config.font_size)).y * 1.7)
+        when self.mode { Finding | Line | Name -> row + 8.0, Replacing -> row * 2.0 + 8.0, else -> 0.0 }
+    }
+
+    // The bar for finding, going to a line, and saving as
+    draw_find(edit self, box: Rect) {
+        let c = copy self.config
+        let size = c.font_size
+        let cell = ui.grid_size(pane.font_of(size))
+        let row = ui.whole_pixels(cell.y * 1.7)
+        let wide = box.w
+        let two = self.mode == Replacing
+        ui.fill(box, c.side)
+        ui.fill(Rect(box.x, box.y, box.w, 1.0), c.here)
+        let p = self.shown
+        var info = String.new()
+        if self.mode == Finding or two {
+            let text = self.field.text()
+            if text != self.sought {
+                self.sought = move text
+                // Shows the first one from here on while typing.
+                let start = self.panes[p].doc.selected().0
+                self.panes[p].search.look(self.panes[p].doc, self.sought, () => false)
+                let i = self.panes[p].search.at_or_after(start)
+                if i < self.panes[p].search.found.len {
+                    let f = self.panes[p].search.found[i]
+                    self.panes[p].show(f.from, f.to)
+                }
+            }
+            let start = gpu.seconds()
+            if not self.panes[p].search.look(self.panes[p].doc, self.sought, () => gpu.seconds() - start > 0.004) { ui.animate() }
+            let count = self.panes[p].search.found.len
+            if not self.sought.is_empty() {
+                let (from, to) = self.panes[p].doc.selected()
+                let i = self.panes[p].search.at_or_after(from)
+                let here = i < count and self.panes[p].search.found[i] == find.Found(from, to)
+                info = if count == 0 { String.from("none") } else if here { "{i + 1} of {count}" } else { "{count}" }
+            }
+        }
+        let hint = when self.mode { Line -> "Number of the line", Name -> "Name of the file", else -> "Find" }
+        let used = f32(info.len) * cell.x
+        self.draw_field(Rect(box.x + 14.0, box.y + 4.0, wide - 28.0 - used - (if used > 0.0 { 10.0 } else { 0.0 }), row), false, hint, cell, size)
+        let y = ui.whole_pixels(box.y + 4.0 + (row - cell.y) / 2.0)
+        pane.draw_line(info, Point(ui.whole_pixels(box.x + wide - 14.0 - used), y), cell, size, 4, false, 0, 100, usize.MAX, _ => if info == "none" { c.alarm } else { c.number })
+        if two { self.draw_field(Rect(box.x + 14.0, box.y + 4.0 + row, wide - 28.0, row), true, "Replace with (Ctrl+Enter: all)", cell, size) }
+    }
+
+    draw_question(edit self) {
+        let c = copy self.config
+        let p = self.shown
+        let stale = self.panes[p].stale
+        ui.fill(Rect(0.0, 0.0, ui.size().x, ui.size().y), ui.Black.alpha(0.35))
+        let wide = (ui.size().x - 40.0).min(460.0)
+        let box = Rect(ui.whole_pixels((ui.size().x - wide) / 2.0), ui.whole_pixels(ui.size().y * 0.3), wide, 128.0)
+        ui.shadow(box, ui.Black.alpha(0.5), blur: 30.0, radius: 12.0)
+        ui.fill(box, c.side, radius: 12.0)
+        let name = self.panes[p].name()
+        let line: String = if stale { "Another program has changed {name}." } else { "Save {name}?" }
+        let (more, no) = if stale {
+            ("Save your text over it?", if self.leaving { "Don't save" } else { "Take the other" })
+        } else { (if self.panes[p].problem.is_empty() { "Your changes are lost otherwise." } else { self.panes[p].problem.as_str() }, "Don't save") }
+        ui.draw_text(line, Point(box.x + 20.0, box.y + 18.0), c.ink, ui.Font(size: 15.0, weight: 600))
+        ui.draw_text(more, Point(box.x + 20.0, box.y + 44.0), c.quiet, ui.Font(size: 13.0))
+        var x = box.x + 20.0
+        var chosen = 3usize
+        for (n, name) in ["Save", no, "Cancel"].enumerate() {
+            let (hit, w) = self.draw_button(name, Point(x, box.y + 82.0), n == 0)
+            if hit { chosen = n }
+            x += w + 8.0
+        }
+        if chosen < 3 { self.answer(chosen) }
+    }
+
+    draw_tabs(edit self, area: Rect) {
+        let c = copy self.config
+        let size = (c.font_size * 0.93).round()
+        let cell = ui.grid_size(pane.font_of(size))
+        ui.fill(area, c.side)
+        let i = ui.input()
+        let count = self.panes.len
+        var widths = Vec[f32].new()
+        var all: f32 = 0.0
+        for p in self.panes {
+            let w = ui.whole_pixels(f32(cells.width(p.name(), 4)) * cell.x + 44.0)
+            widths.push(w)
+            all += w
+        }
+        // They get narrower when there is no room.
+        let part = (area.w / all).min(1.0)
+        var x = area.x
+        var closing: usize? = None
+        for n in 0..<count {
+            let place = Rect(ui.whole_pixels(x), area.y, ui.whole_pixels(widths[n] * part), area.h)
+            x += widths[n] * part
+            let here = n == self.shown
+            let over = ui.hovered(place)
+            if here { ui.fill(place, c.paper) } else if over { ui.fill(place, c.here.alpha(0.5)) }
+            let middle = place.center().y
+            let cross = Rect(place.x + place.w - 26.0, middle - 9.0, 18.0, 18.0)
+            ui.clip(Rect(place.x, place.y, (place.w - 28.0).max(0.0), place.h)) {
+                let name = self.panes[n].name()
+                pane.draw_line(name, Point(place.x + 14.0, ui.whole_pixels(middle - cell.y / 2.0)), cell, size, 4, false, 0, 200, usize.MAX, _ => if here { c.ink } else { c.quiet })
+            }
+            let changed = self.panes[n].doc.is_changed()
+            let m = cross.center()
+            if ui.hovered(cross) { ui.fill(cross, c.ink.alpha(0.15), radius: 5.0) }
+            if changed and not ui.hovered(cross) { ui.circle(m, 3.5, if self.panes[n].stale or not self.panes[n].problem.is_empty() { c.alarm } else { c.quiet }) } else if over or here {
+                ui.line(Point(m.x - 3.5, m.y - 3.5), Point(m.x + 3.5, m.y + 3.5), c.quiet, width: 1.4)
+                ui.line(Point(m.x - 3.5, m.y + 3.5), Point(m.x + 3.5, m.y - 3.5), c.quiet, width: 1.4)
+            }
+            if over and self.mode != Ask {
+                if i.middle_pressed or i.pressed and ui.hovered(cross) { closing = Some(n) } else if i.pressed { self.show(n) }
+            }
+        }
+        if closing is Some(n) { self.close(n) }
+    }
+
+    draw_bottom(self, area: Rect) {
+        let c = self.config
+        ui.fill(area, c.side)
+        let p = self.panes[self.shown]
+        let font = ui.Font(size: 12.5)
+        let y = ui.whole_pixels(area.y + (area.h - ui.measure("A", font).y) / 2.0)
+        let (from, to) = p.doc.selected()
+        let right: String = if from != to and from.line != to.line { "{to.line - from.line + 1} lines selected     " } else { String.new() }
+        let more: String = "{right}Line {p.doc.at.line + 1}, column {p.doc.column() + 1}     {self.book.all[p.language].name}{if p.windows { "     Windows" } else { "" }}"
+        let wide = ui.measure(more, font).x
+        ui.draw_text(more, Point(ui.whole_pixels(area.x + area.w - wide - 14.0), y), c.quiet, font)
+        let news = ui.seconds() - self.said_at < 4.0 and not self.said.is_empty()
+        let root: String = "{self.tree.root}/"
+        let place = if p.file.starts_with(root) { p.file[root.len..<p.file.len] } else { p.file.as_str() }
+        let text = if not p.problem.is_empty() { p.problem.as_str() } else if p.stale { "Another program has changed this file. Ctrl+S decides which one stays." } else if news { self.said.as_str() } else { place }
+        ui.clip(Rect(area.x, area.y, (area.w - wide - 34.0).max(0.0), area.h)) {
+            ui.draw_text(text, Point(area.x + 14.0, y), if p.stale or not p.problem.is_empty() { c.alarm } else if news { c.ink } else { c.quiet }, font)
+        }
+    }
+
+    export frame(edit self) {
+        ui.background(self.config.paper)
+        let i = ui.input()
+        if i.closing { self.leave() }
+        if i.key is Some(k) { self.key(k) }
+        if not i.typed.is_empty() and not i.ctrl {
+            when self.mode {
+                Text -> self.panes[self.shown].doc.typed(i.typed)
+                Ask -> { }
+                else -> { if self.second { self.other.typed(i.typed) } else { self.field.typed(i.typed) } }
+            }
+        }
+        if i.ctrl and i.wheel.y != 0.0 { self.size = (self.size + i.wheel.y.round()).max(6.0).min(80.0) }
+
+        // Files that other programs change, and saving
+        let now = ui.seconds()
+        if ui.in_front() and now - self.looked > 1.0 {
+            self.looked = now
+            self.panes[self.shown].look_at_file()
+        }
+        ui.redraw_after(if ui.in_front() { 1.05 } else { 30.0 })
+        // Writing a huge file takes too long to do it by the way.
+        if self.config.autosave {
+            for n in 0..<self.panes.len {
+                let p = self.panes[n]
+                if not p.doc.is_changed() or p.file.is_empty() or p.stale or not p.problem.is_empty() or p.doc.lines.len > 200_000 { continue }
+                if now - p.edited < 1.0 and ui.in_front() {
+                    ui.redraw_after(1.0 - (now - p.edited) + 0.01)
+                    continue
+                }
+                self.panes[n].look_at_file()
+                if not self.panes[n].stale { self.panes[n].save() }
+            }
+        }
+
+        // The sidebar slides.
+        let goal: f32 = if self.sidebar { 1.0 } else { 0.0 }
+        self.side = if (goal - self.side).abs() < 0.01 { goal } else { self.side + (goal - self.side) * (1.0 - (-ui.delta() * 24.0).exp()) }
+        if self.side != goal { ui.animate() }
+        let whole = ui.size()
+        let wide = (whole.x * 0.4).min(250.0)
+        let left = ui.whole_pixels(wide * self.side)
+        let high = ui.whole_pixels((self.config.font_size * 2.5).max(28.0))
+        let below = self.find_height()
+        let text = Rect(left, high, whole.x - left, (whole.y - high - Bottom - below).max(1.0))
+        if self.panes.is_empty() { self.new_file() }
+
+        // The mouse belongs to what is on top.
+        let covered = self.mode == Files or self.mode == Orders or self.mode == Ask
+        let finding = self.mode == Finding or self.mode == Replacing
+        let config = copy self.config
+        let p = self.shown
+        self.panes[p].frame(text, config, self.size, self.book, self.mode == Text, finding, not covered)
+        self.draw_tabs(Rect(left, 0.0, whole.x - left, high))
+        if left > 0.0 {
+            let shown = copy self.panes[self.shown].file
+            if self.tree.frame(Rect(left - wide, 0.0, wide, whole.y - Bottom), config, (config.font_size * 0.93).round(), shown) is Some(name) {
+                if not covered { self.open(name, 0) }
+            }
+        }
+        self.draw_bottom(Rect(0.0, whole.y - Bottom, whole.x, Bottom))
+        when self.mode {
+            Files | Orders -> self.draw_list()
+            Finding | Replacing | Line | Name -> { if below > 0.0 { self.draw_find(Rect(left, whole.y - Bottom - below, whole.x - left, below)) } }
+            Ask -> self.draw_question()
+            Text -> { }
+        }
+        let title: String = "{self.panes[self.shown].name()} – AETHER Editor"
+        if title != self.title {
+            ui.set_title(title)
+            self.title = move title
+        }
+    }
+}

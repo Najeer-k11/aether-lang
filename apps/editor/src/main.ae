@@ -1,0 +1,48 @@
+// A code editor.
+//
+//     editor
+//     editor folder
+//     editor file.ae other.ae:12
+//
+// The README lists the keys.
+import std.{env, ui}
+import editor.{config, files}
+import editor.app.App
+
+main() ! ui.WindowError {
+    let config = config.load()
+    var (root, names) = (String.new(), Vec[String].new())
+    for a in env.args().skip(1) { if files.is_folder(a) { root = files.whole_name(a) } else { names.push(String.from(a)) } }
+    if root.is_empty() {
+        root = if names.is_empty() { files.whole_name(".") } else { String.from(files.parts(files.whole_name(split(names[0]).0)).0) }
+    }
+    files.set_env("SDL_APP_ID", "aether-editor")
+    var app = App.new(config, root)
+    app.new_file()
+    ui.use_mono(config.font)
+    ui.ask_before_closing()
+    var started = false
+    try ui.window("AETHER Editor", 1100, 740) {
+        if not started {
+            started = true
+            ui.ask_before_closing()
+            for n in names {
+                let (name, line) = split(n)
+                app.open(name, line)
+            }
+        }
+        app.frame()
+    }
+}
+
+// file.ae:12, but not if a file is called like that
+split(name: str): (str, usize) {
+    if files.mark(name).is_none() {
+        var at = name.len
+        let b = name.bytes()
+        while at > 0 and b[at - 1] != 58 { at -= 1 }
+        let n = if at > 1 { parse[usize](name[at..<name.len]) else 0 } else { 0 }
+        if n > 0 { return (name[0..<at - 1], n) }
+    }
+    (name, 0)
+}

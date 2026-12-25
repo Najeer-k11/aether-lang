@@ -1,0 +1,108 @@
+// Which keys do what. The same table is what Ctrl+Shift+P shows.
+import std.ui
+import std.ui.{Key, KeyPress}
+import editor.document.{Document, Spot}
+
+export type Command =
+    | OpenFile | Commands | NewFile | Save | SaveAs | CloseTab | NextTab | LastTab | Sidebar | Quit
+    | FindText | ReplaceText | FindNext | FindLast | GoToLine | GoToBracket
+    | Undo | Redo | Cut | Copy | Paste | SelectAll | SelectLine | Comment | RemoveLines
+    | LinesUp | LinesDown | DoubleUp | DoubleDown | LineBelow | LineAbove | Further | Back
+    | Larger | Smaller | UsualSize | Reload | Settings
+Command can Eq, Copy, Debug
+
+const Shown: [(Command, str, str); 38] = [
+    (OpenFile, "Open a file by its name", "Ctrl+P"), (NewFile, "New file", "Ctrl+N"), (Save, "Save", "Ctrl+S"),
+    (SaveAs, "Save with another name", "Ctrl+Shift+S"), (CloseTab, "Close this file", "Ctrl+W"),
+    (NextTab, "Next tab", "Ctrl+Tab"), (LastTab, "Tab before", "Ctrl+Shift+Tab"), (Sidebar, "Show or hide the files", "Ctrl+B"),
+    (FindText, "Find", "Ctrl+F"), (ReplaceText, "Find and replace", "Ctrl+H"), (FindNext, "Find the next one", "F3"),
+    (FindLast, "Find the one before", "Shift+F3"), (GoToLine, "Go to a line", "Ctrl+G"),
+    (GoToBracket, "Go to the other bracket", "Ctrl+Shift+\\"), (Undo, "Undo", "Ctrl+Z"), (Redo, "Do it again", "Ctrl+Y"),
+    (Cut, "Cut the selection or line", "Ctrl+X"), (Copy, "Copy the selection or line", "Ctrl+C"), (Paste, "Paste", "Ctrl+V"),
+    (SelectAll, "Select everything", "Ctrl+A"), (SelectLine, "Select the line", "Ctrl+L"),
+    (Comment, "Make a comment, or text of it", "Ctrl+/"), (RemoveLines, "Remove the line", "Ctrl+Shift+K"),
+    (LinesUp, "Move the line up", "Alt+Up"), (LinesDown, "Move the line down", "Alt+Down"),
+    (DoubleUp, "Copy the line up", "Shift+Alt+Up"), (DoubleDown, "Copy the line down", "Shift+Alt+Down"),
+    (LineBelow, "New line below", "Ctrl+Enter"), (LineAbove, "New line above", "Ctrl+Shift+Enter"),
+    (Further, "Further in", "Ctrl+]"), (Back, "Further out", "Ctrl+["), (Larger, "Larger text", "Ctrl+="), (Smaller, "Smaller text", "Ctrl+-"),
+    (UsualSize, "Usual size of the text", "Ctrl+0"), (Reload, "Read the file again and lose changes", ""),
+    (Settings, "Open the settings", "Ctrl+,"), (Commands, "All commands", "Ctrl+Shift+P"), (Quit, "Quit", "Ctrl+Q")
+]
+export count(): usize = Shown.len
+export shown(i: usize): (Command, str, str) = Shown[i]
+
+export command_of(k: KeyPress): Command? {
+    if k.ctrl and not k.alt {
+        return when k.key {
+            Letter('p') -> Some(if k.shift { Commands } else { OpenFile })
+            Letter('n') -> Some(NewFile)
+            Letter('s') -> Some(if k.shift { SaveAs } else { Save })
+            Letter('w') -> Some(CloseTab)
+            Letter('q') -> Some(Quit)
+            Letter('b') -> Some(Sidebar)
+            Letter('f') -> Some(FindText)
+            Letter('h') -> Some(ReplaceText)
+            Letter('g') -> Some(if k.shift { FindLast } else { GoToLine })
+            Letter('z') -> Some(if k.shift { Redo } else { Undo })
+            Letter('y') -> Some(Redo)
+            Letter('x') -> Some(Cut)
+            Letter('c') -> Some(Copy)
+            Letter('v') -> Some(Paste)
+            Letter('a') -> Some(SelectAll)
+            Letter('l') -> Some(SelectLine)
+            Letter('k') -> if k.shift { Some(RemoveLines) } else { None }
+            Letter('/') | Letter('?') -> Some(Comment)
+            Letter('\\') | Letter('|') -> if k.shift { Some(GoToBracket) } else { None }
+            Letter(']') -> Some(Further)
+            Letter('[') -> Some(Back)
+            Letter('=') | Letter('+') -> Some(Larger)
+            Letter('-') | Letter('_') -> Some(Smaller)
+            Letter('0') -> Some(UsualSize)
+            Letter(',') -> Some(Settings)
+            Tab -> Some(if k.shift { LastTab } else { NextTab })
+            PageDown -> Some(NextTab)
+            PageUp -> Some(LastTab)
+            Enter -> Some(if k.shift { LineAbove } else { LineBelow })
+            else -> None
+        }
+    }
+    if k.alt and not k.ctrl {
+        return when k.key {
+            Up -> Some(if k.shift { DoubleUp } else { LinesUp })
+            Down -> Some(if k.shift { DoubleDown } else { LinesDown })
+            else -> None
+        }
+    }
+    if k.key == F(3) { return Some(if k.shift { FindLast } else { FindNext }) }
+    None
+}
+
+// Keys that move the cursor or erase, in files and in fields
+export press(edit d: Document, k: KeyPress, page: i64) {
+    when k.key {
+        Left | Right -> d.step(k.key == Left, k.ctrl, k.shift)
+        Up -> d.move_lines(-1, k.shift)
+        Down -> d.move_lines(1, k.shift)
+        PageUp -> d.move_lines(-page, k.shift)
+        PageDown -> d.move_lines(page, k.shift)
+        Home -> { if k.ctrl { d.go(Spot(0, 0), k.shift) } else { d.home(k.shift) } }
+        End -> { if k.ctrl { d.go(d.end(), k.shift) } else { d.to_line_end(k.shift) } }
+        Backspace -> d.backspace(k.ctrl)
+        Delete -> d.delete(k.ctrl)
+        else -> { }
+    }
+}
+
+// Cut, copy and the like. Returns whether it was one of these.
+export change(edit d: Document, c: Command, whole: bool): bool {
+    when c {
+        Undo -> { d.undo() }
+        Redo -> { d.redo() }
+        Cut -> ui.set_clipboard(d.cut())
+        Copy -> { let text = d.taken(); if not text.is_empty() { ui.set_clipboard(text) } }
+        Paste -> d.paste(ui.clipboard(), whole)
+        SelectAll -> d.select_all()
+        else -> { return false }
+    }
+    true
+}

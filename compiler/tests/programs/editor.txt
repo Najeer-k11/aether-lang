@@ -1,0 +1,136 @@
+"plain": 0-1@0+1 1-2@1+1 2-3@2+1 3-4@3+1 4-5@4+1 wide 5
+"a\tb": 0-1@0+1 1-2@1+3 2-3@4+1 wide 5
+"é漢字x": 0-2@0+1 2-5@1+2 5-8@3+2 8-9@5+1 wide 6
+"e\u{301}x": 0-3@0+1 3-4@1+1 wide 2
+"👩\u{200d}💻👍🏽x": 0-11@0+2 11-19@2+2 19-20@4+1 wide 5
+"🇮🇳🇩🇪": 0-8@0+2 8-16@2+2 wide 4
+"\u{301}a": 0-2@0+1 2-3@1+1 wide 2
+"": wide 0
+typed: 2:12 2:12 changed true
+  main() {|
+      let s = "hi"|
+      print(s)|
+  }|
+typed: 9 steps, the same true false, clean at the start true, 0 bytes
+comment: 2:15 1:7 changed true
+  main() {|
+      // let s = "hi"|
+      // print(s)|
+  }|
+no comment, further in: 2:16 1:8 changed true
+  main() {|
+          let s = "hi"|
+          print(s)|
+  }|
+carried up: 1:12 0:4 changed true
+      let s = "hi"|
+      print(s)|
+  main() {|
+  }|
+twice: 3:12 2:4 changed true
+      let s = "hi"|
+      print(s)|
+      let s = "hi"|
+      print(s)|
+  main() {|
+  }|
+removed: 2:8 2:8 changed true
+      let s = "hi"|
+      print(s)|
+  main() {|
+  }|
+all: 16 steps, the same true true, clean at the start true, 0 bytes
+block: 4:5 4:5 changed true
+      let s = "hi"|
+      print(s)|
+      if x {|
+          y|
+      }|
+      }|
+  main() {|
+  }|
+around: 7:1 0:1 changed true
+  (    let s = "hi"|
+      print(s)|
+      if x {|
+          y|
+      }|
+      }|
+  main() {|
+  })|
+around: 25 steps, the same true true, clean at the start true, 0 bytes
+words 0:3 0:13 0:19 0:20 0:24 1:0 2:0 2:6 3:0 2:6 2:4 2:0 1:0 0:24 0:20 0:19 0:15 0:4 
+lines 1:0 2:6 3:4 3:4 2:6 1:0 0:6 0:0 
+home 4 0, word (Spot(line: 0, at: 4), Spot(line: 0, at: 13)) (Spot(line: 0, at: 4), Spot(line: 0, at: 13)) (Spot(line: 1, at: 0), Spot(line: 1, at: 0))
+erased: 1:0 1:0 changed true
+  one two_three  four.five|
+  in|
+  last|
+pasted: 3:1 3:1 changed true
+  one two_three  four.five|
+  in|
+  a|
+  blast|
+became: 3:1 3:1 changed true
+  one two_three  four.five|
+  a|
+  b!|
+  last|
+  |
+became nothing: 0:0 0:0 changed true
+  |
+became something: 0:0 0:0 changed true
+  x|
+  y|
+became: 8 steps, the same true true, clean at the start true, 37 bytes
+Some((Spot(line: 0, at: 1), Spot(line: 0, at: 11)))
+Some((Spot(line: 2, at: 0), Spot(line: 0, at: 13)))
+tabs false 4, spaces true 2
+random: 80 of 80 good
+find "one": 0:0-3 0:8-11 1:2-5 2:2-5 
+find "One": 0:0-3 
+find "ne\n": 
+find "": 
+scr: src/screen.ae docs/scr/een.txt src/search.ae 
+see: src/screen.ae src/search.ae docs/scr/een.txt 
+rm: README.md 
+tr: tests/run.rs 
+zz: 
+ae: Keyword<export> Function<fill> Sign<(> Keyword<edit> Sign<:> Type<Vec> Sign<[> Builtin<u8> Sign<],> Sign<:> Builtin<usize> Sign<)> Sign<{> Comment<// all> 
+ae: Keyword<let> Sign<=> Text<"a > Escape<{> Sign<+> Function<f> Sign<(> Number<1> Sign<)> Escape<}> Text< > Escape<\n> Text<"> 
+ae: Comment</* one /* two */> 
+ae: Comment<    */> Sign<.> Property<len> Sign<=> Constant<MAX_SIZE> 
+ae: Sign<}> 
+ae: goes on with 0
+rs: Keyword<fn> Sign<<> Builtin<'a> Sign<>(> Sign<:> Sign<&> Builtin<'a> Builtin<str> Sign<)> Sign<->> Builtin<char> Sign<{> Function<println> Sign<!(> Text<"{x}"> Sign<);> Text<'c'> Sign<}> Text<r#"a "b" "#> 
+rs: goes on with 0
+py: Keyword<def> Function<f> Sign<(> Sign<):> Comment<# note> 
+py: Text<"""long> 
+py: Text<    text"""> 
+py: Keyword<return> Sign<.> Property<y> Sign<+> Number<0x1F> 
+py: goes on with 0
+json: Sign<{> Property<"name"> Sign<:> Sign<[> Number<1.5> Sign<,> Constant<true> Sign<,> Text<"x"> Sign<]}> 
+json: goes on with 0
+toml: Heading<[package]> 
+toml: Property<name> Sign<=> Text<"a"> Comment<# b> 
+toml: goes on with 0
+yaml: Sign<- > Property<on> Sign<:> 
+yaml: Sign<  > Property<jobs> Sign<:> Number<3> 
+yaml: goes on with 0
+md: Heading<# Title> 
+md: Text<`code`> Strong<**bold**> Sign<[> Strong<a> Sign<](> Link<b> Sign<)> 
+md: Sign<```> Type<py> 
+md: Keyword<if> Sign<:> Keyword<pass> 
+md: Sign<```> 
+md: 
+md: goes on with 0
+html: Sign<<> Keyword<p> Property<class> Text<"a"> Sign<>> Escape<&amp;> Sign<</> Keyword<p> Sign<>> Comment<<!-- n> 
+html: Comment< -->> 
+html: goes on with 0
+diff: Added<+ a> 
+diff: Removed<- b> 
+diff: goes on with 0
+sh: Keyword<if> Sign<[> Property<$HOME> Sign<];> Keyword<then> Builtin<echo> Text<"a#b"> Comment<# c> 
+sh: goes on with 0
+zzz: 
+zzz: goes on with 0

@@ -1,0 +1,119 @@
+// The settings: colors, the font and the like. They are read from
+// ~/.config/aether/editor.conf: a name and a value on each line.
+import std.{env, fs}
+import std.ui.{Color, rgb}
+import editor.languages.Kind
+
+export type Numbers = Near | Plain | Off
+Numbers can Eq, Copy
+
+export type Config {
+    export font: String         // or nothing for the one of the system
+    export font_size: f32       // in units of the screen
+    export line_height: f32     // as a part of the size
+    export ligatures: bool
+    export numbers: Numbers     // how far lines are away from the cursor, their numbers, or none
+    export block: bool          // the cursor is a block, not a line
+    export room: usize          // lines that can be seen above and below the cursor
+    export autosave: bool
+    export sidebar: bool        // it is there at the start
+    export tab: usize?          // for new files
+
+    export paper: Color, export ink: Color, export quiet: Color, export side: Color
+    export here: Color          // the line of the cursor
+    export number: Color, export number_here: Color
+    export cursor: Color, export marked: Color, export found: Color, export found_now: Color
+    export alarm: Color, export good: Color
+    kinds: [Color; 17]
+} can Copy
+
+const Order: [str; 17] = [
+    "text", "comment", "keyword", "function", "string", "escape", "number", "constant", "type", "builtin", "property", "sign",
+    "heading", "strong", "link", "added", "removed"
+]
+
+usual(): Config = Config(
+    String.new(), 14.0, 1.6, true, Near, true, 8, true, false, None,
+    rgb(0x2D353B), rgb(0xD3C6AA), rgb(0x9DA9A0), rgb(0x232A2E), rgb(0x343F44),
+    rgb(0x7A8478), rgb(0xA7C080), rgb(0xD3C6AA), rgb(0x543A48), rgb(0x5C5A48), rgb(0x8C7F55),
+    rgb(0xE67E80), rgb(0xA7C080),
+    [
+        rgb(0xD3C6AA), rgb(0x859289), rgb(0xE67E80), rgb(0xA7C080), rgb(0xDBBC7F), rgb(0xE69875), rgb(0xD699B6), rgb(0x83C092),
+        rgb(0xDBBC7F), rgb(0xD699B6), rgb(0x7FBBB3), rgb(0x9DA9A0), rgb(0xA7C080), rgb(0xE69875), rgb(0x7FBBB3), rgb(0xA7C080), rgb(0xE67E80)
+    ]
+)
+
+number_of(k: Kind): usize = when k {
+    Plain -> 0, Comment -> 1, Keyword -> 2, Function -> 3, Text -> 4, Escape -> 5, Number -> 6, Constant -> 7, Type -> 8, Builtin -> 9
+    Property -> 10, Sign -> 11, Heading -> 12, Strong -> 13, Link -> 14, Added -> 15, Removed -> 16
+}
+
+Config has {
+    export of(self, k: Kind): Color = self.kinds[number_of(k)]
+}
+
+export load(): Config {
+    let home = env.get("HOME") else ""
+    read(fs.read_text("{home}/.config/aether/editor.conf") else String.new())
+}
+
+export read(text: str): Config {
+    var c = usual()
+    for line in text.lines() {
+        let line = line.trim()
+        if line.is_empty() or line.starts_with("#") { continue }
+        // A note may follow the value.
+        let line = if line.find(" # ") is Some(i) { line[0..<i] } else { line }
+        if line.split_once(" ") is Some((name, value)) { set(edit c, name, value.trim()) }
+    }
+    c
+}
+
+color(text: str): Color? {
+    let Some(digits) = text.strip_prefix("#") else { return None }
+    if digits.len != 6 { return None }
+    var n = 0u32
+    for d in digits.chars() {
+        let Some(k) = d.to_digit(16) else { return None }
+        n = n * 16 + k
+    }
+    Some(rgb(n))
+}
+
+set(edit c: Config, name: str, value: str) {
+    let number = parse[f64](value) else -1.0
+    let yes = value != "no" and value != "off"
+    when name {
+        "font" -> { c.font = String.from(value) }
+        "font_size" -> { if number >= 4.0 and number <= 200.0 { c.font_size = f32(number) } }
+        "line_height" -> { if number >= 0.8 and number <= 4.0 { c.line_height = f32(number) } }
+        "ligatures" -> { c.ligatures = yes }
+        "line_numbers" -> { c.numbers = when value { "relative" -> Near, "off" | "no" -> Off, else -> Plain } }
+        "cursor" -> { c.block = value != "line" }
+        "lines_around_cursor" -> { if number >= 0.0 { c.room = usize(number.min(100.0)) } }
+        "autosave" -> { c.autosave = yes }
+        "sidebar" -> { c.sidebar = yes }
+        "tab" -> { if number >= 1.0 and number <= 16.0 { c.tab = Some(usize(number)) } }
+        else -> {
+            let Some(what) = name.strip_prefix("color.") else { return }
+            let Some(k) = color(value) else { return }
+            for (i, n) in Order.enumerate() { if n == what { c.kinds[i] = k } }
+            when what {
+                "background" -> { c.paper = k }
+                "text" -> { c.ink = k }
+                "quiet" -> { c.quiet = k }
+                "sidebar" -> { c.side = k }
+                "line" -> { c.here = k }
+                "line_number" -> { c.number = k }
+                "line_number_here" -> { c.number_here = k }
+                "cursor" -> { c.cursor = k }
+                "selection" -> { c.marked = k }
+                "found" -> { c.found = k }
+                "found_here" -> { c.found_now = k }
+                "error" -> { c.alarm = k }
+                "good" -> { c.good = k }
+                else -> { }
+            }
+        }
+    }
+}

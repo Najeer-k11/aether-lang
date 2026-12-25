@@ -1,0 +1,427 @@
+// A file that is open, and how it looks and moves.
+import std.ui
+import std.ui.{Rect, Point, Color, Font}
+import editor.{cells, document, files, syntax}
+import editor.cells.Cell
+import editor.config.Config
+import editor.document.{Document, Spot, is_before}
+import editor.find.{Search, Found}
+import editor.languages.Book
+
+type Drag = Not | Letters | Words | Lines
+Drag can Eq, Copy
+
+export type Pane {
+    export doc: Document
+    export file: String              // its whole name, or nothing if it is new
+    export language: usize
+    export windows: bool             // lines end as on Windows
+    export mark: files.Mark?         // of the file as it was read or written
+    export stale: bool               // somebody else has changed the file as well
+    export problem: String           // why it can't be saved
+    export edited: f64               // when the text changed
+    times: u64
+    scroll: ui.Scroll, goal: f64?    // where it glides to
+    side: f32                        // how far it is moved to the left
+    states: Vec[u32]                 // what each line starts in; see syntax.ae
+    drag: Drag, first: (Spot, Spot)  // what the mouse took hold of
+    seen: (Spot, Spot, u64)          // the cursor in the last frame
+    by_mouse: bool
+    high: f32, row: f32              // of the area and of a line, in the last frame
+    export search: Search
+}
+
+is_sign(c: u32): bool = when c { 33 | 35..=38 | 42 | 43 | 45..=47 | 58..=64 | 92 | 94 | 95 | 124 | 126 -> true, else -> false }
+// Scripts whose letters change with their neighbours, so whole words are drawn
+is_joined(c: u32): bool = c >= 0x590 and c < 0xE00 or c >= 0xF00 and c < 0x1100 or c >= 0x1780 and c < 0x1800 or c >= 0xFB1D and c < 0xFE00 or c >= 0xFE70 and c < 0xFEFF
+
+export font_of(size: f32): Font = Font(size: size, family: Mono)
+
+// Draws one line of text on the grid. `ink` says which color the byte has.
+// Cells before `from` and after `to` can't be seen.
+export draw_line(text: str, at: Point, cell: Point, size: f32, tab: usize, ligatures: bool, from: usize, to: usize, hole: usize, ink: (usize) -> Color) {
+    let font = font_of(size)
+    var run: Vec[Cell] = Vec[Cell].new() // signs, or letters of a script, that are drawn together
+    var joined = false
+    cells.each_cell(text, tab) { c =>
+        if c.column + c.wide <= from and not is_joined(c.char) { return true }
+        if c.column >= to { return false }
+        let letters = is_joined(c.char)
+        let sign = ligatures and is_sign(c.char) and c.to == c.from + 1 and c.column != hole
+        if not run.is_empty() and (not (letters or sign) or letters != joined) {
+            draw_run(text, run, joined, at, cell, font, ink)
+            run.clear()
+        }
+        if letters or sign {
+            joined = letters
+            run.push(c)
+            return true
+        }
+        if c.char <= 32 { return true }
+        let place = Rect(at.x + f32(c.column) * cell.x, at.y, cell.x * f32(c.wide), cell.y)
+        let simple = c.to - c.from <= 4 and cells.is_one(text[c.from..<c.to])
+        if simple { ui.draw_char(c.char, place, ink(c.from), font, wide: c.wide == 2) } else {
+            ui.draw_text(text[c.from..<c.to], Point(place.x, place.y), ink(c.from), font)
+        }
+        true
+    }
+    draw_run(text, run, joined, at, cell, font, ink)
+}
+
+// Draws signs as one if the font can, or the letters of a word together.
+draw_run(text: str, run: [Cell], joined: bool, at: Point, cell: Point, font: Font, ink: (usize) -> Color) {
+    if run.is_empty() { return }
+    let (a, z) = (run[0], run[run.len - 1])
+    let place = Rect(at.x + f32(a.column) * cell.x, at.y, cell.x, cell.y)
+    let whole = text[a.from..<z.to]
+    if joined {
+        ui.draw_text(whole, Point(place.x, place.y), ink(a.from), font)
+        return
+    }
+    if run.len > 1 and ui.draw_signs(whole, place, ink(a.from), font) { return }
+    for c in run { ui.draw_char(c.char, Rect(at.x + f32(c.column) * cell.x, at.y, cell.x, cell.y), ink(c.from), font) }
+}
+
+Pane has {
+    export new(text: str, file: str, book: Book): Pane {
+        let windows = text.contains("\r\n")
+        let clean = if windows { without_returns(text) } else { String.from(text) }
+        let doc = Document.new(clean)
+        let language = book.of_file(file, doc.lines[0])
+        Pane(
+            move doc, String.from(file), language, windows, files.mark(file), false, String.new(), 0.0, 0,
+            ui.Scroll.new(), None, 0.0, Vec[u32].new(), Not, (Spot(0, 0), Spot(0, 0)), (Spot(0, 0), Spot(0, 0), 0), false, 0.0, 20.0, Search.new()
+        )
+    }
+
+    export name(self): String = if self.file.is_empty() { String.from("new file") } else { String.from(files.parts(self.file).1) }
+
+    // Reads the file again, for example because another program wrote it.
+    export reload(edit self): bool {
+        let text = files.read(self.file) catch { _ -> return false }
+        self.windows = text.contains("\r\n")
+        let clean = if self.windows { without_returns(text) } else { text }
+        self.doc.become(clean)
+        self.saved()
+        true
+    }
+
+    saved(edit self) {
+        self.doc.was_saved()
+        self.mark = files.mark(self.file)
+        self.stale = false
+        self.problem = String.new()
+    }
+
+    export save(edit self): bool {
+        var text = self.doc.text()
+        if self.windows {
+            var whole = String.with_capacity(text.len + self.doc.lines.len)
+            for (i, l) in self.doc.lines.enumerate() {
+                if i > 0 { whole.push_str("\r\n") }
+                whole.push_str(l)
+            }
+            text = move whole
+        }
+        files.write(self.file, text) catch {
+            e -> {
+                self.problem = "can't be saved: {e.text}"
+                return false
+            }
+        }
+        self.saved()
+        true
+    }
+
+    // Looks whether another program has changed the file.
+    export look_at_file(edit self) {
+        if self.file.is_empty() or self.stale { return }
+        let now = files.mark(self.file)
+        if now.is_none() or now == self.mark { return }
+        if self.doc.is_changed() { self.stale = true } else { self.reload() }
+    }
+
+    // How many lines a page has
+    export page(self): i64 = i64((self.high / self.row).floor().max(2.0)) - 1
+
+    // Goes to a place, and shows it in the middle if it can't be seen.
+    export show(edit self, from: Spot, to: Spot) {
+        self.doc.select(from, to)
+        let y = f64(f32(to.line) * self.row)
+        let at = self.goal else self.scroll.at
+        if y < at + f64(self.row) or y > at + f64(self.high - self.row * 2.0) { self.goal = Some((y - f64(self.high) * 0.4).max(0.0)) }
+    }
+
+    // Moves the view, but not the cursor.
+    export scroll_lines(edit self, by: f32) {
+        self.goal = Some(((self.goal else self.scroll.at) + f64(by * self.row)).max(0.0).min(self.most()))
+    }
+    most(self): f64 = f64(f32(self.doc.lines.len - 1) * self.row)
+
+    // Keeps the cursor in sight.
+    follow(edit self, area: Rect, cell: Point, config: Config) {
+        let now = (self.doc.at, self.doc.from, self.doc.times)
+        if now == self.seen { return }
+        self.seen = now
+        if self.by_mouse { return }
+        let h = f64(self.row)
+        let rows = usize((area.h / self.row).max(1.0))
+        let room = f64(config.room.min((rows - 1) / 2)) * h
+        let y = f64(self.doc.at.line) * h
+        let old = self.goal else self.scroll.at
+        let to = old.min(y - room).max(y + h + room - f64(area.h)).max(0.0).min(self.most())
+        if to != old {
+            // Short ways are made at once, so that the text is where the keys are.
+            if self.goal.is_none() and (to - self.scroll.at).abs() <= h * 3.0 {
+                self.scroll = ui.Scroll.new(at: to)
+            } else { self.goal = Some(to) }
+        }
+        let x = f32(self.doc.column()) * cell.x
+        self.side = self.side.min((x - cell.x * 6.0).max(0.0)).max(x + cell.x * 6.0 - area.w).max(0.0)
+    }
+
+    glide(edit self, area: Rect) {
+        let most = self.most()
+        let moved = self.scroll.advance(area, f32(self.scroll.at), f32(most - self.scroll.at))
+        self.scroll.at += f64(moved)
+        if moved != 0.0 { self.goal = None }
+        if self.goal is Some(g) {
+            let left = g.min(most) - self.scroll.at
+            let step = left * (1.0 - f64((-ui.delta() * 24.0).exp()))
+            if left.abs() < 0.5 {
+                self.scroll.at = g.min(most)
+                self.goal = None
+            } else { self.scroll.at += step }
+            ui.animate()
+        }
+        // It isn't pulled over its ends here; lines may also have been removed.
+        if self.scroll.at < 0.0 or self.scroll.at > most { self.scroll = ui.Scroll.new(at: self.scroll.at.max(0.0).min(most)) }
+    }
+
+    spot_at(self, p: Point, text: Rect, cell: Point): Spot {
+        let y = f64(p.y - text.y) + self.scroll.at
+        let line = usize((y / f64(self.row)).max(0.0)).min(self.doc.lines.len - 1)
+        Spot(line, cells.at_column(self.doc.lines[line], ((p.x - text.x + self.side) / cell.x).max(0.0), self.doc.tab))
+    }
+
+    mouse(edit self, area: Rect, text: Rect, cell: Point) {
+        let i = ui.input()
+        let over = ui.hovered(area)
+        if over and i.mouse.x >= text.x { ui.text_mouse() }
+        if over and i.pressed {
+            let there = self.spot_at(i.mouse, text, cell)
+            self.by_mouse = true
+            let lines = i.mouse.x < text.x
+            self.drag = if lines or i.clicks >= 3 { Lines } else if i.clicks == 2 { Words } else { Letters }
+            self.first = self.around(there)
+            if i.shift { self.doc.go(there, true); self.first = (self.doc.from, self.doc.from) } else {
+                self.doc.select(self.first.0, self.first.1)
+            }
+        } else if self.drag != Not and i.held {
+            // Beyond an edge, the text moves along.
+            let far = (i.mouse.y - text.y - text.h).max(0.0) + (i.mouse.y - text.y).min(0.0)
+            if far != 0.0 {
+                self.goal = None
+                self.scroll = ui.Scroll.new(at: (self.scroll.at + f64(far * ui.delta() * 8.0)).max(0.0).min(self.most()))
+                ui.animate()
+            }
+            let (a, b) = self.around(self.spot_at(i.mouse, text, cell))
+            let to = if is_before(a, self.first.0) { (self.first.1, a) } else { (self.first.0, b) }
+            if to != (self.doc.from, self.doc.at) { self.doc.select(to.0, to.1) }
+        }
+        if i.released and self.drag != Not {
+            self.drag = Not
+            if self.doc.has_selected() { ui.set_selected(self.doc.selected_text()) }
+        }
+        if over and i.middle_pressed {
+            self.by_mouse = true
+            self.doc.go(self.spot_at(i.mouse, text, cell), false)
+            self.doc.insert(ui.selected())
+        }
+        if over {
+            let across = -i.swipe.x + (if i.shift { -i.wheel.y * cell.x * 6.0 } else { -i.wheel.x * cell.x * 6.0 })
+            if across != 0.0 { self.side = (self.side + across).max(0.0) }
+        }
+    }
+
+    // What is selected at a place, depending on how the mouse took hold
+    around(self, s: Spot): (Spot, Spot) = when self.drag {
+        Not | Letters -> (s, s)
+        Words -> self.doc.word_at(s)
+        Lines -> (Spot(s.line, 0), if s.line + 1 < self.doc.lines.len { Spot(s.line + 1, 0) } else { self.doc.end() })
+    }
+
+    // Finds out what the lines up to `line` start in. Far places take several
+    // frames. Returns whether it got there.
+    prepare(edit self, book: Book, line: usize): bool {
+        self.states.truncate(self.doc.changed_from.saturating_add(1).min(self.states.len))
+        self.doc.changed_from = usize.MAX
+        if self.states.is_empty() { self.states.push(0) }
+        var parts = Vec[syntax.Part].new()
+        var count = 0
+        while self.states.len <= line {
+            let n = self.states.len - 1
+            self.states.push(syntax.scan(book, self.language, self.doc.lines[n], self.states[n], edit parts))
+            count += 1
+            if count == 20_000 {
+                ui.animate()
+                return false
+            }
+        }
+        true
+    }
+
+    export speak(edit self, book: Book, language: usize) {
+        self.language = language
+        self.states.clear()
+    }
+
+    export frame(edit self, area: Rect, config: Config, size: f32, book: Book, active: bool, finding: bool, mouse: bool) {
+        let font = font_of(size)
+        let cell = ui.grid_size(font)
+        self.row = ui.whole_pixels(size * config.line_height).max(cell.y)
+        self.high = area.h
+        let lift = ui.whole_pixels((self.row - cell.y) / 2.0)
+        let count = self.doc.lines.len
+        var digits = 1usize
+        var n = count
+        while n >= 10 { digits += 1; n /= 10 }
+        let gutter = if config.numbers == Off { cell.x } else { cell.x * f32(digits.max(3) + 3) }
+        let text = Rect(area.x + gutter, area.y, (area.w - gutter).max(1.0), area.h)
+
+        if mouse or self.drag != Not { self.mouse(area, text, cell) }
+        self.follow(text, cell, config)
+        self.glide(area)
+        self.by_mouse = false
+        self.seen = (self.doc.at, self.doc.from, self.doc.times)
+        if self.times != self.doc.times {
+            self.times = self.doc.times
+            self.edited = ui.seconds()
+        }
+
+        let first = usize(self.scroll.at / f64(self.row)).min(count - 1)
+        let last = (first + usize(area.h / self.row) + 2).min(count)
+        let ready = self.prepare(book, last)
+        let top = (line: usize) => ui.whole_pixels(area.y + f32(f64(line) * f64(self.row) - self.scroll.at))
+        let left = ui.whole_pixels(text.x - self.side)
+        let (from, to) = self.doc.selected()
+        let d = self.doc
+        let selected = from != to
+
+        // Behind the text
+        let here = d.at.line
+        if not selected and here >= first and here < last { ui.fill(Rect(area.x, top(here), area.w, self.row), config.here) }
+        ui.clip(text) {
+            if finding {
+                var i = self.search.at_or_after(Spot(first, 0))
+                while i < self.search.found.len and self.search.found[i].from.line < last {
+                    let f = self.search.found[i]
+                    let now = f.from == from and f.to == to
+                    self.mark_part(f.from, f.to, f.from.line, left, top(f.from.line), cell, if now { config.found_now } else { config.found })
+                    i += 1
+                }
+            }
+            if selected {
+                for line in from.line.max(first)..<(to.line + 1).min(last) {
+                    if finding and self.is_found(from, to) { break }
+                    self.mark_part(from, to, line, left, top(line), cell, config.marked)
+                }
+            }
+            if active and not selected {
+                var parts = Vec[syntax.Part].new()
+                var line = usize.MAX
+                let pair = d.brackets(s => {
+                    // Those in text and comments don't count.
+                    if s.line >= self.states.len { return true }
+                    if s.line != line {
+                        line = s.line
+                        syntax.scan(book, self.language, d.lines[line], self.states[line], edit parts)
+                    }
+                    for p in parts { if p.to > s.at { return p.kind != Comment and p.kind != Text } }
+                    true
+                })
+                if pair is Some((a, b)) {
+                    for s in [a, b] {
+                        if s.line < first or s.line >= last { continue }
+                        self.mark_part(s, Spot(s.line, s.at + 1), s.line, left, top(s.line), cell, config.marked)
+                    }
+                }
+            }
+        }
+
+        // The cursor. A block has the letter in it.
+        let column = d.column()
+        let caret = Rect(left + f32(column) * cell.x, top(here), cell.x, self.row)
+        let in_front = active and ui.in_front()
+        let block = config.block and in_front
+        let wide = if d.at.at < d.line().len { cells.cell_at(d.line(), d.at.at).wide } else { 1 }
+        ui.clip(text) {
+            if block { ui.fill(Rect(caret.x, caret.y, cell.x * f32(wide), caret.h), config.cursor) }
+            // The text
+            let start = usize((self.side / cell.x).max(0.0))
+            let end = start + usize(text.w / cell.x) + 2
+            var parts = Vec[syntax.Part].new()
+            for line in first..<last {
+                let content = d.lines[line].as_str()
+                if content.is_empty() { continue }
+                if ready { syntax.scan(book, self.language, content, self.states[line], edit parts) } else { parts.clear() }
+                var p = 0usize
+                let hole = if line == here and block { column } else { usize.MAX }
+                draw_line(content, Point(left, top(line) + lift), cell, size, d.tab, config.ligatures, start, end, hole, at => {
+                    if line == here and block and at == d.at.at { return config.paper }
+                    if p < parts.len and p > 0 and parts[p - 1].to > at { p = 0 }
+                    while p < parts.len and parts[p].to <= at { p += 1 }
+                    if p < parts.len { config.of(parts[p].kind) } else { config.ink }
+                })
+            }
+            if not block {
+                if in_front { ui.fill(Rect(caret.x, caret.y, 2.0, caret.h), config.cursor) } else {
+                    ui.outline(caret, config.cursor.alpha(0.5))
+                }
+            }
+        }
+
+        // The numbers of the lines
+        if config.numbers != Off {
+            for line in first..<last {
+                let far = if line > here { line - here } else { here - line }
+                let number: String = if config.numbers == Near and far != 0 { "{far}" } else { "{line + 1}" }
+                let ink = if line == here { config.number_here } else { config.number }
+                let x = area.x + gutter - cell.x * f32(number.len + 2)
+                draw_line(number, Point(ui.whole_pixels(x), top(line) + lift), cell, size, 4, false, 0, 100, usize.MAX, _ => ink)
+            }
+        }
+        if active {
+            let i = ui.input()
+            if not i.composing.is_empty() {
+                let wide = ui.measure(i.composing, font)
+                ui.fill(Rect(caret.x, caret.y, wide.x, caret.h), config.marked)
+                ui.draw_text(i.composing, Point(caret.x, caret.y + lift), config.ink, font)
+            }
+            ui.type_at(caret)
+        }
+    }
+
+    is_found(self, from: Spot, to: Spot): bool {
+        let i = self.search.at_or_after(from)
+        i < self.search.found.len and self.search.found[i] == Found(from, to)
+    }
+
+    // Colors the part of a line that is between two places.
+    mark_part(self, from: Spot, to: Spot, line: usize, left: f32, y: f32, cell: Point, color: Color) {
+        let content = self.doc.lines[line].as_str()
+        let a = if line == from.line { cells.column_of(content, from.at, self.doc.tab) } else { 0 }
+        // Half a cell more says that the end of the line is selected too.
+        let b = if line == to.line { f32(cells.column_of(content, to.at, self.doc.tab)) } else { f32(cells.width(content, self.doc.tab)) + 0.5 }
+        if b > f32(a) { ui.fill(Rect(left + f32(a) * cell.x, y, (b - f32(a)) * cell.x, self.row), color) }
+    }
+}
+
+without_returns(text: str): String {
+    var clean = String.with_capacity(text.len)
+    for (i, part) in text.split("\r\n").enumerate() {
+        if i > 0 { clean.push('\n') }
+        clean.push_str(part)
+    }
+    clean
+}

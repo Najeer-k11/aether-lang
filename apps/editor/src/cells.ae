@@ -1,0 +1,107 @@
+// Letters on a grid: which cells of a line each character takes.
+import std.ui.widths.{kind_of, Special}
+
+// A character as people see it: one sign, or several that belong together,
+// such as a letter with its accent or a family of emoji.
+export type Cell {
+    export from: usize, export to: usize    // its bytes
+    export column: usize, export wide: usize // its cells
+    export char: u32                        // its first sign
+} can Copy, Eq, Debug
+
+const Joiner: u32 = 0x200D
+
+// Goes through a line, until `use` returns false.
+export each_cell(text: str, tab: usize, use: (Cell) -> bool) {
+    var now = Cell(0, 0, 0, 0, 0)
+    var (joined, half) = (false, false) // the next sign belongs to this one
+    for (i, c) in text.char_indices() {
+        let c = u32(c)
+        if i > 0 {
+            let kind = kind_of(c)
+            let belongs = kind == 0 or joined and kind & 3 == 2 or
+                kind == Special + 2 and now.wide == 2 or half and kind == Special + 1
+            if belongs and now.char != 9 {
+                if c == 0xFE0F or kind == Special + 1 { now.wide = 2 }
+                joined = c == Joiner and now.wide == 2
+                half = false
+                continue
+            }
+            now.to = i
+            if not use(now) { return }
+        }
+        let column = now.column + now.wide
+        let kind = kind_of(c)
+        now = Cell(i, i, column, if c == 9 { tab - column % tab } else { usize(kind & 3).max(1) }, c)
+        joined = false
+        half = kind == Special + 1
+    }
+    if not text.is_empty() {
+        now.to = text.len
+        use(now)
+    }
+}
+
+// How many bytes at the start take one cell each
+plain(text: str): usize {
+    for (i, b) in text.bytes().enumerate() { if b < 32 or b > 126 { return i } }
+    text.len
+}
+
+export column_of(text: str, at: usize, tab: usize): usize {
+    // Most lines are plain. The last plain letter may have an accent.
+    let start = plain(text)
+    if at < start or at == text.len and start == at { return at }
+    var column = 0usize
+    each_cell(text, tab) { c =>
+        if c.from >= at { return false }
+        column = c.column + c.wide
+        c.to < at
+    }
+    column
+}
+
+// The place in the text that is the nearest one to a column
+export at_column(text: str, column: f32, tab: usize): usize {
+    var at = 0usize
+    each_cell(text, tab) { c =>
+        if column < f32(c.column) + f32(c.wide) / 2.0 { return false }
+        at = c.to
+        true
+    }
+    at
+}
+
+// How many cells a line takes
+export width(text: str, tab: usize): usize = column_of(text, text.len, tab)
+
+// The cell that has the byte `at`
+export cell_at(text: str, at: usize): Cell {
+    var found = Cell(text.len, text.len, 0, 1, 0)
+    each_cell(text, 4) { c =>
+        if at >= c.to { return true }
+        found = c
+        false
+    }
+    found
+}
+
+export after(text: str, at: usize): usize {
+    let b = text.bytes()
+    if at + 1 < b.len and b[at] < 128 and b[at + 1] < 128 { return at + 1 }
+    cell_at(text, at).to
+}
+
+export before(text: str, at: usize): usize {
+    if at == 0 { return 0 }
+    let b = text.bytes()
+    if b[at - 1] < 128 { return at - 1 }
+    cell_at(text, at - 1).from
+}
+
+// Whether this is only one sign
+export is_one(text: str): bool {
+    var count = 0
+    for b in text.bytes() { if b & 0xC0 != 0x80 { count += 1 } }
+    count == 1
+}

@@ -1,0 +1,103 @@
+// Finds text in a document. Large letters only matter if the text has some.
+import editor.document.{Document, Spot, is_before}
+
+export type Found { export from: Spot, export to: Spot } can Copy, Eq, Debug
+
+export type Search {
+    export found: Vec[Found]
+    export all: bool            // everything was searched
+    text: String, exact: bool, times: u64, next: usize
+}
+
+const Most: usize = 100_000
+
+small(b: u8): u8 = if b >= 65 and b <= 90 { b + 32 } else { b }
+
+Search has {
+    export new(): Search = Search(Vec[Found].new(), true, String.new(), false, 0, 0)
+
+    // Searches again if the text or the document has changed. Long documents
+    // take several calls; `enough` says when to stop. Returns whether it is done.
+    export look(edit self, d: Document, text: str, enough: () -> bool): bool {
+        if self.text.as_str() != text or self.times != d.times {
+            self.text = String.from(text)
+            self.exact = text != text.to_lowercase()
+            self.times = d.times
+            self.found.clear()
+            self.next = 0
+            self.all = false
+        }
+        if text.is_empty() { self.all = true }
+        var count = 0
+        while not self.all {
+            if self.next >= d.lines.len or self.found.len >= Most {
+                self.all = true
+                break
+            }
+            self.in_line(d.lines[self.next], self.next)
+            self.next += 1
+            count += 1
+            if count % 512 == 0 and enough() { return false }
+        }
+        true
+    }
+
+    in_line(edit self, line: str, n: usize) {
+        let (l, t) = (line.bytes(), self.text.bytes())
+        var i = 0usize
+        let first = t[0]
+        while i + t.len <= l.len {
+            let same = if self.exact { l[i] == first and l[i..<i + t.len] == t } else {
+                var k = 0usize
+                while k < t.len and small(l[i + k]) == t[k] { k += 1 }
+                k == t.len
+            }
+            if same {
+                self.found.push(Found(Spot(n, i), Spot(n, i + t.len)))
+                i += t.len
+            } else { i += 1 }
+        }
+    }
+
+    // The number of the first one that doesn't start before a place
+    export at_or_after(self, s: Spot): usize {
+        var (low, high) = (0usize, self.found.len)
+        while low < high {
+            let middle = (low + high) / 2
+            if is_before(self.found[middle].from, s) { low = middle + 1 } else { high = middle }
+        }
+        low
+    }
+}
+
+// How well a name fits to what was typed, or nothing if letters are missing.
+// Letters that follow each other, and starts of words, count more.
+export fits(name: str, typed: str): i32? {
+    let (n, t) = (name.bytes(), typed.bytes())
+    if t.len == 0 { return Some(0) }
+    var file = 0usize // where the name of the file starts, after the folders
+    for (i, b) in n.enumerate() { if b == 47 { file = i + 1 } }
+    // The last part of the path first, then all of it
+    let inside = score(n, t, file)
+    let whole = score(n, t, 0)
+    let length = i32(n.len.min(200))
+    if inside is Some(a) { return Some(a + 40 - length / 4) }
+    if whole is Some(a) { Some(a - length / 4) } else { None }
+}
+
+score(n: [u8], t: [u8], from: usize): i32? {
+    var (i, points, last) = (from, 0, n.len)
+    for c in t {
+        if c == 32 { continue }
+        let c = small(c)
+        while i < n.len and small(n[i]) != c { i += 1 }
+        if i == n.len { return None }
+        points += 1
+        if last + 1 == i { points += 8 }
+        let before = if i == 0 { 47u8 } else { n[i - 1] }
+        if i == from or before == 47 or before == 95 or before == 45 or before == 46 or before == 32 or n[i] < 97 and before >= 97 { points += 6 }
+        last = i
+        i += 1
+    }
+    Some(points)
+}
