@@ -883,6 +883,18 @@ static void ae_put_base(ae_vec* b, u128 n, unsigned base, bool upper) {
     ae_put(b, end, (size_t)(text + 129 - end));
 }
 
+static double ae_strtod(const char* s, char** end, bool narrow) {
+    if (narrow) return strtof(s, end);
+    double x = strtod(s, end);
+#ifdef _WIN32
+    // The one of MinGW gives a power of two for some texts that are nearer to
+    // the number below it.
+    int e;
+    if (fabs(frexp(x, &e)) == 0.5) x = (double)strtold(s, end);
+#endif
+    return x;
+}
+
 // These are exact as `double`, so dividing by one of them rounds only once.
 static const double ae_tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
                                  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
@@ -906,7 +918,18 @@ static int ae_shortest(double x, bool narrow, char* digits, int* e) {
     if (x < (narrow ? 0x1p-126 : 0x1p-1022)) least = 1; // the smallest numbers have fewer digits
     for (int p = least; p <= most; p++) {
         snprintf(s, sizeof s, "%.*e", p - 1, x);
-        if (p == most || (narrow ? strtof(s, 0) == (float)x : strtod(s, 0) == x)) break;
+        if (p == most || ae_strtod(s, 0, narrow) == x) break;
+        // Below a power of two, numbers are closer together than above it. The
+        // next larger text can be the number when the nearest one isn't.
+        int half;
+        if (frexp(x, &half) != 0.5) continue;
+        for (char* c = p > 1 ? s + p : s; ; c--) {
+            if (*c == '.') continue;
+            if (*c != '9') { ++*c; break; }
+            *c = '0';
+            if (c == s) break;
+        }
+        if (s[0] != '0' && ae_strtod(s, 0, narrow) == x) break;
     }
     int n = 0;
     char* c = s;
@@ -1285,7 +1308,7 @@ static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
         if (*c >= '0' && *c <= '9') digits = true;
         else if (!(*c == '.' || *c == 'e' || *c == 'E' || ((*c == '-' || *c == '+') && c > word && (c[-1] == 'e' || c[-1] == 'E')))) ok = false;
     }
-    *out = narrow ? strtof(text, &end) : strtod(text, &end);
+    *out = ae_strtod(text, &end, narrow);
     ok = ok && digits && *end == 0 && end != text;
     if (s.len >= 64) ae_free(text);
     return ok;

@@ -883,6 +883,18 @@ static void ae_put_base(ae_vec* b, u128 n, unsigned base, bool upper) {
     ae_put(b, end, (size_t)(text + 129 - end));
 }
 
+static double ae_strtod(const char* s, char** end, bool narrow) {
+    if (narrow) return strtof(s, end);
+    double x = strtod(s, end);
+#ifdef _WIN32
+    // The one of MinGW gives a power of two for some texts that are nearer to
+    // the number below it.
+    int e;
+    if (fabs(frexp(x, &e)) == 0.5) x = (double)strtold(s, end);
+#endif
+    return x;
+}
+
 // These are exact as `double`, so dividing by one of them rounds only once.
 static const double ae_tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
                                  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
@@ -906,7 +918,18 @@ static int ae_shortest(double x, bool narrow, char* digits, int* e) {
     if (x < (narrow ? 0x1p-126 : 0x1p-1022)) least = 1; // the smallest numbers have fewer digits
     for (int p = least; p <= most; p++) {
         snprintf(s, sizeof s, "%.*e", p - 1, x);
-        if (p == most || (narrow ? strtof(s, 0) == (float)x : strtod(s, 0) == x)) break;
+        if (p == most || ae_strtod(s, 0, narrow) == x) break;
+        // Below a power of two, numbers are closer together than above it. The
+        // next larger text can be the number when the nearest one isn't.
+        int half;
+        if (frexp(x, &half) != 0.5) continue;
+        for (char* c = p > 1 ? s + p : s; ; c--) {
+            if (*c == '.') continue;
+            if (*c != '9') { ++*c; break; }
+            *c = '0';
+            if (c == s) break;
+        }
+        if (s[0] != '0' && ae_strtod(s, 0, narrow) == x) break;
     }
     int n = 0;
     char* c = s;
@@ -1285,7 +1308,7 @@ static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
         if (*c >= '0' && *c <= '9') digits = true;
         else if (!(*c == '.' || *c == 'e' || *c == 'E' || ((*c == '-' || *c == '+') && c > word && (c[-1] == 'e' || c[-1] == 'E')))) ok = false;
     }
-    *out = narrow ? strtof(text, &end) : strtod(text, &end);
+    *out = ae_strtod(text, &end, narrow);
     ok = ok && digits && *end == 0 && end != text;
     if (s.len >= 64) ae_free(text);
     return ok;
@@ -50090,7 +50113,7 @@ b64:;
     { l196 = l195; }
     { l197 = l25; }
     { l198 = l24; }
-    { ae_vec t6046 = {}; ae_reserve(&t6046, 128, 1); ae_put(&t6046, "if (l", 5); ae_put_int(&t6046, l191); ae_put(&t6046, ".next >= l", 10); ae_put_int(&t6046, l192); ae_put(&t6046, ".end || l", 9); ae_put_int(&t6046, l193); ae_put(&t6046, ".end - l", 8); ae_put_int(&t6046, l194); ae_put(&t6046, ".next < ", 8); ae_put_int(&t6046, l196); ae_put(&t6046, ") STOP; m", 9); ae_put_int(&t6046, l197); ae_put(&t6046, " = l", 4); ae_put_int(&t6046, l198); ae_put(&t6046, ".end - 1; ", 10); ae_vec t6047 = t6046; if (a199) { drop_52(&l199); } l199 = t6047; a199 = true; }
+    { ae_vec t6046 = {}; ae_reserve(&t6046, 128, 1); ae_put(&t6046, "if (l", 5); ae_put_int(&t6046, l191); ae_put(&t6046, ".next >= l", 10); ae_put_int(&t6046, l192); ae_put(&t6046, ".end || l", 9); ae_put_int(&t6046, l193); ae_put(&t6046, ".end - l", 8); ae_put_int(&t6046, l194); ae_put(&t6046, ".next < ", 8); ae_put_int(&t6046, l196); ae_put(&t6046, ") @stop; m", 10); ae_put_int(&t6046, l197); ae_put(&t6046, " = l", 4); ae_put_int(&t6046, l198); ae_put(&t6046, ".end - 1; ", 10); ae_vec t6047 = t6046; if (a199) { drop_52(&l199); } l199 = t6047; a199 = true; }
     { l200 = &l178; }
     { lib_writefmt_385(amb, "aetherc/src/steady.ae:393:9 in `loops`", l200, &l199); }
     { if (a199) { a199 = false; drop_52(&l199); } }
@@ -50118,7 +50141,7 @@ b64:;
     { if (l223) goto b70; goto b71; }
 b65:;
     { l184 = l24; }
-    { ae_vec t6075 = {}; ae_reserve(&t6075, 32, 1); ae_put(&t6075, "if (l", 5); ae_put_int(&t6075, l184); ae_put(&t6075, ".next < 0) STOP; ", 17); ae_vec t6076 = t6075; if (a185) { drop_52(&l185); } l185 = t6076; a185 = true; }
+    { ae_vec t6075 = {}; ae_reserve(&t6075, 32, 1); ae_put(&t6075, "if (l", 5); ae_put_int(&t6075, l184); ae_put(&t6075, ".next < 0) @stop; ", 18); ae_vec t6076 = t6075; if (a185) { drop_52(&l185); } l185 = t6076; a185 = true; }
     { l186 = &l178; }
     { lib_writefmt_385(amb, "aetherc/src/steady.ae:392:34 in `loops`", l186, &l185); }
     { if (a185) { a185 = false; drop_52(&l185); } }
@@ -50295,7 +50318,7 @@ b100:;
     { s316 = (ae_slice){(void*)(l314).a, 0}; l316 = &s316; }
     { ae_vec t6127 = f_declared_6126(amb, l315, (*l316)); ae_vec t6128 = t6127; if (a317) { drop_83(&l317); } l317 = t6128; a317 = true; }
     { l318 = &l317; }
-    { l319 = (ae_slice){(void*)"STOP", 4}; }
+    { l319 = (ae_slice){(void*)"@stop", 5}; }
     { s320 = (ae_slice){(l219.f7).data, (l219.f7).len}; l320 = &s320; }
     { s321 = (ae_slice){(l312).data, (l312).len}; l321 = &s321; }
     { ae_vec t6130 = f_replaced_6129(amb, (*l320), l319, (*l321)); ae_vec t6131 = t6130; if (a322) { drop_83(&l322); } l322 = t6131; a322 = true; }
@@ -131876,7 +131899,7 @@ b86:;
     { l209 = l163; }
     { l210 = l164; }
     { l211 = l2; }
-    { ae_vec t15040 = {}; ae_reserve(&t15040, 80, 1); ae_put(&t15040, "if (__builtin_", 14); ae_put(&t15040, (l208).ptr, (l208).len); ae_put(&t15040, "_overflow(m", 11); ae_put_int(&t15040, l209); ae_put(&t15040, ", m", 3); ae_put_int(&t15040, l210); ae_put(&t15040, ", &m", 4); ae_put_int(&t15040, l211); ae_put(&t15040, ")) STOP; ", 9); ae_vec t15041 = t15040; if (a212) { drop_52(&l212); } l212 = t15041; a212 = true; }
+    { ae_vec t15040 = {}; ae_reserve(&t15040, 80, 1); ae_put(&t15040, "if (__builtin_", 14); ae_put(&t15040, (l208).ptr, (l208).len); ae_put(&t15040, "_overflow(m", 11); ae_put_int(&t15040, l209); ae_put(&t15040, ", m", 3); ae_put_int(&t15040, l210); ae_put(&t15040, ", &m", 4); ae_put_int(&t15040, l211); ae_put(&t15040, ")) @stop; ", 10); ae_vec t15041 = t15040; if (a212) { drop_52(&l212); } l212 = t15041; a212 = true; }
     { l213 = &(*l1).f7; }
     { lib_writefmt_385(amb, "aetherc/src/steady.ae:158:17 in `set`", l213, &l212); }
     { if (a212) { a212 = false; drop_52(&l212); } }
@@ -132373,7 +132396,7 @@ b35:;
 b38:;
     { l132 = &(*l3).f0; }
     { l133 = &l19; }
-    { ae_vec t15091 = {}; ae_reserve(&t15091, 48, 1); ae_put(&t15091, "if (!fits_", 10); display_83(&(*l132), &t15091); ae_put(&t15091, "(", 1); display_83(&(*l133), &t15091); ae_put(&t15091, ")) STOP; ", 9); ae_vec t15092 = t15091; if (a134) { drop_52(&l134); } l134 = t15092; a134 = true; }
+    { ae_vec t15091 = {}; ae_reserve(&t15091, 48, 1); ae_put(&t15091, "if (!fits_", 10); display_83(&(*l132), &t15091); ae_put(&t15091, "(", 1); display_83(&(*l133), &t15091); ae_put(&t15091, ")) @stop; ", 10); ae_vec t15092 = t15091; if (a134) { drop_52(&l134); } l134 = t15092; a134 = true; }
     { l135 = &(*l1).f7; }
     { lib_writefmt_385(amb, "aetherc/src/steady.ae:196:9 in `call`", l135, &l134); }
     { if (a134) { a134 = false; drop_52(&l134); } }
@@ -133517,7 +133540,7 @@ b111:;
     { s299 = (ae_slice){(l99).data, (l99).len}; l299 = &s299; }
     { ae_vec t15245 = f_declared_6126(amb, l298, (*l299)); ae_vec t15246 = t15245; if (a300) { drop_83(&l300); } l300 = t15246; a300 = true; }
     { l301 = &l300; }
-    { l302 = (ae_slice){(void*)"STOP", 4}; }
+    { l302 = (ae_slice){(void*)"@stop", 5}; }
     { l303 = (ae_slice){(void*)"return false", 12}; }
     { s304 = (ae_slice){(l205.f7).data, (l205.f7).len}; l304 = &s304; }
     { ae_vec t15247 = f_replaced_6129(amb, (*l304), l302, l303); ae_vec t15248 = t15247; if (a305) { drop_83(&l305); } l305 = t15248; a305 = true; }
@@ -182161,7 +182184,7 @@ b34:;
     return l0;
 b35:;
     { l79 = l2; }
-    { ae_vec t20343 = {}; ae_reserve(&t20343, 32, 1); ae_put(&t20343, "if (m", 5); ae_put_int(&t20343, l79); ae_put(&t20343, " < 0) STOP; ", 12); ae_vec t20344 = t20343; if (a80) { drop_52(&l80); } l80 = t20344; a80 = true; }
+    { ae_vec t20343 = {}; ae_reserve(&t20343, 32, 1); ae_put(&t20343, "if (m", 5); ae_put_int(&t20343, l79); ae_put(&t20343, " < 0) @stop; ", 13); ae_vec t20344 = t20343; if (a80) { drop_52(&l80); } l80 = t20344; a80 = true; }
     { l81 = &(*l1).f7; }
     { lib_writefmt_385(amb, "aetherc/src/steady.ae:122:47 in `grows`", l81, &l80); }
     { if (a80) { a80 = false; drop_52(&l80); } }

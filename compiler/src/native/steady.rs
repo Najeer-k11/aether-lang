@@ -86,7 +86,7 @@ struct Walk<'a> {
     constants: Vec<u32>,
     /// Variables that are different in each round
     moving: Vec<u32>,
-    /// C code that does the sums for the largest numbers; `STOP` if one fails
+    /// C code that does the sums for the largest numbers; `@stop` if one fails
     tests: String,
     fast: Vec<String>,
     /// Whether a product that is different in each round needs no check
@@ -111,7 +111,7 @@ impl Walk<'_> {
         }
         let _ = write!(self.tests, "m{l} = l{l}; ");
         if signed(ty) {
-            let _ = write!(self.tests, "if (m{l} < 0) STOP; ");
+            let _ = write!(self.tests, "if (m{l} < 0) @stop; ");
         }
         self.steady.push(l);
         true
@@ -161,7 +161,7 @@ impl Walk<'_> {
         for (name, symbol) in [("add", '+'), ("mul", '*')] {
             let check = format!("{ty} r; if (AE_UNLIKELY(__builtin_{name}_overflow(x, y, &r))) ae_overflow(");
             if rest.starts_with(&check) {
-                let _ = write!(self.tests, "if (__builtin_{name}_overflow(m{a}, m{b}, &m{to})) STOP; ");
+                let _ = write!(self.tests, "if (__builtin_{name}_overflow(m{a}, m{b}, &m{to})) @stop; ");
                 self.steady.push(to);
                 if moves {
                     self.moving.push(to);
@@ -214,7 +214,7 @@ impl Walk<'_> {
                 self.moving.push(to);
             }
         }
-        let _ = write!(self.tests, "if (!fits_{name}({})) STOP; ", most.join(", "));
+        let _ = write!(self.tests, "if (!fits_{name}({})) @stop; ", most.join(", "));
         self.worth |= moves;
         Some(format!("    {{ {} }}", inner.replacen(&format!("{name}("), &format!("fast_{name}("), 1)))
     }
@@ -305,7 +305,7 @@ fn second_version(chunk: &str) -> Option<(Leaf, String, String)> {
     let fits = format!("__attribute__((always_inline)) static inline bool fits_{name}({})", given.join(", "));
     let fast = head.strip_suffix(" {")?.replacen(&format!("{name}("), &format!("fast_{name}("), 1);
     let fast = format!("__attribute__((always_inline)) static inline {fast}");
-    let mut code = format!("{fits} {{\n    {}{}{last}return true;\n}}\n", w.declared(&own), w.tests.replace("STOP", "return false"));
+    let mut code = format!("{fits} {{\n    {}{}{last}return true;\n}}\n", w.declared(&own), w.tests.replace("@stop", "return false"));
     let _ = writeln!(code, "{fast} {{");
     for l in lines[..start].iter().copied().chain(w.fast.iter().map(String::as_str)) {
         let _ = writeln!(code, "{l}");
@@ -348,9 +348,9 @@ fn loops(chunk: &str, leaf: &mut dyn FnMut(&str) -> Option<Leaf>) -> Option<Stri
         if !(2..=MOST).contains(&n) || lines[i + 1] != format!("b{body}:;") || !here.iter().all(simple) {
             continue;
         }
-        let mut tests = format!("if (l{state}.next >= l{state}.end || l{state}.end - l{state}.next < {FEWEST}) STOP; ");
+        let mut tests = format!("if (l{state}.next >= l{state}.end || l{state}.end - l{state}.next < {FEWEST}) @stop; ");
         if signed(ty) {
-            tests = format!("if (l{state}.next < 0) STOP; {tests}");
+            tests = format!("if (l{state}.next < 0) @stop; {tests}");
         }
         let _ = write!(tests, "m{item} = l{state}.end - 1; ");
         let mut w = Walk {
@@ -381,7 +381,7 @@ fn loops(chunk: &str, leaf: &mut dyn FnMut(&str) -> Option<Leaf>) -> Option<Stri
             added,
             "g{block}:;\n    {{ {}{}goto q{block}; }}\nq{block}:;\n    {{ if (l{state}.next < l{state}.end) l{item} = l{state}.next++; else goto b{end}; }}\n",
             w.declared(&[]),
-            w.tests.replace("STOP", &format!("goto b{block}"))
+            w.tests.replace("@stop", &format!("goto b{block}"))
         );
         for l in &w.fast {
             let _ = writeln!(added, "{l}");
