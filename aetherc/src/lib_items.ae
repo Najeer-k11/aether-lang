@@ -379,11 +379,17 @@ Gen has {
         let (find, e, k, v) = try self.finder(call.first())
         let look: String = "uint64_t h; struct {e}* e = {find}(&$0, &$1, &h); "
         let (cv, same) = (self.c(v), self.drop_at("$1", k))
+        // `m.get(k)` before `m.insert(k, ...)` has already found the entry.
+        let last: String = if self.plain_key(k) or self.is_text(k) {
+            let equal = self.equal_at("e->k", "$1", k)
+            "uint64_t h; struct {e}* e = $0.table ? $0.table->last : 0; if (!e || !({equal})) e = {find}(&$0, &$1, &h); "
+        } else { copy look }
+        let add: String = if name == "insert" { "e = ae_add_entry(&$0, h, sizeof *e, {self.rehash(e, k)});" } else { String.new() }
         when name {
             "contains" -> "{look}return e != 0;"
             "get" -> {
                 let give = self.keep("n_", "e->v", v, "false", call.is_view)
-                "{look}if (!e) {Nothing} {cv} n_; {give}{there("n_")}"
+                "{look}if (!e) {Nothing} $0.table->last = e; {cv} n_; {give}{there("n_")}"
             }
             "subscript" -> {
                 let put = self.debug_at("$1", k, "&b_")
@@ -393,10 +399,10 @@ Gen has {
                     """)
             }
             "insert" if owner == "Map" -> flat("""
-                {look}if (e) {{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = e->v; e->v = $2; {same}return r_; }}
-                e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; e->v = $2; {Nothing}
+                {last}if (e) {{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = e->v; e->v = $2; {same}return r_; }}
+                {add} e->k = $1; e->v = $2; {Nothing}
                 """)
-            "insert" -> "{look}if (e) {{ {same}return false; }} e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; return true;"
+            "insert" -> "{last}if (e) {{ {same}return false; }} {add} e->k = $1; return true;"
             "remove" -> {
                 let key = self.drop_at("k_", k)
                 let ck = self.c(k)
@@ -410,8 +416,8 @@ Gen has {
                     "*({c}*)out = e->v;"
                 } else { "(({c}*)out)->f0 = e->k; (({c}*)out)->f1 = e->v;" }
                 self.new_generator("ae_table* t; size_t i;", "g->t = $0.table;", flat("""
-                    while (g->t && g->i < g->t->used) {{ struct {e}* e = (struct {e}*)g->t->entries + g->i++;
-                    if (!e->hash) continue; {store} return true; }} return false;
+                    while (g->t && g->i < g->t->used) {{ struct {e}* e = (struct {e}*)g->t->entries + g->i;
+                    if (ae_gone(g->t, g->i++)) continue; {store} return true; }} return false;
                     """), "", "false")
             }
             _ -> fail NoCode

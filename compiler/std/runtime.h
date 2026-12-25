@@ -2,6 +2,7 @@
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
 #ifdef _WIN32
+#define _CRT_RAND_S
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,6 +17,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -1425,10 +1427,31 @@ AE_SORT(ae_sort_64, uint64_t)
 
 // ---- Hashing --------------------------------------------------------------
 
+// Different in each process, so that nobody can prepare keys that all lead to
+// the same place of a map. The first is where every hash starts.
+static uint64_t ae_seed[2];
+
+static void ae_make_seed(void) {
+#ifdef _WIN32
+    unsigned parts[4];
+    for (int i = 0; i < 4; i++) if (rand_s(&parts[i])) ae_trap("start", "the system gives no random numbers");
+    memcpy(ae_seed, parts, sizeof ae_seed);
+#else
+    size_t got = 0;
+    while (got < sizeof ae_seed) {
+        ssize_t n = getrandom((char*)ae_seed + got, sizeof ae_seed - got, 0);
+        if (n < 0 && errno != EINTR) ae_trap("start", "the system gives no random numbers");
+        if (n > 0) got += (size_t)n;
+    }
+#endif
+    ae_seed[1] |= 1;
+}
+
+// Every bit of the product counts, the upper half too. Without the seed,
+// nobody can tell which numbers give the same result.
 static inline uint64_t ae_mix(uint64_t h, uint64_t x) {
-    h ^= x;
-    h *= 0x9E3779B97F4A7C15u;
-    return h ^ h >> 32;
+    u128 product = (u128)(h ^ x) * ae_seed[1];
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
 }
 
 static inline uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
@@ -1445,38 +1468,49 @@ static inline uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
 
 // ---- Maps and pools -------------------------------------------------------
 
-// Entries are in the order in which they were added, and begin with their
-// hash, which is 0 for one that was removed. `index` has the number of an
-// entry plus one, at the place that its hash leads to. The bits above are from
-// the hash, so that most wrong entries needn't be looked at.
-typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; } ae_table;
+// Entries are in the order in which they were added. They begin with their
+// hash, except if the key is a plain number: hashing that again is faster than
+// reading more memory. `index` has the number of an entry plus one, at the
+// place that its hash leads to. The bits above are from the hash, so that most
+// wrong entries needn't be looked at. `gone` has a bit for each entry that was
+// removed, and is null until the first one is. `last` is the entry that `get`
+// has found last, or null: programs often change what they have just looked at.
+typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; uint64_t* gone; void* last; } ae_table;
+// Gives the hash of an entry that doesn't have it, or is null if all have it.
+typedef uint64_t (*ae_rehash)(const void*);
 typedef struct { size_t len; ae_table* table; } ae_map;
 typedef struct { size_t len; ae_vec slots, free; } ae_pool;
 
+static inline bool ae_gone(const ae_table* t, size_t i) {
+    return AE_UNLIKELY(t->gone != 0) && t->gone[i / 64] >> (i % 64) & 1;
+}
+
 #define AE_ENTRIES(E, m, e) \
     for (size_t i_ = 0; (m)->table && i_ < (m)->table->used; i_++) \
-        for (struct E* e = (struct E*)(m)->table->entries + i_; e && e->hash; e = 0)
+        for (struct E* e = ae_gone((m)->table, i_) ? 0 : (struct E*)(m)->table->entries + i_; e; e = 0)
 
 static void ae_free_table(ae_table* t) {
     if (!t) return;
     ae_free(t->index);
     ae_free(t->entries);
+    ae_free(t->gone);
     ae_free(t);
 }
 
 // Makes room for one more, and leaves out what was removed.
-AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
+AE_COLD static void ae_grow_table(ae_map* m, size_t size, ae_rehash rehash) {
     ae_table* old = m->table;
     size_t cap = 8;
     while (cap < m->len * 2 || cap == m->len) cap *= 2;
     if (cap > UINT32_MAX / 4) ae_trap("memory", "there is no memory for %zu entries", cap);
     ae_table* t = ae_alloc(sizeof *t);
-    *t = (ae_table){0, cap, cap * 2 - 1, ae_zeroed(cap * 2 * sizeof(uint32_t)), ae_alloc(cap * size)};
+    *t = (ae_table){0, cap, cap * 2 - 1, ae_zeroed(cap * 2 * sizeof(uint32_t)), ae_alloc(cap * size), 0, 0};
     for (size_t i = 0; old && i < old->used; i++) {
+        if (ae_gone(old, i)) continue;
         char* e = old->entries + i * size;
         uint64_t hash;
-        memcpy(&hash, e, 8);
-        if (!hash) continue;
+        if (rehash) hash = rehash(e);
+        else memcpy(&hash, e, 8);
         memcpy(t->entries + t->used * size, e, size);
         size_t at = (hash >> 7) & t->mask;
         while (t->index[at]) at = (at + 1) & t->mask;
@@ -1487,11 +1521,11 @@ AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
 }
 
 // The caller fills in the entry that this gives.
-static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
-    if (!m->table || m->table->used == m->table->cap) ae_grow_table(m, size);
+static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size, ae_rehash rehash) {
+    if (!m->table || m->table->used == m->table->cap) ae_grow_table(m, size, rehash);
     ae_table* t = m->table;
     char* e = t->entries + t->used * size;
-    memcpy(e, &hash, 8);
+    if (!rehash) memcpy(e, &hash, 8);
     size_t at = (hash >> 7) & t->mask;
     while (t->index[at]) at = (at + 1) & t->mask;
     t->index[at] = (uint32_t)++t->used | ((uint32_t)(hash >> 32) & ~(uint32_t)t->mask);
@@ -1501,8 +1535,11 @@ static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
 
 // The entry keeps its place in the index, so that others are still found.
 static void ae_remove_entry(ae_map* m, void* e, size_t size) {
-    (void)size;
-    memset(e, 0, 8);
+    ae_table* t = m->table;
+    size_t i = (size_t)((char*)e - t->entries) / size;
+    if (!t->gone) t->gone = ae_zeroed((t->cap + 63) / 64 * sizeof *t->gone);
+    t->gone[i / 64] |= (uint64_t)1 << (i % 64);
+    t->last = 0;
     m->len--;
 }
 
@@ -2358,6 +2395,7 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     for (int i = 0; i < argc; i++) argv[i] = ae_w32_narrow(wide[i]);
     ae_argc = argc;
     ae_argv = argv;
+    ae_make_seed();
     // Or every `\n` would become `\r\n`.
     for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
     ae_out.lines = isatty(1);
@@ -2390,6 +2428,7 @@ static void ae_on_fault(int signal, siginfo_t* info, void* context) {
 static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_argc = argc;
     ae_argv = argv;
+    ae_make_seed();
     ae_out.lines = isatty(1);
     atexit(ae_flush); // a C function may end the program
     clock_gettime(CLOCK_MONOTONIC, &ae_started);

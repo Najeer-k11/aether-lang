@@ -1069,3 +1069,63 @@ main() {
 //> end
 //> drop number 7
 //> drop number 0
+//// maps and sets without what was removed
+// Numbers as keys don't have their hash in the map, texts do.
+check[K: Hash + Eq + Copy + Debug](keys: [K]) {
+    var m = Map[K, i32].new()
+    var s = Set[K].new()
+    for (i, k) in keys.enumerate() {
+        m.insert(copy k, i32(i))
+        s.insert(copy k)
+    }
+    for (i, k) in keys.enumerate() {
+        if i % 3 == 0 { m.remove(k) }
+        if i % 2 == 0 { s.remove(k) }
+    }
+    print("{m.len} {s.len} {m.remove(keys[0]).is_none()} {m.contains(keys[0])} {m.get(keys[1]) else -1}")
+    // One that was removed comes back at the end, also after the map has grown.
+    m.insert(copy keys[0], 1000)
+    let other = copy m
+    for (i, k) in keys.enumerate() { if i % 3 == 1 { m.remove(k) } }
+    for k in keys { if not m.contains(k) { m.insert(copy k, 7) } }
+    var sum = 0
+    for v in m.values() { sum += v }
+    var left = 0
+    for (k, v) in other.each() { left += v }
+    var found = 0
+    for k in keys { if s.contains(k) { found += 1 } }
+    print("{m.len} {sum} {other.len} {left} {found}")
+    m.insert(copy keys[2], 5)
+    print("{m.get(keys[0]) else -1} {m.get(keys[2]) else -1} {other.get(keys[2]) else -1}")
+}
+main() {
+    var numbers = Vec[i64].new()
+    var texts = Vec[String].new()
+    for i in 0..<1000 {
+        numbers.push(i64(i) * 4_294_967_296 - 7)
+        texts.push("key {i}")
+    }
+    check(numbers)
+    check(texts)
+    check(['a', 'b', 'c', 'd'])
+    check([1u128, 2, 3, 170_141_183_460_469_231_731_687_303_715_884_105_727])
+    var small = Map[bool, i32].new()
+    small.insert(true, 1)
+    small.insert(false, 2)
+    small.remove(true)
+    small.insert(true, 3)
+    print("{small:?}")
+}
+//> 666 500 true false 1
+//> 1000 172162 667 333667 500
+//> 1000 5 2
+//> 666 500 true false 1
+//> 1000 172162 667 333667 500
+//> 1000 5 2
+//> 2 2 true false 1
+//> 4 1016 3 1003 2
+//> 1000 5 2
+//> 2 2 true false 1
+//> 4 1016 3 1003 2
+//> 1000 5 2
+//> {false: 2, true: 3}

@@ -307,7 +307,9 @@ impl Gen<'_> {
             "Map" | "Set" => {
                 let (e, k, v) = self.entry(t)?;
                 let one = self.copy_at("n->k", "e->k", k) + &self.copy_at("n->v", "e->v", v);
-                format!("*to = (ae_map){{0}}; AE_ENTRIES({e}, p, e) {{ struct {e}* n = ae_add_entry(to, e->hash, sizeof *n); {one}}}")
+                let rehash = self.rehash(&e, k);
+                let hash = if self.plain_key(k) { format!("{rehash}(e)") } else { "e->hash".into() };
+                format!("*to = (ae_map){{0}}; AE_ENTRIES({e}, p, e) {{ struct {e}* n = ae_add_entry(to, {hash}, sizeof *n, {rehash}); {one}}}")
             }
             _ => return None,
         })
@@ -357,9 +359,30 @@ impl Gen<'_> {
         let name = format!("Entry{}_{}", k.0, v.0);
         if self.wrapped.insert(name.clone()) {
             let (ck, cv) = (self.c(k), self.c(v));
-            let _ = writeln!(self.types, "struct {name} {{ uint64_t hash; {ck} k; {cv} v; }};");
+            let hash = if self.plain_key(k) { "" } else { "uint64_t hash; " };
+            let _ = writeln!(self.types, "struct {name} {{ {hash}{ck} k; {cv} v; }};");
         }
         Some((name, k, v))
+    }
+
+    /// Whether hashing a key is as cheap as reading its hash from memory
+    fn plain_key(&self, k: Ty) -> bool {
+        matches!(self.kind(k), TyKind::Int(_) | TyKind::Bool | TyKind::Char)
+    }
+
+    /// The function that hashes the key of an entry again, if entries don't
+    /// have their hash
+    fn rehash(&mut self, e: &str, k: Ty) -> String {
+        if !self.plain_key(k) {
+            return "0".into();
+        }
+        let name = format!("hash_{e}");
+        if self.wrapped.insert(name.clone()) {
+            let hash = self.hash_at(&format!("((const struct {e}*)e)->k"), k, "ae_seed[0]");
+            let _ = writeln!(self.heads, "static uint64_t {name}(const void* e);");
+            let _ = writeln!(self.code, "static uint64_t {name}(const void* e) {{ return {hash}; }}");
+        }
+        name
     }
 
     fn slot(&mut self, t: Ty) -> Option<(String, Ty)> {
@@ -378,15 +401,16 @@ impl Gen<'_> {
         let name = format!("find_{e}");
         if self.wrapped.insert(name.clone()) {
             let (c, equal) = (self.c(k), self.equal_at("e->k", "(*k)", k));
-            let hash = self.hash_at("(*k)", k, "0x51ed270b7a1fu");
+            let hash = self.hash_at("(*k)", k, "ae_seed[0]");
             let head = format!("static struct {e}* {name}(ae_map* m, {c}* k, uint64_t* hash)");
+            let same = if self.plain_key(k) { "" } else { "e->hash == h && " };
             let _ = writeln!(self.heads, "{head};");
             let _ = writeln!(
                 self.code,
-                "{head} {{\n    uint64_t h = {hash} | 1;\n    *hash = h;\n    ae_table* t = m->table;\n    if (!t) return 0;\n    \
+                "{head} {{\n    uint64_t h = {hash};\n    *hash = h;\n    ae_table* t = m->table;\n    if (!t) return 0;\n    \
                  for (size_t i = (h >> 7) & t->mask;; i = (i + 1) & t->mask) {{\n        uint32_t n = t->index[i];\n        \
                  if (!n) return 0;\n        if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;\n        n &= (uint32_t)t->mask;\n        struct {e}* e = (struct {e}*)t->entries + (n - 1);\n        \
-                 if (e->hash == h && {equal}) return e;\n    }}\n}}"
+                 if ({same}{equal} && !ae_gone(t, n - 1)) return e;\n    }}\n}}"
             );
         }
         Some((name, e, k, v))
@@ -1621,11 +1645,19 @@ impl Gen<'_> {
         let (find, e, k, v) = self.finder(call.t[0])?;
         let look = format!("uint64_t h; struct {e}* e = {find}(&$0, &$1, &h); ");
         let (cv, same) = (self.c(v), self.drop_at("$1", k));
+        // `m.get(k)` before `m.insert(k, ...)` has already found the entry.
+        let last = if self.plain_key(k) || self.is_text(k) {
+            let equal = self.equal_at("e->k", "$1", k);
+            format!("uint64_t h; struct {e}* e = $0.table ? $0.table->last : 0; if (!e || !({equal})) e = {find}(&$0, &$1, &h); ")
+        } else {
+            look.clone()
+        };
+        let add = if name == "insert" { format!("e = ae_add_entry(&$0, h, sizeof *e, {});", self.rehash(&e, k)) } else { String::new() };
         Some(match (owner, name) {
             (_, "contains") => format!("{look}return e != 0;"),
             (_, "get") => {
                 let give = self.keep("n_", "e->v", v, "false", call.view);
-                format!("{look}if (!e) {NONE} {cv} n_; {give}{}", some("n_"))
+                format!("{look}if (!e) {NONE} $0.table->last = e; {cv} n_; {give}{}", some("n_"))
             }
             (_, "subscript") => {
                 let put = self.debug_at("$1", k, "&b_");
@@ -1634,11 +1666,11 @@ impl Gen<'_> {
                 )
             }
             ("Map", "insert") => format!(
-                "{look}if (e) {{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = e->v; e->v = $2; {same}return r_; }} \
-                 e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; e->v = $2; {NONE}"
+                "{last}if (e) {{ $R r_ = {{}}; r_.tag = 1; r_.u.v1.f0 = e->v; e->v = $2; {same}return r_; }} \
+                 {add} e->k = $1; e->v = $2; {NONE}"
             ),
             (_, "insert") => {
-                format!("{look}if (e) {{ {same}return false; }} e = ae_add_entry(&$0, h, sizeof *e); e->k = $1; return true;")
+                format!("{last}if (e) {{ {same}return false; }} {add} e->k = $1; return true;")
             }
             (_, "remove") => {
                 let key = self.drop_at("k_", k);
@@ -1661,7 +1693,7 @@ impl Gen<'_> {
                     "ae_table* t; size_t i;",
                     "g->t = $0.table;",
                     &format!(
-                        "while (g->t && g->i < g->t->used) {{ struct {e}* e = (struct {e}*)g->t->entries + g->i++; if (!e->hash) continue; {store} return true; }} \
+                        "while (g->t && g->i < g->t->used) {{ struct {e}* e = (struct {e}*)g->t->entries + g->i; if (ae_gone(g->t, g->i++)) continue; {store} return true; }} \
                          return false;"
                     ),
                     "",

@@ -3,6 +3,7 @@
 //
 //     aetherc run tests/suite.ae bin/aetherc            # all of it
 //     aetherc run tests/suite.ae bin/aetherc channels   # cases with this in their name
+//     aetherc run tests/suite.ae bin/aetherc 1/4        # the first of four parts, to run them side by side
 //
 // It builds and runs the cases of `compiler/tests/run`, and compares what they
 // print with their `//>` lines; it checks that the programs of
@@ -36,6 +37,9 @@ type Suite {
     place: String       // where files are written
     suffix: String      // of programs: `.exe` on Windows
     only: String        // a part of the names of the cases to run, or nothing
+    part: usize         // every case whose number leaves this rest is run
+    parts: usize
+    seen: usize
     passed: usize
     wrong: Vec[String]
 }
@@ -59,7 +63,11 @@ Suite has {
         Ended(text_of(output), text_of(errors), status)
     }
 
-    wanted(self, name: str): bool = self.only.is_empty() or name.contains(self.only.as_str())
+    // Whether to run a case. Each is asked for once, so that they can be counted.
+    wanted(edit self, name: str): bool {
+        self.seen += 1
+        self.seen % self.parts == self.part and (self.only.is_empty() or name.contains(self.only.as_str()))
+    }
 
     pass(edit self) { self.passed += 1 }
 
@@ -219,7 +227,18 @@ main() {
     // On Windows, `TMPDIR` may be a path of another shell.
     let named = if suffix.is_empty() { env.get("TMPDIR") } else { env.get("TEMP") }
     let place: String = "{named else "/tmp"}/aether-tests-{number}"
-    var s = Suite(String.from(arguments[0]), move place, move suffix, String.from(arguments.get(1) else ""), 0, Vec[String].new())
+    var (only, part, parts) = (arguments.get(1) else "", 0usize, 1usize)
+    if only.split_once('/') is Some((a, b)) {
+        parts = parse[usize](b) else 0
+        part = parse[usize](a) else 0
+        if part == 0 or part > parts {
+            print("`{only}` isn't a part, such as 1/4")
+            return fail_program()
+        }
+        part = part % parts
+        only = ""
+    }
+    var s = Suite(String.from(arguments[0]), move place, move suffix, String.from(only), part, parts, 0, 0, Vec[String].new())
     if trust "it only makes a directory" { make_folder(s.place) } != 0 {
         print("{s.place}: this directory can't be made")
         return fail_program()
