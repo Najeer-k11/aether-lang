@@ -1,0 +1,50 @@
+// The AETHER compiler, written in AETHER. It is on its way: so far it reads
+// source text. `compiler/` has the complete one, which is written in Rust.
+import std.{env, fs}
+import aetherc.{lexer, parser, report}
+
+extern "c" { end_program(status: i32) = "exit" }
+
+const Usage: str = """
+    usage: aetherc <command> <file.ae>...
+
+      tree     print the syntax tree of a file; with `--interface`, the bodies of
+               functions may be missing
+      tokens   print the tokens of a file
+    """
+
+main() {
+    var words = Vec[String].new()
+    for a in env.args().skip(1) { words.push(String.from(a)) }
+    if words.len < 2 or words[0] != "tree" and words[0] != "tokens" {
+        eprint(Usage)
+        return stop(2)
+    }
+    var (errors, interface) = (0usize, false)
+    for path in words[1..<words.len] {
+        if path == "--interface" { interface = true } else { errors += show(path, words[0] == "tree", interface) }
+    }
+    if errors > 0 {
+        eprint("{errors} error{if errors == 1 { "" } else { "s" }}")
+        stop(1)
+    }
+}
+
+stop(status: i32) { trust "it only ends the program" { end_program(status) } }
+
+// Returns the number of errors.
+show(path: str, tree: bool, interface: bool): usize {
+    let src = fs.read_text(path) catch { e -> {
+        eprint("error: {path}: {e}")
+        return 1
+    } }
+    let p = parser.parse(move src, interface: interface)
+    if tree {
+        let text = p.tree.dump(p.src)
+        print(text[0..<text.len - 1])
+    } else {
+        for t in p.tree.tokens { print("{t.start:>6}  {t.kind:?} {t.text(p.src):?}") }
+    }
+    for e in p.errors { eprint(report.show(path, p.src, e)) }
+    p.errors.len
+}

@@ -1,0 +1,468 @@
+// Turns source text into tokens. It never fails: bad input becomes tokens and
+// errors, and the tokens always cover the whole source.
+import aetherc.syntax
+import aetherc.syntax.{Diagnostic, Kind, Note, Token}
+
+// Inside the text of a string, which began at `start`, or inside of `{ }` in
+// a string, where `depth` counts the open brackets
+type Mode { text: bool, multi: bool, start: usize, depth: u32 } can Trivial
+
+export type Lexed { export src: String, export tokens: Vec[Token], export errors: Vec[Diagnostic] }
+
+export lex(move src: String): Lexed {
+    assert(src.len < 0xFFFFFFFF) // 4 GiB
+    let expected = src.len / 3
+    var l = Lexer(move src, 0, Vec[Token].with_capacity(expected), Vec[Diagnostic].new(), Vec[Mode].new())
+    l.run()
+    let Lexer(src, _, tokens, errors, _) = move l
+    Lexed(move src, move tokens, move errors)
+}
+
+type Lexer { src: String, pos: usize, tokens: Vec[Token], errors: Vec[Diagnostic], modes: Vec[Mode] }
+
+is_digit(b: u8): bool = b >= b'0' and b <= b'9'
+is_hex(b: u8): bool = is_digit(b) or b >= b'a' and b <= b'f' or b >= b'A' and b <= b'F'
+is_plain_name(b: u8): bool = b >= b'a' and b <= b'z' or b >= b'A' and b <= b'Z' or is_digit(b) or b == b'_'
+starts_name(c: char): bool = c == '_' or c.is_alphabetic()
+in_name(c: char): bool = c == '_' or c.is_alphanumeric()
+
+is_suffix(text: str): bool = when text {
+    "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" -> true
+    _ -> false
+}
+
+// The sign that begins with these bytes, and its length
+sign(a: u8, b: u8, c: u8): (Kind, usize)? {
+    let equal = b == b'='
+    Some(when a {
+        b'(' -> (LParen, 1)
+        b')' -> (RParen, 1)
+        b'[' -> (LBracket, 1)
+        b']' -> (RBracket, 1)
+        b'{' -> (LBrace, 1)
+        b'}' -> (RBrace, 1)
+        b',' -> (Comma, 1)
+        b';' -> (Semi, 1)
+        b':' -> (Colon, 1)
+        b'@' -> (At, 1)
+        b'~' -> (Tilde, 1)
+        b'.' if b == b'.' -> if c == b'<' { (DotDotLt, 3) } else if c == b'=' { (DotDotEq, 3) } else { (DotDot, 2) }
+        b'.' -> (Dot, 1)
+        b'?' -> if b == b'.' { (QuestionDot, 2) } else { (Question, 1) }
+        b'!' -> if equal { (BangEq, 2) } else { (Bang, 1) }
+        b'=' -> if b == b'>' { (FatArrow, 2) } else if equal { (EqEq, 2) } else { (Eq, 1) }
+        b'<' if b == b'<' -> if c == b'=' { (ShlEq, 3) } else { (Shl, 2) }
+        b'<' -> if equal { (LtEq, 2) } else { (Lt, 1) }
+        b'>' if b == b'>' -> if c == b'=' { (ShrEq, 3) } else { (Shr, 2) }
+        b'>' -> if equal { (GtEq, 2) } else { (Gt, 1) }
+        b'+' -> if equal { (PlusEq, 2) } else { (Plus, 1) }
+        b'-' -> if b == b'>' { (Arrow, 2) } else if equal { (MinusEq, 2) } else { (Minus, 1) }
+        b'*' -> if equal { (StarEq, 2) } else { (Star, 1) }
+        b'/' -> if equal { (SlashEq, 2) } else { (Slash, 1) }
+        b'%' -> if equal { (PercentEq, 2) } else { (Percent, 1) }
+        b'&' -> if equal { (AmpEq, 2) } else { (Amp, 1) }
+        b'|' -> if b == b'>' { (PipeGt, 2) } else if equal { (PipeEq, 2) } else { (Pipe, 1) }
+        b'^' -> if equal { (CaretEq, 2) } else { (Caret, 1) }
+        _ -> { return None }
+    })
+}
+
+Lexer has {
+    // The byte that is so many places further, or 0 after the end
+    byte(self, n: usize = 0): u8 = if self.pos + n < self.src.len { self.src.bytes()[self.pos + n] } else { 0 }
+    rest(self): str from self = self.src[self.pos..<self.src.len]
+    since(self, start: usize): str from self = self.src[start..<self.pos]
+    is_over(self): bool = self.pos >= self.src.len
+    sees(self, text: str): bool = self.rest().starts_with(text)
+    at_line_end(self): bool = self.byte() == b'\n' or self.byte() == b'\r' and self.byte(1) == b'\n'
+
+    letter(self): char? {
+        let b = self.byte()
+        if b != 0 and b < 128 { Some(char(b)) } else { self.rest().chars().next() }
+    }
+
+    // The length of the letter that is here
+    step(self): usize {
+        let b = self.byte()
+        if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    }
+
+    eat_while(edit self, wanted: (char) -> bool) {
+        while self.letter() is Some(c) and wanted(c) { self.pos += c.len_utf8() }
+    }
+
+    // Most names have only plain letters, which is faster to look at.
+    eat_name(edit self) {
+        while is_plain_name(self.byte()) { self.pos += 1 }
+        if self.byte() > 127 { self.eat_while(in_name) }
+    }
+
+    eat_digits(edit self) { while is_digit(self.byte()) or self.byte() == b'_' { self.pos += 1 } }
+
+    emit(edit self, kind: Kind, start: usize) {
+        if self.pos > start { self.tokens.push(Token(kind, u32(start), u32(self.pos))) }
+    }
+
+    error(edit self, start: usize, end: usize, message: str, help: str = "") {
+        self.errors.push(Diagnostic(u32(start), u32(end), String.from(message), String.from(help), Vec[Note].new()))
+    }
+
+    run(edit self) {
+        while not self.is_over() {
+            let mode = if self.modes.last() is Some(m) { m } else { Mode(false, false, 0, 0) }
+            if mode.text { self.string_part(mode.multi, mode.start) } else { self.token() }
+        }
+        if self.modes.first() is Some(m) and m.text {
+            let start = m.start
+            self.error(start, start + 1, "this string is never closed")
+        }
+    }
+
+    token(edit self) {
+        let start = self.pos
+        let b = self.byte()
+        let next = self.byte(1)
+        let c = self.letter() else ' '
+
+        if b == b' ' and next > b' ' and next < 128 {
+            self.pos += 1
+            self.emit(Whitespace, start)
+        } else if is_plain_name(b) and not is_digit(b) and next != b'\'' and next != b'"' and next != b'#' {
+            self.eat_name()
+            self.emit(self.kind_of_name(start), start)
+        } else if self.at_line_end() {
+            self.pos += if b == b'\r' { 2 } else { 1 }
+            self.emit(Newline, start)
+            self.close_single_line_strings()
+        } else if c.is_whitespace() {
+            while self.byte() == b' ' { self.pos += 1 }
+            self.eat_while(c => c.is_whitespace() and c != '\n' and c != '\r')
+            if self.pos == start { self.pos += 1 } // a lone '\r'
+            self.emit(Whitespace, start)
+        } else if b == b'/' and next == b'/' {
+            let doc = self.byte(2) == b'/' and self.byte(3) != b'/'
+            while not self.is_over() and self.byte() != b'\n' { self.pos += 1 }
+            if self.src.bytes()[self.pos - 1] == b'\r' { self.pos -= 1 }
+            self.emit(if doc { DocComment } else { LineComment }, start)
+        } else if b == b'/' and next == b'*' {
+            self.block_comment(start)
+        } else if is_digit(b) {
+            self.number(start)
+        } else if b == b'"' and self.closes_outer_string() {
+            // `"{a"`: the `}` is missing. End the string here.
+            self.modes.pop()
+            if self.modes.last() is Some(m) and m.text { self.unclosed_value(m.start) }
+        } else if b == b'"' {
+            let multi = next == b'"' and self.byte(2) == b'"'
+            self.pos += if multi { 3 } else { 1 }
+            self.emit(StrStart, start)
+            self.modes.push(Mode(true, multi, start, 0))
+        } else if b == b'\'' {
+            self.character(start, 1, Char)
+        } else if b == b'b' and next == b'\'' {
+            self.character(start, 2, Byte)
+        } else if b == b'b' and next == b'"' {
+            self.byte_string(start)
+        } else if b == b'r' and (next == b'"' or next == b'#') {
+            self.raw_string(start)
+        } else if starts_name(c) {
+            self.eat_name()
+            self.emit(self.kind_of_name(start), start)
+        } else {
+            self.punctuation(start, c)
+        }
+    }
+
+    kind_of_name(self, start: usize): Kind {
+        let text = self.since(start)
+        if text == "_" { return Underscore }
+        // All keywords are short and have only small letters.
+        let first = text.bytes()[0]
+        if first >= b'a' and first <= b'z' {
+            if text.len <= 8 and syntax.keyword(text) is Some(k) { return k }
+            return LIdent
+        }
+        for c in text.chars() { if c != '_' { return if c.is_uppercase() { UIdent } else { LIdent } } }
+        LIdent
+    }
+
+    // A new line inside `{ }` of a string on one line means that the string
+    // was never closed. Stop there, so the damage stays on one line.
+    close_single_line_strings(edit self) {
+        while self.modes.last() is Some(m) and not m.text and not m.multi {
+            self.modes.pop()
+            if self.modes.pop() is Some(outer) and outer.text { self.unclosed_value(outer.start) }
+        }
+    }
+
+    unclosed_value(edit self, start: usize) {
+        self.error(
+            start, start + 1, "this string has a `\u{7B}` that isn't closed on the same line",
+            "write `\u{7B}\u{7B}` for a literal brace, or use a `\"\"\"` string for several lines"
+        )
+    }
+
+    // Inside `{ }` of a string on one line, the last quote of the line can't
+    // open another string, so it must close the outer one.
+    closes_outer_string(self): bool {
+        if not (self.modes.last() is Some(m) and not m.text and not m.multi) { return false }
+        let b = self.src.bytes()
+        for i in self.pos + 1..<b.len {
+            if b[i] == b'"' { return false }
+            if b[i] == b'\n' { return true }
+        }
+        true
+    }
+
+    punctuation(edit self, start: usize, c: char) {
+        let (a, b) = (self.byte(), self.byte(1))
+        // Habits from other languages: report them, then go on as if the right
+        // one had been written.
+        if a == b and (a == b'&' or a == b'|' or a == b':') {
+            let (text, instead, kind): (str, str, Kind) = when a {
+                b'&' -> ("&&", "and", And)
+                b'|' -> ("||", "or", Or)
+                _ -> ("::", ".", Dot)
+            }
+            self.pos += 2
+            let (message, help): (String, String) = ("`{text}` isn't an operator", "use `{instead}`")
+            self.error(start, self.pos, message, help)
+            return self.emit(kind, start)
+        }
+        let Some((kind, length)) = sign(a, b, self.byte(2)) else {
+            self.pos += self.step()
+            let message: String = "unexpected character {c:?}"
+            self.error(start, self.pos, message)
+            return self.emit(Unknown, start)
+        }
+
+        let top = self.modes.len
+        if top > 0 and not self.modes[top - 1].text {
+            let depth = self.modes[top - 1].depth
+            when kind {
+                LParen | LBracket | LBrace -> { self.modes[top - 1].depth += 1 }
+                RBrace if depth == 0 -> {
+                    self.modes.pop()
+                    self.pos += 1
+                    return self.emit(InterpClose, start)
+                }
+                Colon if depth == 0 -> {
+                    self.eat_while(c => c != '}' and c != '"' and c != '\n' and c != '\r')
+                    return self.emit(FmtSpec, start)
+                }
+                RParen | RBracket | RBrace -> { self.modes[top - 1].depth = depth.saturating_sub(1) }
+                _ -> {}
+            }
+        }
+        self.pos += length
+        self.emit(kind, start)
+    }
+
+    block_comment(edit self, start: usize) {
+        var depth = 0
+        while not self.is_over() {
+            let (a, b) = (self.byte(), self.byte(1))
+            if a == b'/' and b == b'*' {
+                depth += 1
+                self.pos += 2
+            } else if a == b'*' and b == b'/' {
+                depth -= 1
+                self.pos += 2
+                if depth == 0 { break }
+            } else { self.pos += 1 }
+        }
+        if depth > 0 {
+            self.error(start, start + 2, "this comment is never closed", "comments nest: each `/*` needs its own `*/`")
+        }
+        self.emit(BlockComment, start)
+    }
+
+    number(edit self, start: usize) {
+        // In `pair.0.1` the digits are numbers of fields, not the number 0.1.
+        if self.tokens.last() is Some(t) and (t.kind == Dot or t.kind == QuestionDot) {
+            while is_digit(self.byte()) { self.pos += 1 }
+            return self.emit(Int, start)
+        }
+
+        let radix: u32 = if self.byte() != b'0' { 10 } else { when self.byte(1) { b'x' -> 16, b'o' -> 8, b'b' -> 2, _ -> 10 } }
+        var kind: Kind = Int
+        if radix != 10 {
+            self.pos += 2
+            var (some_digit, bad): (bool, u8) = (false, 0)
+            // Take all digits, so that `0b12` is one bad token.
+            repeat {
+                let b = self.byte()
+                if b != b'_' and not (if radix == 16 { is_hex(b) } else { is_digit(b) }) { break }
+                if b != b'_' {
+                    some_digit = true
+                    if bad == 0 and radix != 16 and u32(b - b'0') >= radix { bad = b }
+                }
+                self.pos += 1
+            }
+            if not some_digit { self.error(start, self.pos, "this number has no digits") } else if bad != 0 {
+                let message: String = "`{char(bad)}` isn't a digit in base {radix}"
+                self.error(start, self.pos, message)
+            }
+        } else {
+            self.eat_digits()
+            if self.byte() == b'.' and is_digit(self.byte(1)) {
+                self.pos += 1
+                self.eat_digits()
+                kind = Float
+            }
+            if self.byte() == b'e' or self.byte() == b'E' {
+                let long: usize = if self.byte(1) == b'+' or self.byte(1) == b'-' { 2 } else { 1 }
+                if is_digit(self.byte(long)) {
+                    self.pos += long
+                    self.eat_digits()
+                    kind = Float
+                }
+            }
+        }
+
+        let from = self.pos
+        if self.letter() is Some(c) and starts_name(c) {
+            self.eat_name()
+            let suffix = String.from(self.since(from))
+            if not is_suffix(suffix) {
+                let message: String = "`{suffix}` isn't a number suffix"
+                self.error(from, self.pos, message, "suffixes are type names, as in `0u32`")
+            } else if suffix.starts_with('f') { kind = Float } else if kind == Float {
+                let message: String = "a fractional number can't have the integer type `{suffix}`"
+                self.error(from, self.pos, message)
+            }
+        }
+        self.emit(kind, start)
+    }
+
+    // Goes past an escape with `\`.
+    escape(edit self) {
+        let start = self.pos
+        self.pos += 1
+        if self.at_line_end() or self.is_over() { return }
+        let b = self.byte()
+        self.pos += self.step()
+        let good = when b {
+            b'n' | b'r' | b't' | b'0' | b'\\' | b'"' | b'\'' -> true
+            b'x' -> {
+                var count = 0
+                while count < 2 and is_hex(self.byte()) {
+                    self.pos += 1
+                    count += 1
+                }
+                count == 2
+            }
+            b'u' if self.byte() == b'{' -> {
+                self.pos += 1
+                let digits = self.pos
+                var value = 0u32
+                while is_hex(self.byte()) {
+                    let digit = char(self.byte()).to_digit(16) else 0
+                    value = if value > 0x10FFFF { value } else { value * 16 + digit }
+                    self.pos += 1
+                }
+                let valid = self.pos > digits and value <= 0x10FFFF and not (value >= 0xD800 and value < 0xE000)
+                let closed = self.byte() == b'}'
+                if closed { self.pos += 1 }
+                closed and valid
+            }
+            _ -> false
+        }
+        if not good {
+            let message: String = "`{self.since(start)}` isn't a valid escape"
+            self.error(start, self.pos, message, "escapes are \\n \\r \\t \\0 \\\\ \\\" \\' \\x41 and \\u\u{7B}1F600\u{7D}")
+        }
+    }
+
+    character(edit self, start: usize, prefix: usize, kind: Kind) {
+        self.pos += prefix
+        let from = self.pos
+        if self.byte() == b'\\' { self.escape() } else if not self.is_over() and not self.at_line_end() and self.byte() != b'\'' {
+            self.pos += self.step()
+        }
+        let to = self.pos
+        if self.byte() == b'\'' {
+            self.pos += 1
+            if from == to { self.error(start, self.pos, "empty character literal") } else if kind == Byte and self.src.bytes()[from..<to].any(b => b > 127) {
+                self.error(start, self.pos, "a byte literal must be ASCII")
+            }
+        } else {
+            // 'several' on one line: take all of it as one bad token.
+            var i = 0usize
+            while self.pos + i < self.src.len and self.byte(i) != b'\n' and self.byte(i) != b'\'' { i += 1 }
+            if self.byte(i) == b'\'' { self.pos += i + 1 }
+            self.error(start, self.pos, "malformed character literal", "a character literal holds one character; strings use double quotes")
+        }
+        self.emit(kind, start)
+    }
+
+    byte_string(edit self, start: usize) {
+        self.pos += 2
+        repeat {
+            let b = self.byte()
+            if b == b'"' {
+                self.pos += 1
+                break
+            }
+            if self.is_over() or b != b'\\' and self.at_line_end() {
+                self.error(start, start + 2, "this byte string is never closed")
+                break
+            }
+            if b == b'\\' { self.escape() } else {
+                let long = self.step()
+                if b > 127 { self.error(self.pos, self.pos + long, "a byte string must be ASCII", "use `\\x` escapes") }
+                self.pos += long
+            }
+        }
+        self.emit(ByteStr, start)
+    }
+
+    raw_string(edit self, start: usize) {
+        self.pos += 1
+        while self.byte() == b'#' { self.pos += 1 }
+        let hashes = self.pos - start - 1
+        if self.byte() != b'"' {
+            self.error(start, self.pos, "expected `\"` after `r#`")
+            return self.emit(Unknown, start)
+        }
+        self.pos += 1
+        let close: String = "\"{"#".repeat(hashes)}"
+        let found = self.rest().find(close)
+        if found is Some(at) { self.pos += at + close.len } else {
+            self.error(start, self.pos, "this raw string is never closed")
+            self.pos = self.src.len
+        }
+        self.emit(RawStr, start)
+    }
+
+    string_part(edit self, multi: bool, literal: usize) {
+        let start = self.pos
+        while not self.is_over() {
+            let (a, b) = (self.byte(), self.byte(1))
+            if a == b'"' and (not multi or b == b'"' and self.byte(2) == b'"') {
+                self.emit(StrText, start)
+                let end = self.pos
+                self.pos += if multi { 3 } else { 1 }
+                self.emit(StrEnd, end)
+                self.modes.pop()
+                return
+            }
+            if (a == b'{' or a == b'}') and a == b { self.pos += 2 } else if a == b'{' {
+                self.emit(StrText, start)
+                let open = self.pos
+                self.pos += 1
+                self.emit(InterpOpen, open)
+                self.modes.push(Mode(false, multi, 0, 0))
+                return
+            } else if a == b'}' {
+                self.error(self.pos, self.pos + 1, "unmatched `\u{7D}` in a string", "write `\u{7D}\u{7D}` for a literal brace")
+                self.pos += 1
+            } else if not multi and self.at_line_end() { break } else if a == b'\\' { self.escape() } else { self.pos += 1 }
+        }
+        self.emit(StrText, start)
+        if not self.is_over() {
+            self.error(literal, literal + 1, "this string isn't closed on the same line", "use a `\"\"\"` string for several lines")
+            self.modes.pop()
+        }
+    }
+}

@@ -1,0 +1,42 @@
+// Shows errors with the line of the source that they are in.
+import aetherc.syntax.Diagnostic
+
+// The line and column of a place, both from 1
+export position(src: str, offset: usize): (usize, usize) {
+    let start = line_start(src, offset)
+    (src.bytes()[0..<offset].count(b => b == b'\n') + 1, src[start..<offset].chars().count() + 1)
+}
+
+line_start(src: str, offset: usize): usize {
+    let b = src.bytes()
+    var i = offset
+    while i > 0 and b[i - 1] != b'\n' { i -= 1 }
+    i
+}
+
+line_end(src: str, offset: usize): usize = if src[offset..<src.len].find('\n') is Some(n) { offset + n } else { src.len }
+
+export show(file: str, src: str, d: Diagnostic): String {
+    var text = String.new()
+    let (number, column) = position(src, usize(d.start))
+    let digits: String = "{number}"
+    let gutter = " ".repeat(digits.len)
+    text.write_fmt("error: {d.message}\n{gutter}--> {file}:{number}:{column}\n")
+    show_line(edit text, src, usize(d.start), usize(d.end), digits.len, '^', "")
+    for n in d.notes { show_line(edit text, src, usize(n.start), usize(n.end), digits.len, '-', n.message) }
+    if not d.help.is_empty() { text.write_fmt("{gutter} = help: {d.help}\n") }
+    text
+}
+
+// The line of a place, and marks below it
+show_line(edit text: String, src: str, start: usize, end: usize, width: usize, mark: char, message: str) {
+    let (from, to) = (line_start(src, start), line_end(src, start))
+    let (line, _) = position(src, start)
+    let number: String = "{line}"
+    text.write_fmt("{" ".repeat(width.saturating_sub(number.len))}{number} | {src[from..<to].trim_end()}\n{" ".repeat(width)} | ")
+    // Tabs stay, so that the marks are in the right place.
+    for c in src[from..<start].chars() { text.push(if c == '\t' { c } else { ' ' }) }
+    for _ in 0..<src[start..<end.min(to).max(start)].chars().count().max(1) { text.push(mark) }
+    if not message.is_empty() { text.write_fmt(" {message}") }
+    text.push('\n')
+}

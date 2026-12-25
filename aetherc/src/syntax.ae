@@ -1,0 +1,161 @@
+// Kinds of tokens and nodes, and the syntax tree, which loses nothing.
+
+export type Kind =
+    // Trivia
+    | Whitespace | Newline | LineComment | DocComment | BlockComment
+    // Names and literals
+    | LIdent | UIdent | Underscore
+    | Int | Float | Char | Byte | ByteStr | RawStr
+    | True | False | Null
+    // Interpolated strings: StrStart (StrText | InterpOpen .. FmtSpec? InterpClose)* StrEnd
+    | StrStart | StrText | InterpOpen | FmtSpec | InterpClose | StrEnd
+    // Keywords
+    | Let | Var | Const | Static | Comptime | Type | Ability
+    | If | Else | When | For | In | While | Repeat | Break | Continue | Return | Yield | Is
+    | And | Or | Not | Try | Catch | Fail
+    | Edit | Move | Out | Copy
+    | Region | Scope | Spawn | Select | Par | Simd | View
+    | Trust | Extern | Any | SomeKw | Import | Export
+    // Punctuation
+    | LParen | RParen | LBracket | RBracket | LBrace | RBrace
+    | Comma | Semi | Colon | At | Dot | DotDot | DotDotLt | DotDotEq | Question | QuestionDot
+    | Arrow | FatArrow | PipeGt | Bang
+    | Eq | EqEq | BangEq | Lt | LtEq | Gt | GtEq
+    | Plus | Minus | Star | Slash | Percent | Amp | Pipe | Caret | Tilde | Shl | Shr
+    | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | AmpEq | PipeEq | CaretEq | ShlEq | ShrEq
+    | Unknown | Eof
+
+    // Nodes: items
+    | File | Error | Name | Path
+    | ImportDecl | ImportList | Attribute | Visibility
+    | FnDecl | ParamList | Param | GenericList | Generic | Bounds
+    | ReturnType | FromClause | ErrorClause | EffectClause | WhereClause | Constraint
+    | TypeDecl | FieldList | Field | TupleFields | VariantList | Variant | VariantField | CanClause
+    | AbilityDecl | AssocType | HasBlock | CanBlock | MemberList | Subscript
+    | ConstDecl | StaticDecl | ExternDecl
+    // Nodes: types
+    | PathType | TypeArgs | OptionalType | SliceType | ArrayType | TupleType | FnType
+    | RegionPtrType | RawPtrType | AnyType | SomeType | EscapingType | OverflowType
+    | PlacedType | RangeType | FallibleType
+    // Nodes: statements
+    | Block | LetStmt | LetElse | AssignStmt | ExprStmt
+    // Nodes: expressions
+    | NameExpr | PlaceholderExpr | LiteralExpr | StringExpr | Interpolation
+    | ParenExpr | TupleExpr | ArrayExpr | RepeatArrayExpr
+    | FieldExpr | CallExpr | ArgList | Arg | IndexExpr | IndexArgs
+    | PrefixExpr | CopyExpr | MoveExpr | BinaryExpr | RangeExpr | AtExpr | IsExpr | NotExpr
+    | TryExpr | FailExpr | ElseExpr | CatchExpr | PipeExpr
+    | IfExpr | WhenExpr | ArmList | Arm | Guard | SelectArm
+    | Label | ForExpr | WhileExpr | RepeatExpr | BreakExpr | ContinueExpr | ReturnExpr | YieldExpr
+    | ScopeExpr | SpawnExpr | ParExpr | SimdExpr | SelectExpr | TrustExpr | RegionExpr
+    | ComptimeExpr | LambdaExpr | LambdaParams | LambdaParam
+    // Nodes: patterns
+    | WildcardPat | LiteralPat | RangePat | BindPat | PathPat | PatArgs | PatArg | RestPat
+    | TuplePat | SlicePat | OrPat | AsPat
+Kind can Eq, Ord, Hash, Debug, Trivial
+
+Kind has {
+    export is_trivia(self): bool = self <= Kind.BlockComment
+
+    // Keywords proper; `true`, `false` and `null` are literals.
+    export is_keyword(self): bool = self >= Kind.Let and self <= Kind.Export
+}
+
+export keyword(text: str): Kind? = when text {
+        "true" -> Some(True), "false" -> Some(False), "null" -> Some(Null), "let" -> Some(Let), "var" -> Some(Var),
+        "const" -> Some(Const), "static" -> Some(Static), "comptime" -> Some(Comptime), "type" -> Some(Type),
+        "ability" -> Some(Ability), "if" -> Some(If), "else" -> Some(Else), "when" -> Some(When),
+        "for" -> Some(For), "in" -> Some(In), "while" -> Some(While), "repeat" -> Some(Repeat),
+        "break" -> Some(Break), "continue" -> Some(Continue), "return" -> Some(Return), "yield" -> Some(Yield),
+        "is" -> Some(Is), "and" -> Some(And), "or" -> Some(Or), "not" -> Some(Not), "try" -> Some(Try),
+        "catch" -> Some(Catch), "fail" -> Some(Fail), "edit" -> Some(Edit), "move" -> Some(Move),
+        "out" -> Some(Out), "copy" -> Some(Copy), "region" -> Some(Region), "scope" -> Some(Scope),
+        "spawn" -> Some(Spawn), "select" -> Some(Select), "par" -> Some(Par), "simd" -> Some(Simd),
+        "view" -> Some(View), "trust" -> Some(Trust), "extern" -> Some(Extern), "any" -> Some(Any),
+        "some" -> Some(SomeKw), "import" -> Some(Import), "export" -> Some(Export),
+        _ -> None
+}
+
+export type Token { export kind: Kind, export start: u32, export end: u32 } can Trivial
+
+Token has {
+    export text(self, src: str): str from src = src[usize(self.start)..<usize(self.end)]
+}
+
+export type Diagnostic {
+    export start: u32, export end: u32
+    export message: String
+    export help: String              // or nothing
+    export notes: Vec[Note]          // other places that explain the error
+} can Copy
+
+export type Note { export start: u32, export end: u32, export message: String } can Copy
+
+// A part of the tree: the number of a node or of a token
+export type Element = Branch(u32) | Leaf(u32) can Eq, Trivial
+
+// The children are a piece of one list that all nodes share.
+export type Node { export kind: Kind, first: u32, count: u32 } can Trivial
+
+// Each token of the source, also spaces and comments, is in it once. A tree
+// can be very deep, so nothing here calls itself.
+export type Tree { export tokens: Vec[Token], export nodes: Vec[Node], elements: Vec[Element], export root: u32 }
+
+Tree has {
+    export new(move tokens: Vec[Token]): Tree = Tree(move tokens, Vec[Node].new(), Vec[Element].new(), 0)
+
+    export add(edit self, kind: Kind, children: [Element]): u32 {
+        self.nodes.push(Node(kind, u32(self.elements.len), u32(children.len)))
+        self.elements.extend_from(children)
+        self.root = u32(self.nodes.len - 1)
+        self.root
+    }
+
+    export children(self, node: u32): [Element] from self {
+        let n = self.nodes[usize(node)]
+        self.elements[usize(n.first)..<usize(n.first + n.count)]
+    }
+
+    // Visits everything in the order of the source, with its depth.
+    export walk(self, visit: (usize, Element) -> ()) {
+        var waiting = Vec[(usize, Element)].new()
+        waiting.push((0, Branch(self.root)))
+        while waiting.pop() is Some((depth, element)) {
+            visit(depth, element)
+            if element is Branch(n) {
+                let below = self.children(n)
+                for i in 0..<below.len { waiting.push((depth + 1, below[below.len - 1 - i])) }
+            }
+        }
+    }
+
+    // The source again, from the tree
+    export text(self, src: str): String {
+        var text = String.with_capacity(src.len)
+        self.walk { (_, element) =>
+            if element is Leaf(t) { text.push_str(self.tokens[usize(t)].text(src)) }
+        }
+        text
+    }
+
+    // One line for each node and token, but not for spaces and comments
+    export dump(self, src: str): String {
+        var text = String.new()
+        self.walk { (depth, element) =>
+            when element {
+                Branch(n) -> {
+                    for _ in 0..<depth { text.push_str("  ") }
+                    text.write_fmt("{self.nodes[usize(n)].kind:?}\n")
+                }
+                Leaf(t) -> {
+                    let token = self.tokens[usize(t)]
+                    if not token.kind.is_trivia() {
+                        for _ in 0..<depth { text.push_str("  ") }
+                        text.write_fmt("{token.kind:?} {token.text(src):?}\n")
+                    }
+                }
+            }
+        }
+        text
+    }
+}

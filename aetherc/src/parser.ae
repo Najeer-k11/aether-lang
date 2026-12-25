@@ -1,0 +1,1725 @@
+// Reads tokens from left to right and builds the tree. It accepts any input
+// and always leaves a complete tree behind: errors are written down, and the
+// tokens that don't fit are kept in `Error` nodes.
+import aetherc.lexer
+import aetherc.lexer.Lexed
+import aetherc.syntax.{Diagnostic, Element, Kind, Note, Token, Tree}
+
+export type Parsed {
+    export src: String
+    export tree: Tree
+    export errors: Vec[Diagnostic]   // of the lexer and the parser, in the order of the source
+}
+
+// In an `interface` of a library, bodies and definitions may be left out.
+export parse(move src: String, interface: bool = false): Parsed {
+    var p = Parser.new(lexer.lex(move src), interface)
+    p.file()
+    let Parser(src: src, tree: tree, errors: errors, ..) = move p
+    var errors = move errors
+    errors.sort_by((a, b) => a.start.cmp(b.start))
+    Parsed(move src, move tree, move errors)
+}
+
+// Deeper nesting than this is an error, so that the stack is large enough.
+const MaxDepth: u32 = 200
+
+// How strongly operators bind, weakest first (chapter 2 of the
+// specification, 5.6)
+const PipeLevel: u8 = 1
+const ElseLevel: u8 = 2
+const TryLevel: u8 = 3
+const OrLevel: u8 = 4
+const AndLevel: u8 = 5
+const NotLevel: u8 = 6
+const CompareLevel: u8 = 7
+const AtLevel: u8 = 8
+const RangeLevel: u8 = 9
+const BitOrLevel: u8 = 10
+const XorLevel: u8 = 11
+const BitAndLevel: u8 = 12
+const ShiftLevel: u8 = 13
+const AddLevel: u8 = 14
+const MulLevel: u8 = 15
+const UnaryLevel: u8 = 16
+
+const Nowhere: usize = usize.MAX
+
+// A token that counts: no space and no comment
+type Word {
+    kind: Kind
+    index: u32        // in the list of all tokens
+    first: bool       // a line break comes before it
+    close: usize      // for a bracket that opens: where its partner is, or `Nowhere`
+} can Trivial
+
+// Decides how line breaks and `{` are read
+type Context {
+    lines: bool       // line breaks end statements; not so inside `( )` and `[ ]`
+    head: bool        // in the head of `if`, `for`, ...: a `{` opens the body
+    stop_at_else: bool // in the value of `let Pattern = ... else { }`
+} can Trivial
+
+type Opened { kind: Kind, mark: usize } can Trivial
+
+type Parser {
+    src: String
+    tree: Tree
+    words: Vec[Word]
+    pos: usize
+    flushed: usize          // the next token for the tree; may be a space before the word at `pos`
+    pending: Vec[Element]
+    open: Vec[Opened]
+    errors: Vec[Diagnostic]
+    last_error: usize
+    cx: Context
+    depth: u32
+    labels: Vec[usize]      // words that name the loops around this place
+    hidden: usize           // so many of them are outside of a closure
+    interface: bool
+    foreign: bool           // inside `extern "c" { ... }`
+}
+
+// 0 to 3 for the brackets that open and close, 4 for everything else
+opening(k: Kind): usize = when k { LParen -> 0, LBracket -> 1, LBrace -> 2, InterpOpen -> 3, _ -> 4 }
+closing(k: Kind): usize = when k { RParen -> 0, RBracket -> 1, RBrace -> 2, InterpClose -> 3, _ -> 4 }
+
+is_open(k: Kind): bool = opening(k) < 4
+
+is_assignment(k: Kind): bool = when k {
+    Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | AmpEq | PipeEq | CaretEq | ShlEq | ShrEq -> true
+    _ -> false
+}
+
+is_comparison(k: Kind): bool = when k { EqEq | BangEq | Lt | LtEq | Gt | GtEq -> true, _ -> false }
+is_range(k: Kind): bool = k == DotDotLt or k == DotDotEq or k == DotDot
+is_name(k: Kind): bool = k == LIdent or k == UIdent
+
+// After a `.`, keywords are ordinary names: `core.simd`, `mask.select(a, b)`.
+is_member_name(k: Kind): bool = is_name(k) or k.is_keyword()
+
+// Keywords that only ever start a declaration
+starts_only_items(k: Kind): bool = when k {
+    Import | Export | Type | Ability | Static | Extern | View -> true
+    _ -> false
+}
+
+symbol(k: Kind): str = when k { RParen -> ")", RBracket -> "]", RBrace -> "}}", Comma -> ",", Pipe -> "|", _ -> "?" }
+
+find_words(src: str, tokens: [Token]): Vec[Word] {
+    var words = Vec[Word].with_capacity(tokens.len / 2 + 1)
+    var first = false
+    for (i, t) in tokens.enumerate() {
+        if t.kind.is_trivia() {
+            if t.kind == Newline or t.kind == BlockComment and t.text(src).contains('\n') { first = true }
+        } else {
+            words.push(Word(t.kind, u32(i), first, Nowhere))
+            first = false
+        }
+    }
+    words.push(Word(Eof, u32(tokens.len), true, Nowhere))
+
+    // Pair up the brackets. One that closes but doesn't fit the innermost
+    // open one closes the nearest one that it does fit.
+    var stack = Vec[usize].new()
+    var counts = [0usize; 5]
+    for i in 0..<words.len {
+        let kind = words[i].kind
+        if is_open(kind) {
+            stack.push(i)
+            counts[opening(kind)] += 1
+            continue
+        }
+        let wanted = closing(kind)
+        if wanted == 4 or counts[wanted] == 0 { continue }
+        while stack.pop() is Some(top) {
+            let found = opening(words[top].kind)
+            counts[found] -= 1
+            if found == wanted {
+                words[top].close = i
+                break
+            }
+        }
+    }
+    words
+}
+
+Parser has {
+    new(move source: Lexed, interface: bool): Parser {
+        let Lexed(src, tokens, errors) = move source
+        let words = find_words(src, tokens)
+        Parser(
+            move src, Tree.new(move tokens), move words, 0, 0, Vec[Element].new(), Vec[Opened].new(), move errors, Nowhere,
+            Context(true, false, false), 0, Vec[usize].new(), 0, interface, false
+        )
+    }
+
+    // ---- Tokens ----
+
+    nth(self, n: usize): Kind = if self.pos + n < self.words.len { self.words[self.pos + n].kind } else { Eof }
+    cur(self): Kind = self.words[self.pos].kind
+    at(self, k: Kind): bool = self.cur() == k
+
+    text_at(self, pos: usize): str from self {
+        if pos >= self.words.len { return "" }
+        let i = usize(self.words[pos].index)
+        if i < self.tree.tokens.len { self.tree.tokens[i].text(self.src) } else { "" }
+    }
+
+    // The word here, for a message
+    named(self): String = String.from(self.text_at(self.pos))
+
+    // Some words are only special in some places.
+    at_word(self, word: str): bool = self.at(LIdent) and self.text_at(self.pos) == word
+
+    // A line break that counts comes before the word here.
+    nl(self): bool = self.cx.lines and self.words[self.pos].first
+
+    // The word here is this one, on the same line.
+    here(self, k: Kind): bool = self.at(k) and not self.nl()
+    word_here(self, word: str): bool = self.at_word(word) and not self.nl()
+
+    is_closed(self): bool = self.words[self.pos].close != Nowhere
+
+    // What comes after the pair of brackets that opens at a place
+    after_group(self, pos: usize): Kind {
+        let close = self.words[pos].close
+        if close == Nowhere { Unknown } else { self.words[close + 1].kind }
+    }
+
+    bump(edit self) {
+        if self.at(Eof) { return }
+        self.flush()
+        self.pending.push(Leaf(u32(self.flushed)))
+        self.flushed += 1
+        self.pos += 1
+    }
+
+    eat(edit self, k: Kind): bool {
+        let found = self.at(k)
+        if found { self.bump() }
+        found
+    }
+
+    expect(edit self, k: Kind, what: str): bool {
+        let found = self.eat(k)
+        if not found { self.expected(what) }
+        found
+    }
+
+    // ---- The tree ----
+
+    // Adds the spaces and comments before the word here.
+    flush(edit self) {
+        let end = usize(self.words[self.pos].index)
+        while self.flushed < end {
+            self.pending.push(Leaf(u32(self.flushed)))
+            self.flushed += 1
+        }
+    }
+
+    // A place where a node may begin later
+    mark(edit self): usize {
+        self.flush()
+        self.pending.len
+    }
+
+    start(edit self, kind: Kind) {
+        let mark = self.mark()
+        self.open.push(Opened(kind, mark))
+    }
+
+    start_at(edit self, mark: usize, kind: Kind) { self.open.push(Opened(kind, mark)) }
+
+    finish(edit self) {
+        let o = self.open.pop().unwrap()
+        let node = self.tree.add(o.kind, self.pending[o.mark..<self.pending.len])
+        self.pending.truncate(o.mark)
+        self.pending.push(Branch(node))
+    }
+
+    // The word here as a node of its own
+    leaf(edit self, kind: Kind) {
+        self.start(kind)
+        self.bump()
+        self.finish()
+    }
+
+    // ---- Errors ----
+
+    error(edit self, message: str, help: str = "") {
+        // Something is missing at the end of the line before.
+        let missing = message.starts_with("expected") and self.words[self.pos].first
+        self.report(message, help, missing)
+    }
+
+    expected(edit self, what: str) {
+        let message: String = "expected {what}"
+        self.error(message)
+    }
+
+    // The word here can't start what belongs here.
+    unexpected(edit self, message: str) { self.report(message, "", self.at(Eof)) }
+
+    report(edit self, message: str, help: str, after_previous: bool) {
+        // One error for each place; more would only follow from it.
+        if self.last_error == self.pos { return }
+        self.last_error = self.pos
+        let word = self.words[self.pos]
+        let index = usize(word.index)
+        var (start, end) = (0u32, 0u32)
+        if after_previous and self.pos > 0 {
+            end = self.tree.tokens[usize(self.words[self.pos - 1].index)].end
+            start = end
+        } else if index < self.tree.tokens.len {
+            let t = self.tree.tokens[index]
+            start = t.start
+            end = t.end
+        }
+        var message = String.from(message)
+        if message.starts_with("expected") and not after_previous and word.kind != Eof {
+            if word.kind.is_keyword() {
+                message.write_fmt(", found the keyword `{self.text_at(self.pos)}`")
+            } else if word.kind == StrStart or word.kind == StrText {
+                message.push_str(", found a string")
+            } else {
+                message.write_fmt(", found `{self.text_at(self.pos)}`")
+            }
+        }
+        self.errors.push(Diagnostic(start, end, move message, String.from(help), Vec[Note].new()))
+    }
+
+    // Goes past one word, or a whole group in brackets.
+    skip_one(edit self) {
+        let close = self.words[self.pos].close
+        let end = if close == Nowhere { self.pos + 1 } else { close + 1 }
+        while self.pos < end and not self.at(Eof) { self.bump() }
+    }
+
+    // Puts words into an `Error` node until `stop` says so.
+    skip_until(edit self, stop: (Parser) -> bool) {
+        if self.at(Eof) or stop(self) { return }
+        self.start(Error)
+        while not self.at(Eof) and not stop(self) { self.skip_one() }
+        self.finish()
+    }
+
+    // To the rest of this line, but not out of this block
+    skip_line(edit self) { self.skip_until(p => p.nl() or p.at(RBrace) or p.at(Semi)) }
+
+    // To the next line, and at least one word
+    skip_to_next_line(edit self) {
+        let from = self.pos
+        self.skip_until(p => p.pos > from and p.nl())
+    }
+
+    // Goes one level down, or gives up on the file. Every `down` that says
+    // yes needs an `up`.
+    down(edit self): bool {
+        if self.depth >= MaxDepth {
+            self.error("this code is nested too deeply")
+            self.skip_until(_ => false)
+            return false
+        }
+        self.depth += 1
+        true
+    }
+
+    up(edit self) { self.depth -= 1 }
+
+    // Changes how the next words are read. Returns how it was.
+    switch(edit self, lines: bool, head: bool = false, stop_at_else: bool = false): Context {
+        let old = self.cx
+        self.cx = Context(lines, head, stop_at_else)
+        old
+    }
+
+    // An expression after which a `{` opens a body
+    head_expr(edit self) {
+        let old = self.switch(self.cx.lines, head: true)
+        self.expr()
+        self.cx = old
+    }
+
+    // `open item, item, ... close`; the last item may have a comma too.
+    group(edit self, close: Kind, separator: Kind, item: (edit Parser) -> ()) {
+        let end = self.words[self.pos].close
+        // Without a bracket that closes, line breaks limit the damage.
+        let old = self.switch(end == Nowhere)
+        self.bump()
+        while not self.at(close) and not self.at(Eof) {
+            let before = self.pos
+            item(edit self)
+            if self.eat(separator) { continue }
+            if self.at(close) { break }
+            let message: String = "expected `{symbol(separator)}` or `{symbol(close)}`"
+            self.error(message)
+            if end == Nowhere { break }
+            self.skip_until(p => p.at(separator) or p.pos >= end)
+            if not self.eat(separator) and self.pos == before { break }
+        }
+        self.cx = old
+        if not self.eat(close) {
+            let message: String = "expected `{symbol(close)}`"
+            self.error(message)
+        }
+    }
+
+    // `{ item item ... }`, with a line break or a comma between two items
+    braced(edit self, item: (edit Parser) -> ()) {
+        if not self.at(LBrace) { return self.error("expected `{{`") }
+        let closed = self.is_closed()
+        let old = self.switch(true)
+        self.bump()
+        while not self.at(RBrace) and not self.at(Eof) {
+            if not closed and starts_only_items(self.cur()) and self.words[self.pos].first { break }
+            let before = self.pos
+            item(edit self)
+            if self.eat(Comma) or self.eat(Semi) or self.at(RBrace) { continue }
+            if not self.nl() or self.pos == before {
+                self.error("expected a new line or `,`")
+                let from = self.pos
+                self.skip_until(p => p.pos > from and p.nl() or p.at(RBrace))
+            }
+        }
+        self.cx = old
+        self.expect(RBrace, "`}}`")
+    }
+
+    // ---- Names ----
+
+    lower_name(edit self, what: str) { self.name(LIdent, UIdent, what, "a lowercase") }
+    upper_name(edit self, what: str) { self.name(UIdent, LIdent, what, "an uppercase") }
+
+    name(edit self, wanted: Kind, wrong_case: Kind, what: str, case: str) {
+        if self.at(wanted) { return self.leaf(Name) }
+        let found = self.named()
+        if self.at(wrong_case) {
+            var help = String.new()
+            if self.foreign and what == "function" { help.write_fmt("give it another name: `init() = \"{found}\"`") }
+            let message: String = "{what} names start with {case} letter"
+            self.error(message, help)
+            self.leaf(Name)
+        } else if self.cur().is_keyword() and not self.nl() and not is_open(self.nth(1)) {
+            let message: String = "`{found}` is a keyword and can't be used as a {what} name"
+            self.error(message)
+            self.leaf(Name)
+        } else {
+            let message: String = "expected a {what} name"
+            self.error(message)
+        }
+    }
+
+    // `a.b.C`
+    path(edit self) {
+        self.start(Path)
+        if not self.eat(LIdent) and not self.eat(UIdent) { self.error("expected a name") }
+        while self.at(Dot) and is_member_name(self.nth(1)) {
+            self.bump()
+            self.bump()
+        }
+        self.finish()
+    }
+
+    // ---- Declarations ----
+
+    file(edit self) {
+        // Spaces and comments at both ends belong to the file.
+        self.start_at(0, File)
+        while not self.at(Eof) {
+            if self.eat(Semi) { continue }
+            let before = self.pos
+            self.item()
+            if self.at(Eof) or self.at(Semi) { continue }
+            if self.pos == before or not self.nl() {
+                let help = if self.at(LParen) { "a type with a single variant starts with `|`, as in `type Id = | Id(u32)`" } else { "" }
+                self.error("expected a new line after this declaration", help)
+                self.skip_to_next_line()
+            }
+        }
+        self.flush()
+        self.finish()
+    }
+
+    attributes(edit self) {
+        while self.at(At) {
+            self.start(Attribute)
+            self.bump()
+            self.path()
+            if self.here(LParen) { self.arg_list() }
+            self.finish()
+        }
+    }
+
+    visibility(edit self) {
+        if not self.at(Export) { return }
+        self.start(Visibility)
+        self.bump()
+        if self.here(LParen) {
+            self.bump()
+            if self.at_word("pkg") { self.bump() } else { self.error("expected `pkg`") }
+            self.expect(RParen, "`)`")
+        }
+        self.finish()
+    }
+
+    item(edit self) {
+        let mark = self.mark()
+        self.attributes()
+        self.visibility()
+        let next = self.nth(1)
+        when self.cur() {
+            Import -> self.import_decl(mark)
+            Const -> self.const_decl(mark)
+            Static -> self.static_decl(mark)
+            Extern -> self.extern_decl(mark)
+            Type | View -> self.type_decl(mark)
+            Ability -> self.ability_decl(mark)
+            Trust if next == Ability -> self.ability_decl(mark)
+            Comptime -> self.fn_decl(mark, true)
+            LIdent if next == LParen or next == LBracket -> self.fn_decl(mark, true)
+            LIdent | UIdent if is_name(next) and self.foreign_item() -> {}
+            UIdent if next == LParen -> {
+                self.error("function names start with a lowercase letter")
+                self.fn_decl(mark, true)
+            }
+            LIdent | UIdent | LBracket | LParen -> self.has_or_can_block(mark)
+            Let | Var -> {
+                self.error("`let` and `var` aren't allowed outside a function", "use `const NAME = ...` or `static NAME: Type = ...`")
+                self.skip_line()
+            }
+            _ -> {
+                self.unexpected("expected a declaration")
+                self.skip_to_next_line()
+            }
+        }
+    }
+
+    // Knows how other languages write declarations.
+    foreign_item(edit self): bool {
+        let word = self.named()
+        let help = when word.as_str() {
+            "fn" | "func" | "fun" | "def" -> "functions need no keyword: `add(a: i32, b: i32): i32 = a + b`"
+            "struct" | "class" | "enum" -> "use `type Point {{ x: f64 }}` or `type Shape = Circle(f64) | Empty`"
+            "trait" | "interface" -> "use `ability Name {{ ... }}`"
+            "impl" -> "use `Point has {{ ... }}` for methods and `Point can Display {{ ... }}` for abilities"
+            "pub" | "public" -> "use `export`"
+            _ -> { return false }
+        }
+        let message: String = "`{word}` isn't an AETHER keyword"
+        self.error(message, help)
+        self.skip_to_next_line()
+        true
+    }
+
+    import_decl(edit self, mark: usize) {
+        self.start_at(mark, ImportDecl)
+        self.bump()
+        if self.at_word("c") and self.nth(1) == StrStart {
+            self.bump()
+            self.string()
+            return self.finish()
+        }
+        if self.at(LIdent) and self.nth(1) == Eq {
+            self.leaf(Name)
+            self.bump()
+        }
+        self.path()
+        if self.at(Dot) and self.nth(1) == LBrace {
+            self.bump()
+            self.start(ImportList)
+            self.group(RBrace, Comma, edit p => p.path())
+            self.finish()
+        }
+        self.finish()
+    }
+
+    const_decl(edit self, mark: usize) {
+        self.start_at(mark, ConstDecl)
+        self.bump()
+        self.upper_name("constant")
+        if self.eat(Colon) { self.ty() }
+        // In an ability, the value may be left out.
+        if self.here(Eq) {
+            self.bump()
+            self.expr()
+        }
+        self.finish()
+    }
+
+    static_decl(edit self, mark: usize) {
+        self.start_at(mark, StaticDecl)
+        self.bump()
+        self.eat(Var)
+        self.upper_name("static")
+        if self.expect(Colon, "`:` and the type of this static") { self.ty() }
+        if self.expect(Eq, "`=` and a value") { self.expr() }
+        self.finish()
+    }
+
+    extern_decl(edit self, mark: usize) {
+        self.start_at(mark, ExternDecl)
+        self.bump()
+        if self.at(StrStart) { self.string() } else { self.error("expected the name of an ABI, such as `\"c\"`") }
+        // The library that has the functions: `extern "c" from "SDL3" { ... }`
+        if self.word_here("from") {
+            self.start(FromClause)
+            self.bump()
+            if self.at(StrStart) { self.string() } else { self.error("expected the name of a library, such as `\"SDL3\"`") }
+            self.finish()
+        }
+        if self.at(LBrace) {
+            self.start(MemberList)
+            let outer = self.foreign
+            self.foreign = true
+            self.braced { edit p =>
+                let mark = p.mark()
+                p.attributes()
+                p.visibility()
+                if p.at(Type) { p.type_decl(mark) } else { p.fn_decl(mark, false) }
+            }
+            self.foreign = outer
+            self.finish()
+        } else {
+            let mark = self.mark()
+            self.fn_decl(mark, true)
+        }
+        self.finish()
+    }
+
+    params(edit self) {
+        self.start(ParamList)
+        self.group(RParen, Comma, edit p => p.param())
+        self.finish()
+    }
+
+    fn_decl(edit self, mark: usize, needs_body: bool) {
+        self.start_at(mark, FnDecl)
+        self.eat(Comptime)
+        // Functions outside of a type can be called without a `.`, so only
+        // the others may be named like keywords.
+        let member = self.open.len > 1 and self.open[self.open.len - 2].kind == MemberList
+        if member and self.cur().is_keyword() and (self.nth(1) == LParen or self.nth(1) == LBracket) {
+            self.leaf(Name)
+        } else {
+            self.lower_name("function")
+        }
+        if self.here(LBracket) { self.generics() }
+        if self.here(LParen) { self.params() } else { self.error("expected `(` and the parameters") }
+        if self.here(Arrow) {
+            self.error("a return type is written with `:`", "for example `area(s: Shape): f64`")
+            self.start(ReturnType)
+            self.bump()
+            self.ty()
+            self.finish()
+        } else if self.here(Colon) {
+            self.start(ReturnType)
+            self.bump()
+            self.head_type()
+            self.finish()
+        }
+        if self.word_here("from") {
+            self.start(FromClause)
+            self.bump()
+            repeat {
+                self.path()
+                if not self.eat(Comma) { break }
+            }
+            self.finish()
+        }
+        self.error_clause()
+        self.effect_clauses()
+        self.where_clause()
+
+        if self.here(Eq) {
+            self.bump()
+            self.expr()
+        } else if self.here(LBrace) { self.block() } else if needs_body and not self.interface {
+            self.error("expected `=` or `{{` and the function body")
+        }
+        self.finish()
+    }
+
+    // A type directly before a body, so that `in 0..=9 {` is read right
+    head_type(edit self) {
+        let old = self.switch(self.cx.lines, head: true, stop_at_else: self.cx.stop_at_else)
+        self.ty()
+        self.cx = old
+    }
+
+    error_clause(edit self) {
+        if not self.here(Bang) { return }
+        self.start(ErrorClause)
+        self.bump()
+        if self.at(LParen) { self.group(RParen, Pipe, edit p => p.ty()) } else if not self.eat(Underscore) { self.head_type() }
+        self.finish()
+    }
+
+    effect_clauses(edit self) {
+        if self.word_here("pure") { self.leaf(EffectClause) }
+        while self.word_here("uses") or self.word_here("forbids") {
+            self.start(EffectClause)
+            self.bump()
+            repeat {
+                // `trust` is the name of an effect as well as a keyword.
+                if not self.eat(Trust) { self.path() }
+                if not self.eat(Comma) { break }
+            }
+            self.finish()
+        }
+    }
+
+    where_clause(edit self) {
+        if not self.word_here("where") { return }
+        self.start(WhereClause)
+        self.bump()
+        repeat {
+            self.start(Constraint)
+            self.head_expr()
+            if self.here(Colon) {
+                self.bump()
+                self.bounds()
+            }
+            self.finish()
+            if not self.eat(Comma) { break }
+        }
+        self.finish()
+    }
+
+    bounds(edit self) {
+        self.start(Bounds)
+        repeat {
+            self.ty()
+            if not self.eat(Plus) { break }
+        }
+        self.finish()
+    }
+
+    generics(edit self) {
+        self.start(GenericList)
+        self.group(RBracket, Comma) { edit p =>
+            p.start(Generic)
+            if p.eat(Comptime) {
+                p.upper_name("compile-time parameter")
+                if p.expect(Colon, "`:` and a type") { p.ty() }
+            } else {
+                if is_name(p.cur()) { p.leaf(Name) } else { p.error("expected a type parameter") }
+                if p.eat(Colon) { p.bounds() }
+            }
+            p.finish()
+        }
+        self.finish()
+    }
+
+    param(edit self) {
+        self.start(Param)
+        when self.cur() { Edit | Move | Out | Comptime -> self.bump(), _ -> {} }
+        if self.at_word("self") and self.nth(1) != Colon {
+            self.leaf(Name)
+            return self.finish()
+        }
+        // `by k: f32`: a name for the caller, then the name inside
+        if self.at(LIdent) and is_name(self.nth(1)) { self.leaf(Label) }
+        self.lower_name("parameter")
+        if self.expect(Colon, "`:` and the parameter's type") {
+            let k = self.cur()
+            if k == Edit or k == Move or k == Out {
+                let word = self.named()
+                let message: String = "`{word}` goes before the parameter name, as in `{word} x: T`"
+                self.error(message)
+                self.bump()
+            }
+            self.ty()
+        }
+        if self.eat(Eq) { self.expr() }
+        self.finish()
+    }
+
+    type_decl(edit self, mark: usize) {
+        self.start_at(mark, TypeDecl)
+        self.eat(View)
+        self.expect(Type, "`type`")
+        self.upper_name("type")
+        if self.here(LBracket) { self.generics() }
+        if self.here(Colon) {
+            self.bump()
+            self.ty()
+        }
+        if self.here(LBrace) {
+            self.start(FieldList)
+            self.braced(edit p => p.field())
+            self.finish()
+        } else if self.here(LParen) {
+            self.start(TupleFields)
+            self.group(RParen, Comma, edit p => p.ty())
+            self.finish()
+        } else if self.here(Eq) {
+            self.bump()
+            if self.at_word("distinct") {
+                self.bump()
+                self.ty()
+            } else if self.at(Pipe) or self.starts_variants() { self.variants() } else { self.ty() }
+        } else if not self.interface and not self.foreign {
+            self.error("expected `{{`, `(` or `=` and the definition of this type")
+        }
+        self.can_clause()
+        self.finish()
+    }
+
+    // `Name |` or `Name(...) |`
+    starts_variants(self): bool = self.at(UIdent) and when self.nth(1) {
+        Pipe -> true
+        LParen -> self.after_group(self.pos + 1) == Pipe
+        _ -> false
+    }
+
+    variants(edit self) {
+        self.start(VariantList)
+        self.eat(Pipe)
+        repeat {
+            self.start(Variant)
+            self.upper_name("variant")
+            if self.here(LParen) {
+                self.group(RParen, Comma) { edit p =>
+                    p.start(VariantField)
+                    if p.at(LIdent) and p.nth(1) == Colon {
+                        p.leaf(Name)
+                        p.bump()
+                    }
+                    p.ty()
+                    p.finish()
+                }
+            }
+            self.finish()
+            // A `|` at its start continues the list on the next line.
+            if not self.eat(Pipe) { break }
+        }
+        self.finish()
+    }
+
+    field(edit self) {
+        self.start(Field)
+        self.attributes()
+        self.visibility()
+        self.lower_name("field")
+        if self.expect(Colon, "`:` and the field's type") { self.ty() }
+        if self.here(Eq) {
+            self.bump()
+            self.expr()
+        }
+        self.finish()
+    }
+
+    can_clause(edit self) {
+        if not self.word_here("can") { return }
+        self.start(CanClause)
+        self.bump()
+        repeat {
+            self.ty()
+            if not self.eat(Comma) { break }
+        }
+        self.finish()
+    }
+
+    ability_decl(edit self, mark: usize) {
+        self.start_at(mark, AbilityDecl)
+        self.eat(Trust)
+        self.bump()
+        self.upper_name("ability")
+        if self.here(LBracket) { self.generics() }
+        if self.here(Colon) {
+            self.bump()
+            self.bounds()
+        }
+        if not self.interface or self.here(LBrace) { self.members(false) }
+        self.finish()
+    }
+
+    has_or_can_block(edit self, mark: usize) {
+        // `[T] Vec[T] has` introduces parameters; `[T] has` is about slices.
+        if self.at(LBracket) {
+            let close = self.words[self.pos].close
+            let after = if close == Nowhere { "" } else { self.text_at(close + 1) }
+            if after != "has" and after != "can" { self.generics() }
+        }
+        self.ty()
+        if self.word_here("has") {
+            self.start_at(mark, HasBlock)
+            self.bump()
+            self.where_clause()
+            self.members(true)
+        } else if self.word_here("can") {
+            self.start_at(mark, CanBlock)
+            self.can_clause()
+            self.where_clause()
+            if self.here(LBrace) { self.members(true) }
+        } else {
+            self.start_at(mark, Error)
+            self.error(
+                "expected `has` or `can` after this type",
+                "`Point has {{ ... }}` adds methods, `Point can Display {{ ... }}` adds an ability"
+            )
+        }
+        self.finish()
+    }
+
+    members(edit self, needs_body: bool) {
+        self.start(MemberList)
+        self.braced(edit p => p.member(needs_body))
+        self.finish()
+    }
+
+    member(edit self, needs_body: bool) {
+        let mark = self.mark()
+        self.attributes()
+        self.visibility()
+        when self.cur() {
+            Const -> self.const_decl(mark)
+            Type -> {
+                self.start_at(mark, AssocType)
+                self.bump()
+                self.upper_name("type")
+                if self.here(Colon) {
+                    self.bump()
+                    self.bounds()
+                }
+                if self.here(Eq) {
+                    self.bump()
+                    self.ty()
+                }
+                self.finish()
+            }
+            LIdent if self.at_word("subscript") -> {
+                self.start_at(mark, Subscript)
+                self.bump()
+                if self.at(LParen) { self.params() } else { self.error("expected `(` and the parameters") }
+                if self.expect(Colon, "`:` and the element type") { self.head_type() }
+                if self.here(LBrace) { self.block() } else if needs_body and not self.interface { self.error("expected `{{`") }
+                self.finish()
+            }
+            // Methods are called with a `.`, so they may be named like keywords.
+            k if is_member_name(k) -> self.fn_decl(mark, needs_body)
+            _ -> {
+                self.unexpected("expected a method, `const` or `type`")
+                let from = self.pos
+                self.skip_until(p => p.pos > from and p.nl() or p.at(RBrace))
+            }
+        }
+    }
+
+    // ---- Types ----
+
+    ty(edit self) {
+        if not self.down() { return }
+        let mark = self.mark()
+        self.type_prefix()
+        repeat {
+            if self.here(Question) {
+                self.start_at(mark, OptionalType)
+                self.bump()
+            } else if self.word_here("at") {
+                self.start_at(mark, PlacedType)
+                self.bump()
+                self.path()
+            } else if self.here(In) {
+                self.start_at(mark, RangeType)
+                self.bump()
+                self.expr_level(RangeLevel)
+            } else { break }
+            self.finish()
+        }
+        self.up()
+    }
+
+    // `wrap u32` and `sat u8`
+    is_overflow_type(self): bool {
+        if not self.at_word("wrap") and not self.at_word("sat") or not is_name(self.nth(1)) { return false }
+        if self.words[self.pos + 1].first { return false }
+        when self.text_at(self.pos + 1) { "at" | "can" | "has" -> false, _ -> true }
+    }
+
+    // These bind tighter than `?`: `^Node?` is an optional `^Node`.
+    type_prefix(edit self) {
+        let kind: Kind = when self.cur() {
+            Caret -> RegionPtrType
+            Star -> RawPtrType
+            Any -> AnyType
+            SomeKw -> SomeType
+            LIdent if self.at_word("escaping") and self.nth(1) == LParen -> EscapingType
+            LIdent if self.is_overflow_type() -> OverflowType
+            _ -> { return self.type_atom() }
+        }
+        if not self.down() { return }
+        self.start(kind)
+        self.bump()
+        if kind == RawPtrType { self.eat(Var) }
+        self.type_prefix()
+        self.finish()
+        self.up()
+    }
+
+    type_atom(edit self) {
+        when self.cur() {
+            LIdent | UIdent -> {
+                self.start(PathType)
+                self.path()
+                if self.here(LBracket) {
+                    self.start(TypeArgs)
+                    self.group(RBracket, Comma, edit p => p.type_arg())
+                    self.finish()
+                }
+                self.finish()
+            }
+            LBracket -> {
+                let mark = self.mark()
+                var array = false
+                self.group(RBracket, Comma) { edit p =>
+                    p.ty()
+                    if p.eat(Semi) {
+                        array = true
+                        p.expr()
+                    }
+                }
+                self.start_at(mark, if array { ArrayType } else { SliceType })
+                self.finish()
+            }
+            LParen -> {
+                let mark = self.mark()
+                var convention = false
+                self.group(RParen, Comma) { edit p =>
+                    // `(edit T) -> R`: how the function takes its argument
+                    if p.at(Edit) or p.at(Move) {
+                        convention = true
+                        p.bump()
+                    }
+                    p.ty()
+                }
+                if convention and not self.here(Arrow) {
+                    self.error("expected `->`, because `edit` and `move` only fit in a function type")
+                }
+                if self.here(Arrow) {
+                    self.start_at(mark, FnType)
+                    self.bump()
+                    self.ty()
+                    self.error_clause()
+                    self.effect_clauses()
+                } else { self.start_at(mark, TupleType) }
+                self.finish()
+            }
+            Amp -> {
+                self.error("AETHER has no `&T` types", "parameters are read-only views already; use `edit x: T` to change one")
+                self.bump()
+            }
+            _ -> self.error("expected a type")
+        }
+    }
+
+    // A type, or a value that is known when compiling
+    type_arg(edit self) {
+        when self.cur() {
+            Int | Float | Char | Byte | True | False | Minus | StrStart | LBrace -> self.expr()
+            _ -> {
+                let mark = self.mark()
+                self.ty()
+                // `Generator[str ! io.Error]`: each item may be an error.
+                if self.here(Bang) {
+                    self.start_at(mark, FallibleType)
+                    self.error_clause()
+                    self.finish()
+                }
+            }
+        }
+    }
+
+    // ---- Statements ----
+
+    // With `closure`, parameters may come first: `{ i => print(i) }`.
+    block(edit self, closure: bool = false) {
+        if not self.at(LBrace) { return self.error("expected `{{`") }
+        if not self.down() { return }
+        self.start(Block)
+        let closed = self.is_closed()
+        let old = self.switch(true)
+        self.bump()
+        if closure and self.at_lambda() { self.lambda_params() }
+        while not self.at(RBrace) and not self.at(Eof) {
+            if self.eat(Semi) { continue }
+            if not closed and starts_only_items(self.cur()) and self.words[self.pos].first { break }
+            let before = self.pos
+            self.statement()
+            if self.at(RBrace) or self.at(Semi) or self.at(Eof) { continue }
+            if self.pos == before or not self.nl() {
+                self.error("expected a new line or `;` after this statement")
+                if self.pos == before {
+                    self.start(Error)
+                    self.skip_one()
+                    self.finish()
+                }
+                self.skip_line()
+            }
+        }
+        self.cx = old
+        self.expect(RBrace, "`}}` to close this block")
+        self.finish()
+        self.up()
+    }
+
+    statement(edit self) {
+        let mark = self.mark()
+        self.attributes()
+        when self.cur() {
+            Let | Var -> self.let_statement(mark)
+            Const -> self.const_decl(mark)
+            Else -> {
+                self.error("`else` must be on the same line as the `}}` before it", "write `}} else {{`")
+                self.skip_line()
+            }
+            _ -> self.expr_or_assign(ExprStmt, mark)
+        }
+    }
+
+    let_statement(edit self, mark: usize) {
+        self.start_at(mark, LetStmt)
+        self.bump()
+        let first = self.pos
+        self.pattern()
+        // A name with a capital letter or a literal may not match. An `else`
+        // then belongs to the `let` and not to the value (chapter 2, 5.3).
+        let may_fail = self.words[first..<self.pos].any(w => when w.kind {
+            UIdent | Int | Float | Char | Byte | StrStart | True | False | LBracket -> true
+            _ -> false
+        })
+        if self.eat(Colon) { self.ty() }
+        if self.expect(Eq, "`=` and a value") {
+            let old = self.switch(self.cx.lines, head: self.cx.head, stop_at_else: may_fail)
+            self.expr()
+            self.cx = old
+        }
+        if may_fail and self.here(Else) {
+            self.start(LetElse)
+            self.bump()
+            self.block()
+            self.finish()
+        }
+        self.finish()
+    }
+
+    // `place = value`, `place += value` or an expression. `wrap` is the node
+    // around a plain expression, or `Eof` for none.
+    expr_or_assign(edit self, wrap: Kind, mark: usize) {
+        self.expr()
+        if is_assignment(self.cur()) and not self.nl() {
+            self.start_at(mark, AssignStmt)
+            self.bump()
+            self.expr()
+            self.finish()
+        } else if wrap != Eof and self.pending.len > mark {
+            self.start_at(mark, wrap)
+            self.finish()
+        }
+    }
+
+    // What a closure or an arm does; it may be an assignment.
+    body_expr(edit self) {
+        let mark = self.mark()
+        self.expr_or_assign(Eof, mark)
+    }
+
+    // ---- Expressions ----
+
+    expr(edit self) { self.expr_level(0) }
+
+    starts_expr(self): bool = when self.cur() {
+        LBrace -> not self.cx.head
+        LIdent | UIdent | Underscore | Int | Float | Char | Byte | ByteStr | RawStr | True | False | Null
+            | StrStart | LParen | LBracket | Minus | Tilde | Caret | Star | Bang | DotDotLt | DotDotEq | If | When
+            | For | While | Repeat | Break | Continue | Return | Yield | Not | Try | Fail | Edit | Move | Copy
+            | Region | Scope | Spawn | Select | Par | Simd | Trust | Comptime -> true
+        _ -> false
+    }
+
+    expr_level(edit self, least: u8) {
+        if not self.down() { return }
+        let mark = self.mark()
+        self.prefix()
+        // Only `|` and `|>` may continue an expression from the next line.
+        while not self.nl() or self.at(Pipe) or self.at(PipeGt) {
+            let op = self.cur()
+            let (level, node): (u8, Kind) = when op {
+                Star | Slash | Percent -> (MulLevel, BinaryExpr)
+                Plus | Minus -> (AddLevel, BinaryExpr)
+                Shl | Shr -> (ShiftLevel, BinaryExpr)
+                Amp -> (BitAndLevel, BinaryExpr)
+                Caret -> (XorLevel, BinaryExpr)
+                Pipe -> (BitOrLevel, BinaryExpr)
+                DotDotLt | DotDotEq | DotDot -> (RangeLevel, RangeExpr)
+                LIdent if self.at_word("at") -> (AtLevel, AtExpr)
+                EqEq | BangEq | Lt | LtEq | Gt | GtEq -> (CompareLevel, BinaryExpr)
+                Is -> (CompareLevel, IsExpr)
+                And -> (AndLevel, BinaryExpr)
+                Or -> (OrLevel, BinaryExpr)
+                Else if not self.cx.stop_at_else -> (ElseLevel, ElseExpr)
+                Catch -> (ElseLevel, CatchExpr)
+                PipeGt -> (PipeLevel, PipeExpr)
+                _ -> { break }
+            }
+            if level < least { break }
+            self.start_at(mark, node)
+            self.bump()
+            when op {
+                LIdent -> self.path()
+                Is -> self.pattern()
+                Catch -> self.catch_body()
+                Else -> self.expr_level(level)
+                DotDot -> {
+                    // `a..` has no end; `a..b` doesn't exist.
+                    if not self.nl() and self.starts_expr() {
+                        self.error("a range needs `..<` or `..=`", "`0..<n` leaves `n` out, `0..=n` includes it")
+                        self.expr_level(level + 1)
+                    }
+                }
+                _ -> self.expr_level(level + 1)
+            }
+            self.finish()
+
+            if level == CompareLevel and not self.nl() and (is_comparison(self.cur()) or self.at(Is)) {
+                self.error("comparisons can't be chained", "write `a < b and b < c`")
+            }
+            if level == RangeLevel and not self.nl() and is_range(self.cur()) { self.error("ranges can't be chained") }
+        }
+        self.up()
+    }
+
+    catch_body(edit self) {
+        if not self.at(LBrace) {
+            self.error("expected `{{` after `catch`", "use `else` for a fallback value")
+        } else if self.brace_has_arms() { self.arms() } else { self.block() }
+    }
+
+    // Tells `{ Pattern -> ... }` from `{ statements }`.
+    brace_has_arms(self): bool {
+        var i = self.pos + 1
+        repeat {
+            let w = self.words[i]
+            when w.kind {
+                Arrow -> { return true }
+                Eof | RBrace | LBrace | Semi | FatArrow -> { return false }
+                _ -> {}
+            }
+            if is_assignment(w.kind) { return false }
+            // `A` on one line and `| B -> ...` on the next are one pattern.
+            if w.first and i > self.pos + 1 and w.kind != Pipe and self.words[i - 1].kind != Pipe { return false }
+            i = if w.close == Nowhere { i + 1 } else { w.close + 1 }
+        }
+        false
+    }
+
+    unary(edit self, node: Kind, operand: u8) {
+        self.start(node)
+        self.bump()
+        self.expr_level(operand)
+        self.finish()
+    }
+
+    // A keyword, then an expression if there is one on this line
+    jump(edit self, node: Kind) {
+        self.start(node)
+        self.bump()
+        if not self.nl() and self.starts_expr() { self.expr() }
+        self.finish()
+    }
+
+    at_lambda(self): bool = when self.cur() {
+        LIdent | Underscore -> self.nth(1) == FatArrow
+        Edit | Move -> self.nth(1) == LIdent and self.nth(2) == FatArrow
+        LParen -> self.after_group(self.pos) == FatArrow
+        _ -> false
+    }
+
+    prefix(edit self) {
+        if self.at_lambda() { return self.lambda() }
+        when self.cur() {
+            Minus | Tilde | Caret | Star -> self.unary(PrefixExpr, UnaryLevel)
+            Copy -> self.unary(CopyExpr, UnaryLevel)
+            Move -> self.unary(MoveExpr, UnaryLevel)
+            Not -> self.unary(NotExpr, NotLevel)
+            Bang -> {
+                self.error("`!` isn't an operator here; use `not`")
+                self.unary(NotExpr, NotLevel)
+            }
+            Amp -> {
+                self.error("AETHER has no reference operator", "use `edit x` to let a function change `x`")
+                self.unary(Error, UnaryLevel)
+            }
+            Try -> self.unary(TryExpr, TryLevel)
+            Spawn -> self.unary(SpawnExpr, TryLevel)
+            Comptime -> self.unary(ComptimeExpr, TryLevel)
+            DotDotLt | DotDotEq -> self.unary(RangeExpr, BitOrLevel)
+            Fail -> self.unary(FailExpr, 0)
+            Return -> self.jump(ReturnExpr)
+            Yield -> self.jump(YieldExpr)
+            Break -> {
+                self.start(BreakExpr)
+                self.bump()
+                if not self.nl() and self.at_known_label() { self.leaf(Label) }
+                if not self.nl() and self.starts_expr() { self.expr() }
+                self.finish()
+            }
+            Continue -> {
+                self.start(ContinueExpr)
+                self.bump()
+                if self.here(LIdent) {
+                    if not self.at_known_label() {
+                        let message: String = "no enclosing loop is labeled `{self.text_at(self.pos)}`"
+                        self.error(message)
+                    }
+                    self.leaf(Label)
+                }
+                self.finish()
+            }
+            Edit | Out -> {
+                let message: String = "`{self.text_at(self.pos)}` is only allowed directly before a call argument"
+                self.error(message)
+                self.unary(Error, UnaryLevel)
+            }
+            _ -> self.postfix()
+        }
+    }
+
+    at_known_label(self): bool {
+        let word = self.text_at(self.pos)
+        self.at(LIdent) and self.labels[self.hidden..<self.labels.len].any(l => self.text_at(l) == word)
+    }
+
+    lambda(edit self) {
+        self.start(LambdaExpr)
+        self.lambda_params()
+        // A closure can't jump to a loop outside of it.
+        let outer = self.hidden
+        self.hidden = self.labels.len
+        self.body_expr()
+        self.hidden = outer
+        self.finish()
+    }
+
+    // The parameters of a closure and the arrow after them
+    lambda_params(edit self) {
+        self.start(LambdaParams)
+        if self.at(LParen) { self.group(RParen, Comma, edit p => p.lambda_param()) } else { self.lambda_param() }
+        self.finish()
+        self.expect(FatArrow, "`=>`")
+    }
+
+    lambda_param(edit self) {
+        self.start(LambdaParam)
+        if self.at(Edit) or self.at(Move) { self.bump() }
+        self.pattern()
+        if self.eat(Colon) { self.ty() }
+        self.finish()
+    }
+
+    postfix(edit self) {
+        let mark = self.mark()
+        let before = self.pos
+        self.primary()
+        if self.pos == before { return }
+        repeat {
+            when self.cur() {
+                // A `.` at its start continues the expression on the next line.
+                Dot | QuestionDot -> {
+                    self.start_at(mark, FieldExpr)
+                    self.bump()
+                    if self.at(Int) or is_member_name(self.cur()) and not self.nl() { self.leaf(Name) } else {
+                        self.error("expected a field or method name")
+                    }
+                    self.finish()
+                }
+                LParen if not self.nl() -> {
+                    self.start_at(mark, CallExpr)
+                    self.arg_list()
+                    if self.here(LBrace) and not self.cx.head { self.block(closure: true) }
+                    self.finish()
+                }
+                // `column { ... }`: a call with nothing but a block
+                LBrace if not self.nl() and not self.cx.head and self.words[self.pos - 1].kind == LIdent -> {
+                    self.start_at(mark, CallExpr)
+                    self.block(closure: true)
+                    self.finish()
+                }
+                LBracket if not self.nl() -> {
+                    self.start_at(mark, IndexExpr)
+                    self.start(IndexArgs)
+                    self.group(RBracket, Comma, edit p => p.index_arg())
+                    self.finish()
+                    self.finish()
+                }
+                _ -> { break }
+            }
+        }
+    }
+
+    arg_list(edit self) {
+        self.start(ArgList)
+        self.group(RParen, Comma, edit p => p.arg())
+        self.finish()
+    }
+
+    arg(edit self) {
+        self.start(Arg)
+        if self.eat(DotDot) {
+            self.expr()
+            return self.finish()
+        }
+        if is_name(self.cur()) and self.nth(1) == Colon {
+            self.leaf(Label)
+            self.bump()
+        }
+        if (self.at(Edit) or self.at(Move) or self.at(Out)) and not self.at_lambda() { self.bump() }
+        self.expr()
+        self.finish()
+    }
+
+    // `name[...]` holds indexes or types; which of them is only known when
+    // the names are. Only what can't be an expression is read as a type.
+    index_arg(edit self) {
+        if self.at(DotDot) { self.leaf(RangeExpr) } else if self.looks_like_type() { self.type_arg() } else { self.expr() }
+    }
+
+    looks_like_type(self): bool {
+        var i = self.pos
+        // `[[T?]]`: look inside the brackets.
+        while self.words[i].kind == LBracket { i += 1 }
+        when self.words[i].kind {
+            Any | SomeKw -> { return true }
+            Star if self.words[i + 1].kind == Var -> { return true }
+            LIdent if self.text_at(i) == "escaping" and self.words[i + 1].kind == LParen -> { return true }
+            _ -> {}
+        }
+        repeat {
+            let w = self.words[i]
+            when w.kind {
+                Question | Arrow | In | Bang -> { return true }
+                LIdent | UIdent | Dot | Caret | Star -> {}
+                LParen | LBracket if w.close != Nowhere -> {}
+                _ -> { return false }
+            }
+            i = if w.close == Nowhere { i + 1 } else { w.close + 1 }
+        }
+        false
+    }
+
+    primary(edit self) {
+        when self.cur() {
+            LIdent if self.nth(1) == Colon and starts_loop(self.nth(2)) -> {
+                let mark = self.mark()
+                self.labels.push(self.pos)
+                self.leaf(Label)
+                self.bump()
+                self.loop_expr(mark)
+                self.labels.pop()
+            }
+            LIdent | UIdent -> self.leaf(NameExpr)
+            Underscore -> {
+                if self.nth(1) != Dot { self.error("`_` isn't a value", "`_.name` is short for `x => x.name`") }
+                self.leaf(PlaceholderExpr)
+            }
+            Int | Float | Char | Byte | ByteStr | RawStr | True | False | Null -> self.leaf(LiteralExpr)
+            StrStart -> self.string()
+            LParen -> {
+                let mark = self.mark()
+                var (count, comma) = (0, false)
+                self.group(RParen, Comma) { edit p =>
+                    count += 1
+                    p.expr()
+                    comma = p.at(Comma)
+                }
+                self.start_at(mark, if count == 1 and not comma { ParenExpr } else { TupleExpr })
+                self.finish()
+            }
+            LBracket -> {
+                let mark = self.mark()
+                var repeated = false
+                self.group(RBracket, Comma) { edit p =>
+                    p.expr()
+                    if p.eat(Semi) {
+                        repeated = true
+                        p.expr()
+                    }
+                }
+                self.start_at(mark, if repeated { RepeatArrayExpr } else { ArrayExpr })
+                self.finish()
+            }
+            LBrace if not self.cx.head -> self.block()
+            If -> self.if_expr()
+            When -> {
+                self.start(WhenExpr)
+                self.bump()
+                self.head_expr()
+                self.arms()
+                self.finish()
+            }
+            For | While | Repeat | Par | Simd -> {
+                let mark = self.mark()
+                self.loop_expr(mark)
+            }
+            Scope -> {
+                self.start(ScopeExpr)
+                self.bump()
+                self.block()
+                self.finish()
+            }
+            Select -> {
+                self.start(SelectExpr)
+                self.bump()
+                self.braced { edit p =>
+                    p.start(SelectArm)
+                    p.pattern()
+                    if p.expect(Eq, "`=` and what to wait for") { p.expr() }
+                    p.arm_body()
+                    p.finish()
+                }
+                self.finish()
+            }
+            Trust -> {
+                self.start(TrustExpr)
+                self.bump()
+                if self.at(StrStart) or self.at(RawStr) { self.primary() } else {
+                    self.error("expected the reason why this is safe", "`trust \"reason\" {{ ... }}`")
+                }
+                self.block()
+                self.finish()
+            }
+            Region -> {
+                self.start(RegionExpr)
+                self.bump()
+                self.lower_name("region")
+                if self.eat(Eq) { self.head_expr() }
+                self.block()
+                self.finish()
+            }
+            _ -> self.error("expected an expression")
+        }
+    }
+
+    loop_expr(edit self, mark: usize) {
+        when self.cur() {
+            For -> {
+                self.start_at(mark, ForExpr)
+                self.bump()
+                self.eat(Edit)
+                self.pattern()
+                if self.expect(In, "`in`") { self.head_expr() }
+                self.block()
+            }
+            While -> {
+                self.start_at(mark, WhileExpr)
+                self.bump()
+                self.head_expr()
+                self.block()
+            }
+            Repeat -> {
+                self.start_at(mark, RepeatExpr)
+                self.bump()
+                self.block()
+            }
+            // `par for`, `par(chunk: 64) for`, `par join(a, b)`, `simd for`
+            _ -> {
+                let parallel = self.at(Par)
+                self.start_at(mark, if parallel { ParExpr } else { SimdExpr })
+                self.bump()
+                if parallel and self.here(LParen) { self.arg_list() }
+                if parallel and is_name(self.cur()) {
+                    if self.down() {
+                        self.postfix()
+                        self.up()
+                    }
+                } else if self.at(For) {
+                    let inner = self.mark()
+                    self.loop_expr(inner)
+                } else { self.error("expected `for`") }
+            }
+        }
+        self.finish()
+    }
+
+    if_expr(edit self) {
+        // Each `else if` is inside the one before. The nodes are finished at
+        // the end, so that a long chain doesn't need a deep stack.
+        var open = 0
+        repeat {
+            self.start(IfExpr)
+            open += 1
+            self.bump()
+            self.eat(Comptime)
+            self.head_expr()
+            self.block()
+            if not self.here(Else) { break }
+            self.bump()
+            if not self.at(If) {
+                self.block()
+                break
+            }
+        }
+        for _ in 0..<open { self.finish() }
+    }
+
+    arms(edit self) {
+        self.start(ArmList)
+        self.braced { edit p =>
+            p.start(Arm)
+            if not p.eat(Else) {
+                p.pattern()
+                if p.at(If) {
+                    p.start(Guard)
+                    p.bump()
+                    p.expr()
+                    p.finish()
+                }
+            }
+            p.arm_body()
+            p.finish()
+        }
+        self.finish()
+    }
+
+    arm_body(edit self) {
+        if self.at(FatArrow) {
+            self.error("an arm uses `->`; `=>` makes a closure")
+            self.bump()
+            self.body_expr()
+        } else if self.expect(Arrow, "`->`") { self.body_expr() }
+    }
+
+    string(edit self) {
+        self.start(StringExpr)
+        self.bump()
+        repeat {
+            when self.cur() {
+                StrText -> self.bump()
+                StrEnd -> {
+                    self.bump()
+                    break
+                }
+                InterpOpen -> {
+                    self.start(Interpolation)
+                    let closed = self.is_closed()
+                    let old = self.switch(not closed)
+                    self.bump()
+                    self.expr()
+                    self.eat(FmtSpec)
+                    if not self.at(InterpClose) and closed {
+                        self.error("expected `}}` to end the interpolated value")
+                        self.skip_until(p => p.at(InterpClose))
+                    }
+                    self.cx = old
+                    self.eat(InterpClose)
+                    self.finish()
+                }
+                // It isn't closed; the lexer has said so.
+                _ -> { break }
+            }
+        }
+        self.finish()
+    }
+
+    // ---- Patterns ----
+
+    pattern(edit self) {
+        if not self.down() { return }
+        let mark = self.mark()
+        self.pattern_atom()
+        if self.at(Pipe) {
+            self.start_at(mark, OrPat)
+            while self.eat(Pipe) { self.pattern_atom() }
+            self.finish()
+        }
+        if self.word_here("as") {
+            self.start_at(mark, AsPat)
+            self.bump()
+            self.lower_name("variable")
+            self.finish()
+        }
+        self.up()
+    }
+
+    pattern_atom(edit self) {
+        when self.cur() {
+            Underscore -> self.leaf(WildcardPat)
+            Int | Float | Char | Byte | Minus | True | False | Null | ByteStr | RawStr | StrStart -> {
+                let mark = self.mark()
+                self.literal()
+                let range = self.at(DotDotEq) or self.at(DotDotLt)
+                self.start_at(mark, if range { RangePat } else { LiteralPat })
+                if range {
+                    self.bump()
+                    self.literal()
+                }
+                self.finish()
+            }
+            Edit -> {
+                self.start(BindPat)
+                self.bump()
+                self.lower_name("variable")
+                self.finish()
+            }
+            LIdent if self.nth(1) != Dot -> self.leaf(BindPat)
+            LIdent | UIdent -> {
+                self.start(PathPat)
+                self.path()
+                if self.words[self.pos - 1].kind == LIdent {
+                    self.error("a pattern can't use a field; name a variant or constant here")
+                }
+                if self.here(LParen) {
+                    self.start(PatArgs)
+                    self.group(RParen, Comma, edit p => p.pattern_arg())
+                    self.finish()
+                }
+                self.finish()
+            }
+            LParen -> {
+                self.start(TuplePat)
+                self.group(RParen, Comma, edit p => p.pattern_arg())
+                self.finish()
+            }
+            LBracket -> {
+                self.start(SlicePat)
+                self.group(RBracket, Comma, edit p => p.pattern_arg())
+                self.finish()
+            }
+            _ -> self.error("expected a pattern")
+        }
+    }
+
+    pattern_arg(edit self) {
+        if self.at(DotDot) {
+            self.start(RestPat)
+            self.bump()
+            if self.at(LIdent) { self.leaf(Name) }
+            return self.finish()
+        }
+        self.start(PatArg)
+        if self.at(LIdent) and self.nth(1) == Colon {
+            self.leaf(Label)
+            self.bump()
+        }
+        self.pattern()
+        self.finish()
+    }
+
+    literal(edit self) {
+        if self.eat(Minus) and not self.at(Int) and not self.at(Float) { return self.error("expected a number after `-`") }
+        when self.cur() {
+            Int | Float | Char | Byte | True | False | Null | ByteStr | RawStr -> self.bump()
+            StrStart -> {
+                let first = self.pos
+                self.string()
+                if self.words[first..<self.pos].any(w => w.kind == InterpOpen) {
+                    self.error("a string pattern can't contain `{{ }}` values")
+                }
+            }
+            _ -> self.error("expected a literal")
+        }
+    }
+}
+
+starts_loop(k: Kind): bool = when k { For | While | Repeat | Par | Simd -> true, _ -> false }

@@ -120,7 +120,7 @@ cargo test --release                       # also runs every program in docs/
 cargo clippy --release --all-targets
 ```
 
-The tests need up to 6 GB of memory. The compiler has no dependencies; it is in [`compiler/src`](compiler/src/), and the parts of the library that are written in AETHER are in [`compiler/std`](compiler/std/).
+The tests need up to 6 GB of memory. The compiler has no dependencies; it is in [`compiler/src`](compiler/src/), written in Rust. It is [being moved to AETHER](aetherc/), which can read source text so far. The parts of the library that are written in AETHER are in [`compiler/std`](compiler/std/).
 
 ## License
 
