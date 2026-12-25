@@ -992,6 +992,55 @@ main() {
 }
 //> [1, 6, 3] 8 9
 
+//// functions that replace what they may edit
+// Who passes a variable on with `edit` sees which part was chosen.
+rest(edit v: [i32]) { v = v[1..<v.len] }
+cut(edit s: str) { s = s[1..<s.len] }
+set[T: Copy](edit x: T, y: T) { x = copy y }
+twice(edit v: [i32]): i32 {
+    v[0] += 10
+    rest(edit v)
+    v[0] += 100
+    rest(edit v)
+    if v.len == 0 { return -1 }
+    v[0]
+}
+other(edit v: [i32], w: [i32]) {
+    set(edit v, w)
+    print("{v:?}")
+}
+sorted(edit v: [i32]) {
+    rest(edit v)
+    v.sort()
+    v.swap(0, 1)
+    for edit x in v { x += 1 }
+    print("{v:?} {v.len}")
+}
+main() {
+    var a = [1, 2, 3, 4]
+    print(twice(edit a))
+    print("{a:?}")
+    print(twice(edit a[2..<4]))
+    print("{a:?}")
+    other(edit a, [5, 6, 7])
+    print("{a:?}")
+    var b = [9, 8, 7, 6]
+    sorted(edit b)
+    print("{b:?}")
+    var s = "abc"
+    cut(edit s)
+    cut(edit s)
+    print("{s} {s.len}")
+}
+//> 3
+//> [11, 102, 3, 4]
+//> -1
+//> [11, 102, 13, 104]
+//> [5, 6, 7]
+//> [11, 102, 13, 104]
+//> [8, 7, 9] 3
+//> [9, 8, 7, 9]
+//> c 1
 //// patterns for decimal numbers, also when they are written without a point
 kind(x: f64): str = when x { -128 -> "lowest", 0 -> "zero", 0.5 -> "half", 3 -> "three", _ -> "other" }
 main() {
