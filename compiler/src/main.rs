@@ -157,9 +157,8 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
     let program = dir.join(module_name(&path.canonicalize().unwrap_or_else(|_| path.into())));
     let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()]);
     if program.exists() {
-        use std::os::unix::process::ExitStatusExt;
         status = match std::process::Command::new(&program).args(args).status() {
-            Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)) as u8),
+            Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + signal(&s)) as u8),
             Err(e) => {
                 eprintln!("error: {}: {e}", program.display());
                 ExitCode::from(2)
@@ -169,6 +168,19 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir(&dir);
     status
+}
+
+/// The signal that stopped a program, which then has no status of its own.
+#[cfg(unix)]
+fn signal(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().unwrap_or(0)
+}
+
+/// Only Unix has signals; elsewhere every program ends with a status.
+#[cfg(not(unix))]
+fn signal(_: &std::process::ExitStatus) -> i32 {
+    0
 }
 
 fn build(args: &[String]) -> ExitCode {
