@@ -2,6 +2,7 @@
 name = "aetherc"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Checker, interpreter and native compiler for the AETHER language"
 
 [dependencies]

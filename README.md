@@ -32,7 +32,20 @@ main() {
 28.27
 ```
 
-**[Get started](docs/getting-started.md)** · **[The language in ten minutes](docs/language.md)** · **[All keywords](docs/keywords.md)** · [Examples](examples/) · [Specification](#the-specification)
+**[Why it was born](#why-aether-was-born)** · **[Get started](docs/getting-started.md)** · **[The language in ten minutes](docs/language.md)** · **[All keywords](docs/keywords.md)** · [Examples](examples/) · [Specification](#the-specification)
+
+## Why AETHER was born
+
+It began in December 2026 with a thought: every programming language is hard, for people and for AI. Each takes a lot of time and effort to master, and each has its limits. Rust is fast and safe, for example, but it is wordy, and heavy to work with once a project has many crates. So: **if you could make a language today, what would it be like?**
+
+AETHER is one answer.
+
+- **Fast and safe, but easier to read.** It has no garbage collector, like Rust, but also no lifetimes to write. Words such as `edit`, `move` and `when` say what happens, instead of symbols that have to be learned first.
+- **Its own look.** The first drafts looked too much like Rust, and a version with indentation instead of braces didn't feel right. Both were thrown away.
+- **For apps, not only for programs.** Some apps, like Telegram, feel so smooth that one wonders how they do it. AETHER should make that normal, so windows, text and smooth scrolling belong to the language's own library.
+- **Used for real.** The goal is to replace the tools that one works with every day: first [the terminal](apps/terminal/), which works, and next the code editor.
+
+It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](benchmarks/README.md) say so.
 
 ## Try it
 
@@ -104,3 +117,7 @@ cargo clippy --release --all-targets
 ```
 
 The tests need up to 6 GB of memory. The compiler has no dependencies; it is in [`compiler/src`](compiler/src/), and the parts of the library that are written in AETHER are in [`compiler/std`](compiler/std/).
+
+## License
+
+[MIT](LICENSE): use it, change it and share it, also in commercial products, as long as the license text stays with it.
