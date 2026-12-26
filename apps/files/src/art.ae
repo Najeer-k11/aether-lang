@@ -1,0 +1,154 @@
+// Colors, and everything that is drawn by hand: files, folders and signs.
+import std.ui
+import std.ui.{Rect, Point, Color, Font, rgb}
+
+export const Paper: Color = rgb(0x0E1621)
+export const Side: Color = rgb(0x17212B)
+export const Raised: Color = rgb(0x1F2C3A)
+export const Chosen: Color = rgb(0x2B5278)
+export const Accent: Color = rgb(0x5EB5F7)
+export const Ink: Color = rgb(0xF2F5F7)
+export const Quiet: Color = rgb(0x7F91A4)
+export const Alarm: Color = rgb(0xE8666B)
+
+export faded(c: Color, by: f32): Color = c.alpha(c.a * by)
+
+// ---- Files and folders
+
+export folder(place: Rect, alpha: f32) {
+    let w = place.w.min(place.h * 1.25)
+    let h = w * 0.8
+    let r = Rect(place.x + (place.w - w) / 2.0, place.y + (place.h - h) / 2.0, w, h)
+    let round = h * 0.11
+    let back = rgb(0x3D8FD1)
+    ui.fill(Rect(r.x, r.y, w * 0.46, h * 0.4), back.alpha(alpha), radius: round)
+    ui.fill(Rect(r.x, r.y + h * 0.12, w, h * 0.7), back.alpha(alpha), radius: round)
+    ui.fill(Rect(r.x, r.y + h * 0.27, w, h * 0.73), rgb(0x6CBDF5).alpha(alpha), radius: round)
+}
+
+color_of(ending: str): Color = when ending {
+    ".jpg" | ".jpeg" | ".png" | ".webp" | ".gif" | ".svg" | ".bmp" | ".avif" | ".heic" | ".ico" | ".psd" | ".fig" -> rgb(0x9B7BE0)
+    ".mp4" | ".mkv" | ".webm" | ".mov" | ".avi" -> rgb(0xE0698C)
+    ".mp3" | ".flac" | ".ogg" | ".wav" | ".m4a" | ".opus" -> rgb(0xE8924F)
+    ".zip" | ".gz" | ".xz" | ".zst" | ".tar" | ".7z" | ".rar" | ".deb" | ".rpm" | ".apk" | ".iso" | ".bz2" | ".tgz" -> rgb(0xD9A940)
+    ".pdf" -> rgb(0xE05A52)
+    ".doc" | ".docx" | ".odt" | ".md" | ".txt" | ".rtf" -> rgb(0x4C8FE0)
+    ".xls" | ".xlsx" | ".ods" | ".csv" -> rgb(0x45AD74)
+    ".ae" | ".rs" | ".c" | ".h" | ".cpp" | ".py" | ".js" | ".ts" | ".tsx" | ".jsx" | ".dart" | ".go" | ".java" | ".kt" | ".zig" | ".sh" | ".html" | ".css" | ".json" | ".toml" | ".yaml" | ".yml" | ".sql" | ".lua" -> rgb(0x3FA8A0)
+    else -> rgb(0x5D7185)
+}
+
+// A page with the ending of the file on it. `large` says which letters to use:
+// their size must not change while the page grows.
+export document(place: Rect, ending: str, alpha: f32, large: bool) {
+    let h = place.h.min(place.w)
+    let w = h * 0.8
+    let r = Rect(place.x + (place.w - w) / 2.0, place.y + (place.h - h) / 2.0, w, h)
+    let color = color_of(ending)
+    ui.fill(r, color.alpha(alpha), radius: h * 0.13)
+    ui.fill(Rect(r.x + w * 0.68, r.y, w * 0.32, w * 0.32), color.mix(ui.White, 0.45).alpha(alpha), radius: h * 0.09)
+    if ending.len < 2 or ending.len > 5 { return }
+    let label = ending[1..<ending.len].to_uppercase()
+    let font = if large { Font(size: 15.0, weight: 700) } else { Font(size: 8.5, weight: 700) }
+    ui.draw_label(label, Rect(r.x, r.y + h * 0.42, w, h * 0.45), ui.White.alpha(alpha), font)
+}
+
+// ---- Signs, about 18 units high
+
+export type Sign =
+    | Home | Screen | Page | Down | Picture | Note | Film | Drive | Bin
+    | Back | Ahead | Up | Search | Cross | Tiles | Lines | Before | Next
+Sign can Eq, Copy, Debug
+
+export sign(what: Sign, c: Point, color: Color) {
+    let line = (x: f32, y: f32, u: f32, v: f32) => ui.line(Point(c.x + x, c.y + y), Point(c.x + u, c.y + v), color, width: 1.7)
+    let box = (x: f32, y: f32, w: f32, h: f32, round: f32) => ui.outline(Rect(c.x + x, c.y + y, w, h), color, width: 1.7, radius: round)
+    when what {
+        Home -> {
+            line(-8, -0.5, 0, -7.5)
+            line(0, -7.5, 8, -0.5)
+            line(-5.5, -1.5, -5.5, 7)
+            line(5.5, -1.5, 5.5, 7)
+            line(-5.5, 7, 5.5, 7)
+        }
+        Screen -> {
+            box(-8.5, -7, 17, 12, 2.5)
+            line(-3.5, 8, 3.5, 8)
+        }
+        Page -> {
+            box(-6, -8, 12, 16, 2.5)
+            line(-2.5, -2.5, 2.5, -2.5)
+            line(-2.5, 1.5, 2.5, 1.5)
+        }
+        Down -> {
+            line(0, -7.5, 0, 3)
+            line(-4, -1, 0, 3)
+            line(4, -1, 0, 3)
+            line(-7, 7.5, 7, 7.5)
+        }
+        Picture -> {
+            box(-8.5, -7, 17, 14, 3)
+            ui.circle(Point(c.x - 3.5, c.y - 2.5), 1.6, color)
+            line(-5, 4, 0.5, -1)
+            line(0.5, -1, 5.5, 4)
+        }
+        Note -> {
+            ui.circle(Point(c.x - 3.5, c.y + 5), 2.8, color)
+            line(-1, 5, -1, -7)
+            line(-1, -7, 5, -5)
+        }
+        Film -> {
+            box(-8.5, -6.5, 17, 13, 3)
+            line(-2, -2.7, -2, 2.7)
+            line(-2, -2.7, 2.7, 0)
+            line(-2, 2.7, 2.7, 0)
+        }
+        Drive -> {
+            box(-8.5, -4.5, 17, 9, 2.5)
+            ui.circle(Point(c.x + 4.5, c.y), 1.4, color)
+            line(-5, 0, 0, 0)
+        }
+        Bin -> {
+            line(-7, -5, 7, -5)
+            line(-2, -8, 2, -8)
+            line(-5, -5, -4, 8)
+            line(5, -5, 4, 8)
+            line(-4, 8, 4, 8)
+        }
+        Back -> {
+            line(-6.5, 0, 6.5, 0)
+            line(-6.5, 0, -1.5, -5)
+            line(-6.5, 0, -1.5, 5)
+        }
+        Ahead -> {
+            line(-6.5, 0, 6.5, 0)
+            line(6.5, 0, 1.5, -5)
+            line(6.5, 0, 1.5, 5)
+        }
+        Up -> {
+            line(0, -6.5, 0, 6.5)
+            line(0, -6.5, -5, -1.5)
+            line(0, -6.5, 5, -1.5)
+        }
+        Search -> {
+            box(-7.5, -7.5, 11.5, 11.5, 5.75)
+            line(2.5, 2.5, 7, 7)
+        }
+        Cross -> {
+            line(-5, -5, 5, 5)
+            line(-5, 5, 5, -5)
+        }
+        Tiles -> {
+            for x in [-7.5f32, 1.5] { for y in [-7.5f32, 1.5] { box(x, y, 6, 6, 1.8) } }
+        }
+        Lines -> { for y in [-5.5f32, 0.0, 5.5] { line(-7, y, 7, y) } }
+        Before -> {
+            line(3, -7, -4, 0)
+            line(-4, 0, 3, 7)
+        }
+        Next -> {
+            line(-3, -7, 4, 0)
+            line(4, 0, -3, 7)
+        }
+    }
+}

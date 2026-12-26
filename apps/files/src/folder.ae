@@ -1,0 +1,274 @@
+// One folder: what is in it, where everything is, and what is selected.
+//
+// Each file has a place that follows from its number. When something changes,
+// such as the order, the view, or how many fit next to each other, the files
+// that can be seen remember where they were, and glide to their new places.
+import std.ui
+import std.ui.{Rect, Point, Font, gpu}
+import files.{motion, words}
+import files.disk.Listing
+import files.motion.Spring
+
+export type Look {
+    export box: Rect        // all of it
+    export art: Rect        // the sign or the picture
+    export name: Point      // the left end of the name, and its middle
+    export grid: f32        // 0 in a list, 1 between others
+} can Copy
+
+export const NameFont: Font = Font(size: 14.0)
+const RowHigh: f64 = 46.0
+const TileHigh: f64 = 154.0
+const Edge: f32 = 10.0
+export const Nobody: usize = usize.MAX
+
+export type Folder {
+    export path: String
+    export list: Listing
+    export shown: Vec[usize]            // numbers in the list, after searching
+    export scroll: ui.Scroll
+    export chosen: Set[usize]           // numbers in the list
+    export at: usize, export from: usize // places in `shown`: the last one, and where selecting began
+    before: Map[String, Look], settle: Spring
+    sought: String, found: Vec[usize], next: usize, export searching: bool
+    goal: f64, by_keys: bool            // where the keys are scrolling to
+}
+
+export tiles(area: Rect): usize = usize(((area.w - Edge * 2.0) / 148.0).floor().max(1.0))
+
+Folder has {
+    export new(path: str, move list: Listing): Folder {
+        var f = Folder(
+            String.from(path), move list, Vec[usize].new(), ui.Scroll.new(), Set[usize].new(), Nobody, Nobody,
+            Map[String, Look].new(), Spring.new(1.0), String.new(), Vec[usize].new(), 0, false, 0.0, false
+        )
+        f.show_all()
+        f
+    }
+    show_all(edit self) {
+        self.shown.clear()
+        self.shown.reserve(self.list.count)
+        for i in 0..<self.list.count { self.shown.push(i) }
+    }
+
+    // ---- Places
+
+    export height(self, area: Rect, grid: bool): f64 = f64(Edge) * 2.0 + self.rows(area, grid)
+    rows(self, area: Rect, grid: bool): f64 {
+        let n = self.shown.len
+        if grid { f64((n + tiles(area) - 1) / tiles(area)) * TileHigh } else { f64(n) * RowHigh }
+    }
+
+    // Where the top and the lower end of a place are in the whole folder. With
+    // many files, `f32` would be too coarse for this.
+    span(self, n: usize, area: Rect, grid: bool): (f64, f64) {
+        let (row, high) = if grid { (n / tiles(area), TileHigh) } else { (n, RowHigh) }
+        (f64(Edge) + f64(row) * high, f64(Edge) + f64(row + 1) * high)
+    }
+
+    // The place that belongs to a number
+    export goal_of(self, n: usize, area: Rect, grid: bool): Look {
+        let y = ui.whole_pixels(area.y + f32(self.span(n, area, grid).0 - self.scroll.at))
+        if grid {
+            let count = tiles(area)
+            let wide = (area.w - Edge * 2.0) / f32(count)
+            let box = Rect(area.x + Edge + wide * f32(n % count) + 3.0, y + 3.0, wide - 6.0, f32(TileHigh) - 6.0)
+            let art = Rect(box.x + (box.w - 128.0) / 2.0, box.y + 10.0, 128.0, 100.0)
+            let (_, name) = words.fit(self.list.name(self.shown[n]), NameFont, box.w - 14.0)
+            return Look(box, art, Point(box.x + (box.w - name) / 2.0, box.y + 128.0), 1.0)
+        }
+        let box = Rect(area.x + Edge, y + 1.0, area.w - Edge * 2.0, f32(RowHigh) - 2.0)
+        Look(box, Rect(box.x + 10.0, box.y + 5.0, 34.0, 34.0), Point(box.x + 58.0, box.y + box.h / 2.0), 0.0)
+    }
+
+    // Where it is now, and how much of it can be seen
+    export look(self, n: usize, area: Rect, grid: bool): (Look, f32) {
+        let goal = self.goal_of(n, area, grid)
+        if self.settle.at >= 1.0 { return (goal, 1.0) }
+        let by = self.settle.at
+        let Some(old) = self.before.get(String.from(self.list.name(self.shown[n]))) else { return (goal, by) }
+        (Look(
+            motion.mix_rect(old.box, goal.box, by), motion.mix_rect(old.art, goal.art, by),
+            Point(motion.mix(old.name.x, goal.name.x, by), motion.mix(old.name.y, goal.name.y, by)), motion.mix(old.grid, goal.grid, by)
+        ), 1.0)
+    }
+
+    // The places in `shown` that can be seen
+    export visible(self, area: Rect, grid: bool): (usize, usize) {
+        let top = (self.scroll.at - f64(Edge)).max(0.0)
+        let below = (self.scroll.at + f64(area.h)).max(0.0)
+        let (each, high) = if grid { (tiles(area), TileHigh) } else { (1usize, RowHigh) }
+        let count = self.shown.len
+        ((usize((top / high).floor()) * each).min(count), (usize((below / high).ceil()) * each).min(count))
+    }
+
+    // Which one is at a point
+    export under(self, p: Point, area: Rect, grid: bool): usize? {
+        let (first, end) = self.visible(area, grid)
+        for n in first..<end { if self.goal_of(n, area, grid).box.contains(p) { return Some(n) } }
+        None
+    }
+
+    // ---- Changes
+
+    // Remembers where everything is. What is changed after this glides.
+    export remember(edit self, area: Rect, grid: bool) {
+        var now = Map[String, Look].new()
+        let (first, end) = self.visible(area, grid)
+        for n in first..<end { now.insert(String.from(self.list.name(self.shown[n])), self.look(n, area, grid).0) }
+        self.before = move now
+        self.settle.jump(0.0)
+        self.settle.to = 1.0
+        ui.animate()
+    }
+
+    // Moves on for one frame.
+    export step(edit self) {
+        self.settle.step(15.0)
+        if self.settle.is_still() and self.before.len > 0 { self.before = Map[String, Look].new() }
+    }
+
+    // The same folder was read again.
+    export replace(edit self, move list: Listing, area: Rect, grid: bool) {
+        self.remember(area, grid)
+        var names = Set[String].new()
+        for i in self.chosen { names.insert(String.from(self.list.name(i))) }
+        let last = if self.at < self.shown.len { String.from(self.list.name(self.shown[self.at])) } else { String.new() }
+        self.list = move list
+        self.chosen = Set[usize].new()
+        if names.len > 0 { for i in 0..<self.list.count { if names.contains(String.from(self.list.name(i))) { self.chosen.insert(i) } } }
+        self.show_all()
+        (self.at, self.from) = (Nobody, Nobody)
+        if not last.is_empty() { self.find_name(last) }
+        if not self.sought.is_empty() {
+            // Until the search is done, nothing that is wrong may be shown.
+            let text = move_out(edit self.sought)
+            self.seek(text)
+            self.search(area, grid, 1.0)
+        }
+    }
+
+    // Puts the cursor on a name.
+    find_name(edit self, name: str) { for (n, i) in self.shown.enumerate() { if self.list.name(i) == name { self.at = n; self.from = n; return } } }
+
+    export choose_name(edit self, name: str, area: Rect, grid: bool) {
+        self.find_name(name)
+        if self.at == Nobody { return }
+        self.chosen = Set[usize].new()
+        self.chosen.insert(self.shown[self.at])
+        let (top, end) = self.span(self.at, area, grid)
+        if top < self.scroll.at or end > self.scroll.at + f64(area.h) {
+            self.scroll = ui.Scroll.new(((top + end) / 2.0 - f64(area.h) / 2.0).max(0.0).min((self.height(area, grid) - f64(area.h)).max(0.0)))
+        }
+    }
+
+    // Changes the view so that what is at the top stays about there.
+    export change_view(edit self, area: Rect, was: bool, new_area: Rect, grid: bool) {
+        self.remember(area, was)
+        let (first, end) = self.visible(area, was)
+        // The one that was used last is the most important one, if it can be seen.
+        let keep = if self.at != Nobody and self.at >= first and self.at < end { self.at } else { first }
+        if keep >= self.shown.len { return }
+        let old = self.span(keep, area, was).0 - self.scroll.at
+        let most = (self.height(new_area, grid) - f64(new_area.h)).max(0.0)
+        self.scroll = ui.Scroll.new((self.span(keep, new_area, grid).0 - old.max(0.0)).max(0.0).min(most))
+    }
+
+    // ---- Searching: a little in each frame
+
+    export seek(edit self, text: str) {
+        let low = text.to_lowercase()
+        if low == self.sought { return }
+        self.sought = move low
+        self.found = Vec[usize].new()
+        self.next = 0
+        self.searching = true
+    }
+
+    // Goes on for so many seconds.
+    export search(edit self, area: Rect, grid: bool, most: f64) {
+        if not self.searching { return }
+        let start = gpu.seconds()
+        while self.next < self.list.count {
+            if self.next % 256 == 0 and gpu.seconds() - start > most { ui.animate(); return }
+            if self.sought.is_empty() or self.list.low(self.next).contains(self.sought.as_str()) { self.found.push(self.next) }
+            self.next += 1
+        }
+        self.searching = false
+        if self.found == self.shown { return }
+        if self.settle.at >= 1.0 or self.before.len == 0 { self.remember(area, grid) }
+        self.shown = copy self.found
+        self.at = Nobody
+        self.from = Nobody
+        self.chosen = Set[usize].new()
+        self.scroll = ui.Scroll.new()
+        if not self.sought.is_empty() and self.shown.len > 0 { self.select(0, false, false) }
+    }
+
+    // ---- Selecting
+
+    // `more` keeps what is selected already, `range` selects all in between.
+    export select(edit self, n: usize, more: bool, range: bool) {
+        if n >= self.shown.len { return }
+        let number = self.shown[n]
+        if range and self.from < self.shown.len {
+            self.chosen = Set[usize].new()
+            for k in n.min(self.from)..=n.max(self.from) { self.chosen.insert(self.shown[k]) }
+        } else {
+            if more and self.chosen.contains(number) { self.chosen.remove(number) } else {
+                if not more { self.chosen = Set[usize].new() }
+                self.chosen.insert(number)
+            }
+            self.from = n
+        }
+        self.at = n
+    }
+    export select_all(edit self) { for i in self.shown { self.chosen.insert(i) } }
+    export select_none(edit self) { self.chosen = Set[usize].new() }
+
+    // The names of what is selected, in the order in which they are shown
+    export chosen_names(self): Vec[String] {
+        var names = Vec[String].new()
+        for i in self.shown { if self.chosen.contains(i) { names.push(String.from(self.list.name(i))) } }
+        names
+    }
+
+    // ---- Scrolling
+
+    // Scrolls smoothly until one can be seen.
+    export reveal(edit self, n: usize, area: Rect, grid: bool) {
+        let (top, end) = self.span(n, area, grid)
+        let now = if self.by_keys and self.scroll.moving() { self.goal } else { self.scroll.at }
+        let high = f64(area.h)
+        let room = f64(Edge)
+        let goal = if top - room < now { top - room } else if end + room > now + high { end + room - high } else { now }
+        self.scroll_to(goal, area, grid)
+    }
+
+    export scroll_to(edit self, goal: f64, area: Rect, grid: bool) {
+        let goal = goal.min(self.height(area, grid) - f64(area.h)).max(0.0)
+        if self.by_keys and goal == self.goal and self.scroll.moving() or goal == self.scroll.at { return }
+        self.goal = goal
+        self.by_keys = true
+        // It goes on as fast as it is.
+        let speed = self.scroll.speed
+        self.scroll = ui.Scroll.new(self.scroll.at)
+        self.scroll.speed = speed
+        self.scroll.move_by(f32(goal - self.scroll.at))
+    }
+
+    // The wheel and the touchpad
+    export roll(edit self, area: Rect, grid: bool, active: bool) {
+        let left = (self.height(area, grid) - f64(area.h)).max(0.0) - self.scroll.at
+        // Without the mouse, only what moves already goes on.
+        let place = if active { area } else { area.moved(-100000.0, 0.0) }
+        self.scroll.at += f64(self.scroll.advance(place, f32(self.scroll.at), f32(left)))
+        if not self.scroll.moving() or active and (ui.input().wheel.y != 0.0 or ui.input().swipe.y != 0.0) { self.by_keys = false }
+    }
+}
+
+move_out(edit s: String): String {
+    let text = copy s
+    s.clear()
+    text
+}

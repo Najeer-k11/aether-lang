@@ -2,12 +2,24 @@
 
 ## 1. Install
 
-AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a C compiler, `gcc` or `clang`, and nothing else. It builds the compiler once, and later turns your programs into native ones.
+AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a C compiler, `gcc` or `clang`, and nothing else. It turns your programs into native ones.
 
 | System | Command |
 |---|---|
 | Debian, Ubuntu | `sudo apt install gcc` |
 | Arch | `sudo pacman -S gcc` |
+
+Then get AETHER:
+
+```sh
+mkdir -p ~/.local
+curl -L https://github.com/Najeer-k11/aether-lang/releases/latest/download/aether-linux-x86_64.tar.gz | tar xz -C ~/.local --strip-components=1
+~/.local/bin/aetherc            # shows what it can do
+```
+
+It is in `~/.local/bin`, which many systems have in the `PATH` already, and its library in `~/.local/lib/aether`. The terminal, the code editor and the file explorer are in `aether-apps-linux-x86_64.tar.gz`, which is unpacked the same way. They need [more libraries](#4-the-first-app-with-a-window).
+
+### From source
 
 In a copy of this repository:
 
@@ -31,7 +43,9 @@ There is also the first compiler, written in Rust: `cd compiler && cargo build -
 
 The C compiler has to be the gcc or clang of [MinGW-w64](https://www.mingw-w64.org), with its `bin` directory in your `PATH`. It was tested with gcc from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-x86_64-gcc`, then `C:\msys64\mingw64\bin`) and with clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). The clang of Visual Studio can't do it; if that one is found first, set `CC` to the other one.
 
-In a copy of this repository, in PowerShell:
+Download [`aether-windows-x86_64.zip`](https://github.com/Najeer-k11/aether-lang/releases/latest/download/aether-windows-x86_64.zip), unpack it, and add its `bin` directory to your `PATH`. `lib` has to stay next to it.
+
+Or build it in a copy of this repository, in PowerShell:
 
 ```powershell
 mkdir bin
@@ -207,7 +221,7 @@ aetherc build shop -o shop/shop
 
 prints `2 things for 7.70`.
 
-[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines, and [`apps/editor`](../apps/editor/) a code editor in about 3,000.
+[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines, [`apps/editor`](../apps/editor/) a code editor in about 3,000, and [`apps/files`](../apps/files/) a file explorer in about 3,300.
 
 ## 6. Colors in the editor
 

@@ -1,0 +1,934 @@
+// The window: where one is, and everything that can be done there.
+import core.mem
+import std.{env, ui}
+import std.ui.{Rect, Point, Color, Font, KeyPress}
+import files.{art, disk, folder, helper, motion, thumbs, viewer, words}
+import files.art.Sign
+import files.disk.{Listing, Order, Watch}
+import files.folder.{Folder, Nobody}
+import files.helper.{Helper, Program}
+import files.meter.Meter
+import files.motion.{Spring, Lights}
+import files.thumbs.Thumbs
+import files.viewer.Viewer
+
+// Why a folder is read
+type Why = Fresh | Before | After | Again
+Why can Eq, Copy, Debug
+
+// `at` and `name` are what to show there: how far to scroll, and what to select.
+type Ask { path: String, why: Why, at: f64, name: String, tried: bool = false } can Copy
+
+// A folder that a helper has read, on its way to the window
+type Arriving { ask: Ask, bytes: Vec[u8], size: usize, count: usize, watched: i32 }
+
+type Visit { path: String, at: f64, name: String } can Copy
+
+export type Command = Open | Preview | Copy | Cut | Paste | Rename | CopyPath | NewFolder | Trash | Refresh
+Command can Eq, Copy, Debug
+
+type Menu { at: Point, items: Vec[Command], opened: Spring, closing: bool }
+
+// A question with a field. Without a name, it is about a new folder.
+type Dialog { name: String, text: String, ending: String, opened: Spring, closing: bool }
+
+type Running { program: Program, good: String, bad: String }
+
+type Place { name: String, path: String, sign: Sign }
+
+export type App {
+    export now: Folder, export ready: bool
+    old: Folder, leaving: bool, turn: Spring, side: f32 // the folder that is leaving, and to which side
+    reader: Helper?, wish: Ask?, asked: Ask?, asked_at: f64, arriving: Arriving?
+    past: Vec[Visit], future: Vec[Visit]
+    watch: Watch, stale: bool, read_at: f64
+    order: Order, backwards: bool, hidden: bool
+    export grid: bool
+    export viewer: Viewer?
+    thumbs: Thumbs, lights: Lights
+    places: Vec[Place], pill: Spring, pill_shown: Spring
+    menu: Menu?, dialog: Dialog?
+    find: String, finding: bool, find_wide: Spring
+    held: (Vec[String], bool)               // copied or cut
+    running: Vec[Running]
+    said: String, said_at: f64, toast: Spring
+    bar_grip: f32, bar_held: bool, moved_at: f64
+    pressed: usize                          // the file on which the mouse went down
+    columns: usize, area: Rect
+    title: String
+    export meter: Meter
+}
+
+const SideWide: f32 = 208.0
+const Top: f32 = 56.0
+const Heads: f32 = 32.0
+
+App has {
+    export new(start: str): App {
+        let home = env.get("HOME") else "/"
+        var places = Vec[Place].new()
+        places.push(Place(String.from("Home"), String.from(home), Home))
+        for (name, sign) in [("Desktop", Sign.Screen), ("Documents", Sign.Page), ("Downloads", Sign.Down), ("Pictures", Sign.Picture), ("Music", Sign.Note), ("Videos", Sign.Film)] {
+            let path = disk.join(home, name)
+            if disk.is_folder(path) { places.push(Place(String.from(name), copy path, sign)) }
+        }
+        places.push(Place(String.from("Computer"), String.from("/"), Drive))
+        let trash: String = "{home}/.local/share/Trash/files"
+        if disk.is_folder(trash) { places.push(Place(String.from("Trash"), copy trash, Bin)) }
+        let watch = Watch.new()
+        let reader = helper.start(watch: watch.file)
+        var app = App(
+            Folder.new(start, nothing()), false, Folder.new("", nothing()), false, Spring.new(1.0), 1.0,
+            move reader, None, None, 0.0, None, Vec[Visit].new(), Vec[Visit].new(),
+            move watch, false, 0.0, ByName, false, false, false, None, Thumbs.new(), Lights.new(),
+            move places, Spring.new(-1.0), Spring.new(0.0), None, None, String.new(), false, Spring.new(0.0),
+            (Vec[String].new(), false), Vec[Running].new(), String.new(), -10.0, Spring.new(0.0),
+            0.0, false, -10.0, Nobody, 0, Rect(0, 0, 0, 0), String.new(), Meter.new()
+        )
+        app.wish = Some(Ask(String.from(start), Fresh, 0.0, String.new()))
+        app
+    }
+
+    say(edit self, text: str) {
+        self.said = String.from(text)
+        self.said_at = ui.seconds()
+        ui.animate()
+    }
+
+    // ---- Going to folders
+
+    cursor_name(self): String {
+        if self.now.at < self.now.shown.len { String.from(self.now.list.name(self.now.shown[self.now.at])) } else { String.new() }
+    }
+    visit(self): Visit = Visit(copy self.now.path, self.now.scroll.at, self.cursor_name())
+
+    // Shows a folder as soon as it is read. The old one stays until then.
+    export go(edit self, path: str, name: str) { self.wish = Some(Ask(String.from(path), Fresh, 0.0, String.from(name))) }
+
+    export go_up(edit self) {
+        if self.now.path == "/" { return }
+        let (above, name) = disk.parts(self.now.path)
+        let (above, name) = (String.from(above), String.from(name))
+        self.go(above, name)
+    }
+    export go_back(edit self) { if self.past.last() is Some(v) { self.wish = Some(Ask(copy v.path, Before, v.at, copy v.name)) } }
+    export go_ahead(edit self) { if self.future.last() is Some(v) { self.wish = Some(Ask(copy v.path, After, v.at, copy v.name)) } }
+    refresh(edit self) { if self.wish is None { self.wish = Some(Ask(copy self.now.path, Again, 0.0, String.new())) } }
+
+    // Everything between asking for a folder and showing it
+    read_folders(edit self) {
+        let now = ui.seconds()
+        if self.watch.has_changed() { self.stale = true }
+        ui.watch(self.watch.file)
+        // Many changes at once are shown together.
+        if self.stale and self.wish is None and self.asked is None and self.arriving is None {
+            if now - self.read_at > 0.25 { self.stale = false; self.refresh() } else { ui.redraw_after(0.26 - (now - self.read_at)) }
+        }
+
+        var answer: helper.Answer? = None
+        if self.reader is Some(edit r) and self.asked is Some(_) {
+            answer = r.answer()
+            if answer is None { ui.watch(r.from) }
+        }
+        if answer is Some(a) {
+            let asked = self.asked.take()
+            if move asked is Some(ask) {
+                if a.problem < 0 {
+                    // The helper is gone. Another one tries it once more.
+                    self.reader = helper.start(watch: self.watch.file)
+                    if ask.tried { self.say("{disk.parts(ask.path).1} can't be read") } else if self.wish is None {
+                        var next = copy ask
+                        next.tried = true
+                        self.wish = Some(move next)
+                    }
+                } else if a.problem > 0 {
+                    // A folder that is gone: the next one above it
+                    if ask.why == Again and a.problem == 2 { self.go_up() } else { self.say("{disk.parts(ask.path).1}: {disk.words_of(a.problem)}") }
+                } else if self.wish is None or ask.why != Again { self.arriving = Some(Arriving(move ask, Vec[u8].with_capacity(a.size), a.size, a.numbers[0], i32(a.numbers[1]) - 1)) }
+            }
+        }
+
+        // A huge folder needs several frames only to be copied.
+        var there = false
+        if self.arriving is Some(edit a) and self.reader is Some(r) {
+            let more = (a.size - a.bytes.len).min(400_000)
+            let from = a.bytes.len
+            if more > 0 { r.take(edit a.bytes, from, more) }
+            there = a.bytes.len >= a.size
+            ui.animate()
+        }
+        if there and self.arriving.take() is Some(a) { self.arrive(move a) }
+
+        if self.wish is Some(_) and self.arriving is None {
+            if self.asked is Some(_) {
+                // A slow disk: somebody who wants something else doesn't wait.
+                if now - self.asked_at < 0.4 { ui.redraw_after(0.4) } else {
+                    self.asked = None
+                    self.reader = helper.start(watch: self.watch.file)
+                }
+            }
+            if self.asked is None {
+                let wish = self.wish.take()
+                if move wish is Some(w) and self.reader is Some(edit r) {
+                    r.read_folder(w.path, self.order, self.backwards, self.hidden, if w.why == Again { None } else { Some(self.watch.number) })
+                    ui.watch(r.from)
+                    self.asked = Some(move w)
+                    self.asked_at = now
+                }
+            }
+        }
+    }
+
+    arrive(edit self, move a: Arriving) {
+        self.read_at = ui.seconds()
+        let list = Listing.new(move a.bytes, a.count)
+        if a.ask.why == Again {
+            if a.ask.path == self.now.path {
+                // The numbers of the files change, so nobody may hold one.
+                if self.viewer is None {
+                    self.now.replace(move list, self.area, self.grid)
+                    if not a.ask.name.is_empty() { self.now.choose_name(a.ask.name, self.area, self.grid) }
+                } else { self.stale = true }
+            }
+            return
+        }
+        self.watch.number = a.watched
+        let was = self.visit()
+        let first = not self.ready
+        when a.ask.why {
+            Fresh -> { if not first and a.ask.path != self.now.path { self.past.push(move was); self.future.clear() } }
+            Before -> { self.past.pop(); self.future.push(move was) }
+            After -> { self.future.pop(); self.past.push(move was) }
+            Again -> {}
+        }
+        // Inwards from the right, outwards from the left
+        self.side = if a.ask.why == Before or self.now.path.starts_with(a.ask.path.as_str()) { -1.0 } else { 1.0 }
+        var new = Folder.new(a.ask.path, move list)
+        if a.ask.at > 0.0 { new.scroll = ui.Scroll.new(a.ask.at.min((new.height(self.area, self.grid) - f64(self.area.h)).max(0.0))) }
+        if not a.ask.name.is_empty() { new.choose_name(a.ask.name, self.area, self.grid) }
+        mem.swap(edit self.now, edit new)
+        self.old = move new
+        self.leaving = not first
+        self.turn.jump(0.0)
+        self.turn.to = 1.0
+        self.ready = true
+        self.stop_finding()
+        self.pressed = Nobody
+        ui.animate()
+    }
+
+    // ---- Commands
+
+    targets(self): Vec[String] {
+        var paths = Vec[String].new()
+        for name in self.now.chosen_names() { paths.push(disk.join(self.now.path, name)) }
+        paths
+    }
+
+    start(edit self, program: str, words: [str], good: str, bad: str) {
+        if helper.run(program, words) is Some(p) { self.running.push(Running(move p, String.from(good), String.from(bad))) } else { self.say("{program} can't be started") }
+    }
+
+    export open(edit self, n: usize) {
+        if n >= self.now.shown.len { return }
+        let i = self.now.shown[n]
+        let path = disk.join(self.now.path, self.now.list.name(i))
+        if self.now.list.is_folder(i) { self.go(path, "") } else if viewer.has_picture(self.now, n) { self.view(n) } else { self.open_outside(path) }
+    }
+    open_outside(edit self, path: str) { self.start("xdg-open", [path], "", "No app can open {disk.parts(path).1}") }
+
+    export view(edit self, n: usize) {
+        if viewer.has_picture(self.now, n) { self.viewer = Some(Viewer.new(n)) } else { self.say("There is no preview for this") }
+    }
+
+    export set_grid(edit self, grid: bool) {
+        if grid == self.grid { return }
+        let area = self.area
+        self.now.change_view(area, self.grid, area, grid)
+        self.grid = grid
+    }
+
+    sort(edit self, order: Order) {
+        // The same one again turns it around.
+        self.backwards = order == self.order and not self.backwards
+        self.order = order
+        self.refresh()
+    }
+
+    run(edit self, c: Command) {
+        let paths = self.targets()
+        when c {
+            Open -> self.open(self.now.at)
+            Preview -> { if self.now.at != Nobody { self.view(self.now.at) } }
+            Copy | Cut -> {
+                if paths.is_empty() { return }
+                let text: String = if c == Copy { "{paths.len} copied" } else { "{paths.len} cut" }
+                self.say(text)
+                self.held = (move paths, c == Cut)
+            }
+            CopyPath -> {
+                var text = String.new()
+                for (n, p) in paths.enumerate() { if n > 0 { text.push('\n') }; text.push_str(p) }
+                if not text.is_empty() { ui.set_clipboard(text); self.say("The path is on the clipboard") }
+            }
+            Paste -> self.paste()
+            Rename -> { if paths.len == 1 { self.ask(disk.parts(paths[0]).1) } }
+            NewFolder -> self.ask("")
+            Trash -> {
+                if paths.is_empty() { return }
+                var words = Vec[String].from([String.from("trash"), String.from("--")])
+                let count = paths.len
+                for p in paths { words.push(copy p) }
+                self.start_all("gio", words, if count == 1 { "Moved to the trash" } else { "{count} moved to the trash" }, "That can't be moved to the trash")
+            }
+            Refresh -> self.refresh()
+        }
+    }
+
+    // A list of texts for a function that wants to look at them
+    start_all(edit self, program: str, words: [String], good: str, bad: str) {
+        if helper.run_all(program, words) is Some(p) { self.running.push(Running(move p, String.from(good), String.from(bad))) } else { self.say("{program} can't be started") }
+    }
+
+    // Nothing is ever replaced: a name that exists already gets a number.
+    paste(edit self) {
+        let (paths, cut) = copy self.held
+        if paths.is_empty() { return }
+        let here = copy self.now.path
+        var together = Vec[String].new()
+        for p in paths {
+            let (above, name) = disk.parts(p)
+            if cut and above == here { continue }
+            let inside: String = "{p}/"
+            if here == p or here.starts_with(inside.as_str()) { self.say("A folder can't be put into itself"); continue }
+            if not disk.exists(disk.join(here, name)) { together.push(copy p); continue }
+            let to = disk.join(here, disk.free_name(here, name))
+            if cut { self.start("mv", ["-n", "-T", "--", p, to], "", "{name} can't be moved") } else { self.start("cp", ["-a", "-n", "-T", "--", p, to], "", "{name} can't be copied") }
+        }
+        if not together.is_empty() {
+            var words = Vec[String].new()
+            if not cut { words.push(String.from("-a")) }
+            for w in ["-n", "-t", here.as_str(), "--"] { words.push(String.from(w)) }
+            for p in together { words.push(copy p) }
+            self.start_all(if cut { "mv" } else { "cp" }, words, if cut { "Moved" } else { "Copied" }, if cut { "Not all could be moved" } else { "Not all could be copied" })
+        }
+        if cut { self.held = (Vec[String].new(), false) }
+    }
+
+    ask(edit self, name: str) {
+        var opened = Spring.new(0.0)
+        opened.to = 1.0
+        // The ending is added after the first frame, so the cursor is before it.
+        let (start, ending) = disk.split_ending(name)
+        self.dialog = Some(Dialog(String.from(name), String.from(start), String.from(ending), opened, false))
+    }
+
+    answer(edit self, old: str, text: str) {
+        let text = text.trim()
+        if text.is_empty() or text == old { return }
+        if text.contains("/") or text == "." or text == ".." { self.say("A name can't be like that"); return }
+        let to = disk.join(self.now.path, text)
+        let result = if old.is_empty() { disk.make_folder(to) } else { disk.rename(disk.join(self.now.path, old), to) }
+        if result != 0 { self.say(if result == 17 { "There is something with this name already" } else { disk.words_of(result) }) } else { self.wish = Some(Ask(copy self.now.path, Again, 0.0, String.from(text))) }
+    }
+
+    look_after_programs(edit self) {
+        var i = 0usize
+        while i < self.running.len {
+            let Some(good) = self.running[i].program.ended() else {
+                ui.redraw_after(0.05)
+                i += 1
+                continue
+            }
+            let r = self.running.remove(i)
+            let text = if good { r.good.as_str() } else { r.bad.as_str() }
+            if not text.is_empty() { self.say(text) }
+            self.stale = true
+        }
+    }
+
+    // ---- Keys
+
+    stop_finding(edit self) {
+        self.finding = false
+        self.find.clear()
+        self.now.seek("")
+        ui.animate()
+    }
+
+    move_cursor(edit self, k: KeyPress) {
+        let count = self.now.shown.len
+        if count == 0 { return }
+        let across = if self.grid { folder.tiles(self.area) } else { 1usize }
+        let page = across * usize((self.area.h / (if self.grid { 154.0 } else { 46.0 })).floor().max(1.0))
+        let at = self.now.at
+        let to = if at >= count { if k.key == End { count - 1 } else { self.now.visible(self.area, self.grid).0.min(count - 1) } } else {
+            when k.key {
+                Up -> if at >= across { at - across } else { at }
+                Down -> if at + across < count { at + across } else if self.grid and at / across < (count - 1) / across { count - 1 } else { at }
+                Left -> at.max(1) - 1
+                Right -> (at + 1).min(count - 1)
+                Home -> 0usize
+                End -> count - 1
+                PageUp -> at.max(page) - page
+                else -> (at + page).min(count - 1)
+            }
+        }
+        self.now.select(to, false, k.shift)
+        self.now.reveal(to, self.area, self.grid)
+    }
+
+    key(edit self, k: KeyPress) {
+        if k.ctrl {
+            // In the field for searching, these belong to the text.
+            let text = self.finding and not self.find.is_empty()
+            when k.key {
+                Letter('f') -> { self.finding = true }
+                Letter('h') -> { self.hidden = not self.hidden; self.refresh(); self.say(if self.hidden { "Hidden files are shown" } else { "Hidden files are hidden" }) }
+                Letter('1') -> self.set_grid(false)
+                Letter('2') -> self.set_grid(true)
+                Letter('r') -> self.refresh()
+                Letter('n') -> self.run(NewFolder)
+                Letter('q') | Letter('w') -> ui.close()
+                Letter('a') -> { if not text { self.now.select_all() } }
+                Letter('c') -> { if not text { self.run(if k.shift { CopyPath } else { Copy }) } }
+                Letter('x') -> { if not text { self.run(Cut) } }
+                Letter('v') -> { if not text { self.run(Paste) } }
+                else -> {}
+            }
+            return
+        }
+        if k.alt {
+            when k.key { Left -> self.go_back(), Right -> self.go_ahead(), Up -> self.go_up(), Down -> self.open(self.now.at), else -> {} }
+            return
+        }
+        when k.key {
+            Up | Down | PageUp | PageDown -> self.move_cursor(k)
+            Left | Right -> { if not self.finding { if self.grid { self.move_cursor(k) } else if k.key == Left { self.go_up() } else { self.open_folder() } } }
+            Home | End -> { if not self.finding { self.move_cursor(k) } }
+            Enter -> self.open(self.now.at)
+            Escape -> { if self.finding { self.stop_finding() } else { self.now.select_none() } }
+            F(2) -> self.run(Rename)
+            F(5) -> self.refresh()
+            F(12) -> { self.meter.shown = not self.meter.shown }
+            Backspace -> { if not self.finding { self.go_up() } }
+            Delete -> { if not self.finding { self.run(Trash) } }
+            Space -> { if not self.finding { self.run(Preview) } }
+            else -> {}
+        }
+    }
+    open_folder(edit self) { if self.now.at < self.now.shown.len and self.now.list.is_folder(self.now.shown[self.now.at]) { self.open(self.now.at) } }
+
+    // ---- Drawing
+
+    // A round button with a sign
+    button(edit self, number: u64, what: Sign, c: Point, on: bool, active: bool): bool {
+        let place = Rect(c.x - 17.0, c.y - 17.0, 34.0, 34.0)
+        let over = active and on and ui.hovered(place)
+        let light = self.lights.of(number, over)
+        if light > 0.0 { ui.circle(c, 17.0, ui.White.alpha(0.08 * light)) }
+        art.sign(what, c, art.Quiet.mix(art.Ink, light).alpha(if on { 1.0 } else { 0.3 }))
+        over and ui.input().pressed
+    }
+
+    // One file. `alpha` is for the whole folder.
+    draw_item(edit self, old: bool, n: usize, area: Rect, alpha: f32, active: bool) {
+        let f = if old { self.old } else { self.now }
+        let (l, seen) = f.look(n, area, self.grid)
+        if l.box.y > area.y + area.h or l.box.y + l.box.h < area.y { return }
+        let alpha = alpha * seen
+        let i = f.shown[n]
+        let is_folder = f.list.is_folder(i)
+        let over = active and ui.hovered(l.box)
+        let chosen = f.chosen.contains(i)
+        let number = u64(n) * 4 + 1000
+        let light = if old { 0.0 } else { self.lights.of(number, over) }
+        let mark = if old { if chosen { 1.0f32 } else { 0.0f32 } } else { self.lights.of(u64(i) * 4 + 1001, chosen) }
+        let push = if old { 0.0 } else { self.lights.of(number + 2, over and ui.input().held and self.pressed == n) }
+        if light > 0.0 { ui.fill(l.box, ui.White.alpha(0.05 * light * alpha), radius: 10.0) }
+        if mark > 0.0 { ui.fill(l.box, art.Chosen.alpha(mark * alpha), radius: 10.0) }
+
+        // The picture is somewhere else while the viewer has it.
+        let hidden = if self.viewer is Some(v) { v.now() == n and not old } else { false }
+        let name = f.list.name(i)
+        let ending = disk.split_ending(f.list.low(i)).1
+        let art_place = l.art.inset(push * l.art.w * 0.035)
+        var fresh: f32 = 0.0
+        var drawn = false
+        if hidden { fresh = 1.0 } else if not is_folder and thumbs.is_picture(ending) {
+            if self.thumbs.small(disk.join(f.path, name), f.list.time(i)) is Some(t) and t.image is Some(image) {
+                fresh = f32((ui.seconds() - t.born) / 0.2).max(0.0).min(1.0)
+                if fresh < 1.0 { ui.animate() }
+                var shape = l
+                shape.art = art_place
+                thumbs.draw(image, viewer.place_of(shape, t.width, t.height), alpha * fresh, 6.0)
+                drawn = true
+            }
+        }
+        if fresh < 1.0 {
+            let a = alpha * (1.0 - fresh)
+            if is_folder { art.folder(art_place.inset(l.grid * 8.0), a) } else { art.document(art_place.inset(l.grid * 8.0), ending, a, l.grid > 0.5) }
+        }
+
+        // Its name, and in a list also its size and time
+        let room = if self.grid { l.box.w - 14.0 } else { (area.w - 20.0 - 58.0 - 290.0).max(60.0) }
+        let (text, _) = words.fit(name, folder.NameFont, room)
+        // On the way between list and tiles, names cross the pictures of others.
+        let calm = ((l.grid * 2.0 - 1.0).abs() * 1.6 - 0.6).max(0.0)
+        words.at_middle(text, l.name.x, l.name.y, art.Ink.alpha(alpha * calm), folder.NameFont)
+        if l.grid < 0.35 and area.w > 440.0 {
+            let quiet = art.Quiet.mix(art.Ink, mark * 0.5).alpha(alpha * (1.0 - l.grid / 0.35))
+            let (right, middle) = (area.x + area.w - 24.0, l.box.y + l.box.h / 2.0)
+            let small = Font(size: 13.0)
+            if not is_folder {
+                let size = disk.size_text(f.list.size(i))
+                words.at_middle(size, right - 180.0 - ui.measure(size, small).x, middle, quiet, small)
+            }
+            words.at_middle(disk.time_text(f.list.time(i)), right - 152.0, middle, quiet, small)
+        }
+    }
+
+    draw_folder(edit self, active: bool) {
+        let area = self.area
+        let t = self.turn.step(14.0)
+        if self.leaving and self.turn.is_still() {
+            self.leaving = false
+            self.old = Folder.new("", nothing())
+        }
+        ui.clip(area) {
+            // The old folder goes first, so that names don't stand over each other.
+            let leaves = (1.0 - t * 2.4).max(0.0)
+            if self.leaving and leaves > 0.0 {
+                let place = area.moved(-self.side * t * 90.0, 0.0)
+                let (first, end) = self.old.visible(area, self.grid)
+                for n in first..<end { self.draw_item(true, n, place, leaves, false) }
+            }
+            let comes = ((t - 0.12) / 0.6).max(0.0).min(1.0)
+            let place = area.moved(self.side * (1.0 - t) * 90.0, 0.0)
+            let (first, end) = self.now.visible(area, self.grid)
+            for n in first..<end { self.draw_item(false, n, place, comes, active) }
+            if self.now.shown.is_empty() and self.ready and not self.now.searching {
+                ui.draw_label(if self.find.is_empty() { "This folder is empty" } else { "Nothing has a name like that" }, Rect(place.x, place.y, place.w, place.h * 0.8), art.Quiet.alpha(comes), Font(size: 15.0))
+            }
+        }
+        self.draw_bar(active)
+    }
+
+    // The bar on the right appears when it is needed.
+    draw_bar(edit self, active: bool) {
+        let area = self.area
+        let whole = self.now.height(area, self.grid)
+        let most = whole - f64(area.h)
+        if most <= 1.0 { return }
+        let high = (area.h * f32(f64(area.h) / whole)).max(36.0)
+        let room = area.h - high - 8.0
+        let y = area.y + 4.0 + room * f32((self.now.scroll.at / most).max(0.0).min(1.0))
+        let (i, m) = (ui.input(), ui.mouse())
+        let near = active and ui.hovered(Rect(area.x + area.w - 14.0, area.y, 14.0, area.h))
+        if near and i.pressed {
+            self.bar_held = true
+            self.bar_grip = if m.y >= y and m.y < y + high { m.y - y } else { high / 2.0 }
+        }
+        if not i.held { self.bar_held = false }
+        if self.bar_held {
+            let to = f64(((m.y - self.bar_grip - area.y - 4.0) / room.max(1.0)).max(0.0).min(1.0)) * most
+            if to != self.now.scroll.at { self.now.scroll = ui.Scroll.new(to) }
+        }
+        let now = ui.seconds()
+        if self.now.scroll.moving() or self.bar_held or near { self.moved_at = now }
+        if now - self.moved_at < 0.9 { ui.redraw_after(0.95) }
+        let light = self.lights.of(20, now - self.moved_at < 0.9)
+        let wide = 4.0 + 4.0 * self.lights.of(21, near or self.bar_held)
+        ui.fill(Rect(area.x + area.w - wide - 3.0, y, wide, high), art.Quiet.alpha(0.7 * light), radius: wide / 2.0)
+    }
+
+    // The mouse on the files
+    use_mouse(edit self) {
+        let (i, m) = (ui.input(), ui.mouse())
+        if not i.held and not i.released { self.pressed = Nobody }
+        if not ui.hovered(self.area) or self.bar_held or m.x > self.area.x + self.area.w - 14.0 { return }
+        let under = self.now.under(m, self.area, self.grid)
+        if i.pressed {
+            if under is Some(n) {
+                self.pressed = n
+                if i.clicks == 2 and not i.ctrl and not i.shift { self.open(n); return }
+                // Several that are selected stay so until the button is up again.
+                if i.ctrl or i.shift or not self.now.chosen.contains(self.now.shown[n]) { self.now.select(n, i.ctrl, i.shift) }
+            } else if not i.ctrl { self.now.select_none() }
+        }
+        if i.released and under is Some(n) and n == self.pressed and not i.ctrl and not i.shift and self.now.chosen.len > 1 { self.now.select(n, false, false) }
+        if i.middle_pressed and under is Some(n) { self.open(n) }
+        if i.right_pressed {
+            if under is Some(n) { if not self.now.chosen.contains(self.now.shown[n]) { self.now.select(n, false, false) } } else { self.now.select_none() }
+            let one = self.now.chosen.len == 1
+            var items = Vec[Command].new()
+            if self.now.chosen.len > 0 {
+                if one { items.push(Open) }
+                if under is Some(n) and viewer.has_picture(self.now, n) { items.push(Preview) }
+                items.push(Copy)
+                items.push(Cut)
+                if one { items.push(Rename) }
+                items.push(CopyPath)
+                items.push(Trash)
+            } else {
+                items.push(NewFolder)
+                if not self.held.0.is_empty() { items.push(Paste) }
+                items.push(Refresh)
+            }
+            let high = f32(items.len) * 34.0 + 12.0
+            var opened = Spring.new(0.0)
+            opened.to = 1.0
+            self.menu = Some(Menu(Point(m.x.min(ui.size().x - 226.0), m.y.min(ui.size().y - high - 8.0)), move items, opened, false))
+            ui.animate()
+        }
+    }
+
+    draw_side(edit self, active: bool) {
+        let area = Rect(0.0, 0.0, SideWide, ui.size().y)
+        ui.fill(area, art.Side)
+        ui.draw_text("Files", Point(20.0, 17.0), art.Ink, Font(size: 17.0, weight: 700))
+        // The longest place that contains this folder
+        var here = Nobody
+        for (n, p) in self.places.enumerate() {
+            let inside: String = if p.path == "/" { copy p.path } else { "{p.path}/" }
+            if self.now.path == p.path or self.now.path.starts_with(inside.as_str()) { if here == Nobody or p.path.len > self.places[here].path.len { here = n } }
+        }
+        if here != Nobody {
+            if self.pill.at < 0.0 { self.pill.jump(f32(here)) }
+            self.pill.to = f32(here)
+        }
+        let pill = self.pill.step(17.0)
+        ui.fill(Rect(8.0, ui.whole_pixels(Top + pill * 40.0), SideWide - 16.0, 38.0), art.Chosen, radius: 10.0)
+        var target = Nobody
+        for n in 0..<self.places.len {
+            let place = Rect(8.0, Top + f32(n) * 40.0, SideWide - 16.0, 38.0)
+            let over = active and ui.hovered(place)
+            let light = self.lights.of(u64(100 + n), over)
+            if light > 0.0 and n != here { ui.fill(place, ui.White.alpha(0.05 * light), radius: 10.0) }
+            let near = (1.0 - (pill - f32(n)).abs()).max(0.0)
+            art.sign(self.places[n].sign, Point(place.x + 21.0, place.y + 19.0), art.Accent.mix(art.Ink, near))
+            words.at_middle(self.places[n].name, place.x + 42.0, place.y + 19.0, art.Ink.alpha(0.8 + 0.2 * near), Font(size: 14.0, weight: 500))
+            if over and ui.input().pressed { target = n }
+        }
+        if target != Nobody {
+            let path = copy self.places[target].path
+            if path != self.now.path { self.go(path, "") }
+        }
+    }
+
+    draw_top(edit self, active: bool) {
+        let whole = ui.size()
+        let middle = Top / 2.0
+        let left = SideWide
+        ui.fill(Rect(left, 0.0, whole.x - left, Top + Heads), art.Paper)
+        if self.button(1, Back, Point(left + 26.0, middle), not self.past.is_empty(), active) { self.go_back() }
+        if self.button(2, Ahead, Point(left + 62.0, middle), not self.future.is_empty(), active) { self.go_ahead() }
+        if self.button(3, Up, Point(left + 98.0, middle), self.now.path != "/", active) { self.go_up() }
+
+        // On the right: the view, and the field for searching, which opens
+        let right = whole.x - 26.0
+        if self.button(4, if self.grid { Lines } else { Tiles }, Point(right, middle), true, active) { self.set_grid(not self.grid) }
+        self.find_wide.to = if self.finding { 1.0 } else { 0.0 }
+        let open = self.find_wide.step(18.0)
+        let wide = 34.0 + (240.0 - 34.0) * open
+        let box = Rect(right - 24.0 - wide, middle - 17.0, wide, 34.0)
+        if open > 0.0 { ui.fill(box, art.Raised.alpha(open), radius: 17.0) }
+        if self.button(5, Search, Point(box.x + 17.0, middle), true, active) { if self.finding { self.stop_finding() } else { self.finding = true } }
+
+        // The way to this folder. If there is no room, its start is left out.
+        var names = Vec[(String, usize)].new()
+        for (n, b) in self.now.path.bytes().enumerate() {
+            if b != b'/' or n == 0 { continue }
+            let from = if names.is_empty() { 0usize } else { names[names.len - 1].1 }
+            names.push((String.from(self.now.path[from + 1..<n]), n))
+        }
+        if self.now.path.len > 1 {
+            let from = if names.is_empty() { 0usize } else { names[names.len - 1].1 }
+            names.push((String.from(self.now.path[from + 1..<self.now.path.len]), self.now.path.len))
+        } else { names.push((String.from("Computer"), 1)) }
+        let start = left + 126.0
+        let room = (box.x - 16.0 - start).max(0.0)
+        let font = Font(size: 15.0, weight: 600)
+        var widths = Vec[f32].new()
+        var all: f32 = 0.0
+        for (name, _) in names {
+            let w = words.fit(name, font, 220.0).1
+            widths.push(w)
+            all += w + 24.0
+        }
+        var first = 0usize
+        while first + 1 < names.len and all > room {
+            all -= widths[first] + 24.0
+            first += 1
+        }
+        var x = start
+        var target = 0usize
+        ui.clip(Rect(start - 8.0, 0.0, room + 8.0, Top)) {
+            for n in first..<names.len {
+                let last = n + 1 == names.len
+                let place = Rect(x - 7.0, middle - 14.0, widths[n] + 14.0, 28.0)
+                let over = active and not last and ui.hovered(place)
+                let light = self.lights.of(u64(200 + n), over)
+                if light > 0.0 { ui.fill(place, ui.White.alpha(0.07 * light), radius: 8.0) }
+                words.at_middle(words.fit(names[n].0, font, 220.0).0, x, middle, if last { art.Ink } else { art.Quiet.mix(art.Ink, light) }, font)
+                if over and ui.input().pressed { target = names[n].1 }
+                x += widths[n]
+                if not last {
+                    ui.line(Point(x + 10.0, middle - 3.5), Point(x + 13.5, middle), art.Quiet.alpha(0.7), width: 1.4)
+                    ui.line(Point(x + 13.5, middle), Point(x + 10.0, middle + 3.5), art.Quiet.alpha(0.7), width: 1.4)
+                }
+                x += 24.0
+            }
+        }
+        if target > 0 { let path = String.from(self.now.path[0..<target]); self.go(path, "") }
+
+        // The field itself. It is drawn over everything, so it has to go when
+        // something else is in front.
+        if self.finding {
+            let place = Rect(box.x + 34.0, box.y, box.w - 44.0, box.h)
+            if active and open <= 0.6 {
+                // Until it is wide enough, what is typed is taken here, so that
+                // nobody has to wait for it.
+                ui.type_at(Rect(place.x, place.y + 7.0, 1.0, 20.0))
+                if not ui.input().typed.is_empty() {
+                    self.find.push_str(ui.input().typed)
+                    self.now.seek(self.find)
+                }
+                ui.clip(box) { words.at_middle(self.find, place.x, middle, art.Ink, Font(size: 14.0)) }
+            } else if active {
+                var text = copy self.find
+                at(place) { ui.field(edit text, hint: "Search here", focused: true, color: ui.Clear, ink: art.Ink, pad_x: 0.0, pad_y: 7.0, font: Font(size: 14.0)) }
+                if text != self.find {
+                    self.find = move text
+                    self.now.seek(self.find)
+                }
+            } else { words.at_middle(self.find, place.x, middle, art.Ink, Font(size: 14.0)) }
+        }
+
+        // What the files are sorted by
+        let y = Top + Heads / 2.0 - 2.0
+        let edge = whole.x - 24.0
+        let small = Font(size: 12.5, weight: 600)
+        let columns = [("Name", Order.ByName, left + 20.0), ("Size", Order.BySize, edge - 180.0 - 28.0), ("Changed", Order.ByTime, edge - 152.0)]
+        var chosen: Order? = None
+        for (n, c) in columns.enumerate() {
+            if n > 0 and whole.x - left <= 440.0 { continue }
+            let size = ui.measure(c.0, small)
+            let place = Rect(c.2 - 8.0, y - 12.0, size.x + 28.0, 24.0)
+            let over = active and ui.hovered(place)
+            let light = self.lights.of(u64(300 + n), over)
+            let on = self.lights.of(u64(310 + n), self.order == c.1)
+            if light > 0.0 { ui.fill(place, ui.White.alpha(0.06 * light), radius: 7.0) }
+            words.at_middle(c.0, c.2, y, art.Quiet.mix(art.Accent, on), small)
+            if on > 0.0 {
+                let p = Point(c.2 + size.x + 10.0, y)
+                let turned = self.lights.of(u64(320 + n), self.backwards)
+                let tip = 2.0 - 4.0 * turned
+                ui.line(Point(p.x - 3.5, p.y - tip), Point(p.x, p.y + tip), art.Accent.alpha(on), width: 1.5)
+                ui.line(Point(p.x, p.y + tip), Point(p.x + 3.5, p.y - tip), art.Accent.alpha(on), width: 1.5)
+            }
+            if over and ui.input().pressed { chosen = Some(c.1) }
+        }
+        if chosen is Some(o) { self.sort(o) }
+        let count = self.now.shown.len
+        let picked = self.now.chosen.len
+        let text: String = if picked > 1 { "{picked} of {grouped(count)} selected" } else if count == 1 { String.from("1 item") } else { "{grouped(count)} items" }
+        if self.ready and whole.x - left > 560.0 { words.at_middle(text, left + 100.0, y, art.Quiet.alpha(0.8), Font(size: 12.5)) }
+    }
+
+    draw_menu(edit self) {
+        var command: Command? = None
+        var gone = false
+        if self.menu is Some(edit m) {
+            let t = m.opened.step(if m.closing { 30.0 } else { 24.0 })
+            gone = m.closing and t < 0.02
+            let whole = Rect(m.at.x, m.at.y, 218.0, f32(m.items.len) * 34.0 + 12.0)
+            let box = Rect(whole.x, whole.y, whole.w * (0.85 + 0.15 * t), whole.h * (0.5 + 0.5 * t))
+            ui.shadow(box.moved(0.0, 4.0), ui.Black.alpha(0.45 * t), blur: 18.0, radius: 12.0)
+            ui.fill(box, art.Raised.alpha(t), radius: 12.0)
+            var picked = false
+            ui.clip(box) {
+                for (n, c) in m.items.enumerate() {
+                    let place = Rect(whole.x + 6.0, whole.y + 6.0 + f32(n) * 34.0, whole.w - 12.0, 34.0)
+                    let over = not m.closing and ui.hovered(place)
+                    let light = self.lights.of(u64(400 + n), over)
+                    if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light * t), radius: 8.0) }
+                    let (name, key) = named(c)
+                    let ink = if c == Trash { art.Alarm } else { art.Ink }
+                    words.at_middle(name, place.x + 12.0, place.y + 17.0, ink.alpha(t), Font(size: 14.0))
+                    let small = Font(size: 12.0)
+                    words.at_middle(key, place.x + place.w - 12.0 - ui.measure(key, small).x, place.y + 17.0, art.Quiet.alpha(t), small)
+                    if over and ui.input().released { command = Some(c); picked = true }
+                }
+            }
+            let i = ui.input()
+            if picked or i.pressed and not ui.hovered(box) or ui.key_pressed(Escape) or i.wheel.y != 0.0 {
+                m.closing = true
+                m.opened.to = 0.0
+                ui.animate()
+            }
+        }
+        if gone { self.menu = None }
+        if command is Some(c) { self.run(c) }
+    }
+
+    draw_dialog(edit self) {
+        var answer: (String, String)? = None
+        var gone = false
+        if self.dialog is Some(edit d) {
+            let t = d.opened.step(if d.closing { 28.0 } else { 20.0 })
+            gone = d.closing and t < 0.02
+            let whole = ui.size()
+            ui.fill(Rect(0.0, 0.0, whole.x, whole.y), ui.Black.alpha(0.45 * t))
+            let box = Rect(ui.whole_pixels((whole.x - 380.0) / 2.0), ui.whole_pixels(whole.y * 0.3 + (1.0 - t) * 26.0), 380.0, 158.0)
+            ui.shadow(box.moved(0.0, 6.0), ui.Black.alpha(0.5 * t), blur: 30.0, radius: 16.0)
+            ui.fill(box, art.Raised.alpha(t), radius: 16.0)
+            ui.draw_text(if d.name.is_empty() { "New folder" } else { "Rename" }, Point(box.x + 22.0, box.y + 18.0), art.Ink.alpha(t), Font(size: 16.0, weight: 700))
+            var done = ui.key_pressed(Escape)
+            let field = Rect(box.x + 20.0, box.y + 52.0, box.w - 40.0, 38.0)
+            ui.fill(field, art.Paper.alpha(t), radius: 9.0)
+            if not d.closing {
+                var entered = false
+                at(field) { entered = ui.field(edit d.text, hint: "Name", name: "name", focused: true, color: ui.Clear, ink: art.Ink.alpha(t), pad_y: 9.0, font: Font(size: 14.5)) }
+                d.text.push_str(d.ending)
+                d.ending.clear()
+                if entered { answer = Some((copy d.name, copy d.text)); done = true }
+            } else { words.at_middle(d.text, field.x + 12.0, field.y + 19.0, art.Ink.alpha(t), Font(size: 14.5)) }
+            var x = box.x + box.w - 20.0
+            for (n, name) in ["OK", "Cancel"].enumerate() {
+                let font = Font(size: 14.0, weight: 600)
+                let w = ui.measure(name, font).x + 32.0
+                x -= w
+                let place = Rect(x, box.y + 106.0, w, 34.0)
+                let over = not d.closing and ui.hovered(place)
+                let light = self.lights.of(u64(500 + n), over)
+                if n == 0 { ui.fill(place, art.Chosen.mix(art.Accent, 0.25 + 0.2 * light).alpha(t), radius: 9.0) } else if light > 0.0 { ui.fill(place, ui.White.alpha(0.07 * light * t), radius: 9.0) }
+                ui.draw_label(name, place, art.Ink.alpha(t), font)
+                if over and ui.input().pressed {
+                    if n == 0 { answer = Some((copy d.name, copy d.text)) }
+                    done = true
+                }
+                x -= 8.0
+            }
+            if done and not d.closing {
+                d.closing = true
+                d.opened.to = 0.0
+                ui.animate()
+            }
+        }
+        if gone { self.dialog = None }
+        if answer is Some((old, new)) { self.answer(old, new) }
+    }
+
+    draw_toast(edit self) {
+        let left = 2.6 - (ui.seconds() - self.said_at)
+        self.toast.to = if left > 0.0 { 1.0 } else { 0.0 }
+        if left > 0.0 { ui.redraw_after(left + 0.01) }
+        let t = self.toast.step(17.0)
+        if t < 0.01 { return }
+        let font = Font(size: 14.0, weight: 500)
+        let (text, wide) = words.fit(self.said, font, ui.size().x - 100.0)
+        let box = Rect(ui.whole_pixels((ui.size().x + SideWide - wide - 40.0) / 2.0), ui.whole_pixels(ui.size().y - 62.0 * t), wide + 40.0, 40.0)
+        ui.shadow(box.moved(0.0, 3.0), ui.Black.alpha(0.4 * t), blur: 16.0, radius: 20.0)
+        ui.fill(box, art.Raised.mix(ui.White, 0.06).alpha(t), radius: 20.0)
+        words.at_middle(text, box.x + 20.0, box.y + 20.0, art.Ink.alpha(t), font)
+    }
+
+    export frame(edit self) {
+        ui.background(art.Paper)
+        self.lights.start_frame()
+        let whole = ui.size()
+        let area = Rect(SideWide, Top + Heads, (whole.x - SideWide).max(1.0), (whole.y - Top - Heads).max(1.0))
+        // When another number of files fits next to each other, they glide.
+        if self.grid and self.ready and self.columns != 0 and folder.tiles(area) != self.columns {
+            let old = self.area
+            self.now.change_view(old, true, area, true)
+        }
+        self.columns = folder.tiles(area)
+        self.area = area
+
+        let i = ui.input()
+        let busy = self.viewer.is_some() or self.dialog.is_some() or self.menu.is_some()
+        if not busy {
+            if i.key is Some(k) { self.key(k) }
+            // Typing starts to search.
+            if not self.finding {
+                ui.type_at(Rect(whole.x - 260.0, Top / 2.0, 1.0, 20.0))
+                if not i.typed.is_empty() and not i.ctrl and not i.alt and i.typed != " " { self.finding = true }
+            }
+        }
+        self.read_folders()
+        self.look_after_programs()
+        self.now.search(area, self.grid, 0.0012)
+        self.now.step()
+
+        // What is in front gets the mouse and the keys.
+        let active = self.viewer.is_none() and self.dialog.is_none() and self.menu.is_none()
+        if active { self.use_mouse() }
+        self.now.roll(area, self.grid, active and not i.ctrl)
+        self.draw_folder(active)
+        self.draw_top(active)
+        self.draw_side(active)
+        self.draw_menu()
+
+        var outside = false
+        var gone = false
+        if self.viewer is Some(edit v) {
+            outside = v.frame(self.now, edit self.thumbs, edit self.lights, area, self.grid)
+            gone = v.is_gone()
+            // The folder follows, so that the picture has a place to go back to.
+            let n = v.now()
+            if not v.closing and n != self.now.at {
+                self.now.select(n, false, false)
+                self.now.reveal(n, area, self.grid)
+            }
+        }
+        if gone { self.viewer = None; ui.animate() }
+        if outside { let path = disk.join(self.now.path, self.cursor_name()); self.open_outside(path) }
+        self.draw_dialog()
+        self.draw_toast()
+        self.thumbs.look_after()
+
+        let title: String = "{if self.now.path == "/" { "Computer" } else { disk.parts(self.now.path).1 }} – AETHER Files"
+        if title != self.title {
+            ui.set_title(title)
+            self.title = move title
+        }
+    }
+}
+
+// Puts what `body` adds at a fixed place, over everything that is drawn directly.
+at(place: Rect, body: () -> ()) {
+    ui.column(width: Fill, height: Fill) {
+        ui.column(height: Exact(place.y)) { }
+        ui.row {
+            ui.column(width: Exact(place.x)) { }
+            ui.column(width: Exact(place.w)) { body() }
+        }
+    }
+}
+
+grouped(n: usize): String {
+    let text: String = "{n}"
+    var made = String.new()
+    for (i, c) in text.char_indices() {
+        if i > 0 and (text.len - i) % 3 == 0 { made.push(',') }
+        made.push(c)
+    }
+    made
+}
+
+named(c: Command): (str, str) = when c {
+    Open -> ("Open", "Enter")
+    Preview -> ("Preview", "Space")
+    Copy -> ("Copy", "Ctrl+C")
+    Cut -> ("Cut", "Ctrl+X")
+    Paste -> ("Paste", "Ctrl+V")
+    Rename -> ("Rename", "F2")
+    CopyPath -> ("Copy path", "Ctrl+Shift+C")
+    NewFolder -> ("New folder", "Ctrl+N")
+    Trash -> ("Move to trash", "Delete")
+    Refresh -> ("Read again", "F5")
+}
+
+nothing(): Listing = Listing.new(Vec[u8].new(), 0)

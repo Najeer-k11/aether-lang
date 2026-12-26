@@ -1,0 +1,34 @@
+// A file explorer.
+//
+//     files
+//     files folder
+//     files --measure folder
+//
+// The README lists the keys.
+import std.{env, ui}
+import files.{disk, helper}
+import files.app.App
+import files.tour.Tour
+
+main() ! ui.WindowError {
+    var (start, measure) = (String.new(), false)
+    for a in env.args().skip(1) {
+        // The other process of this program; see helper.ae
+        if a == "--helper" { helper.serve(); return }
+        if a == "--measure" { measure = true } else { start = String.from(a) }
+    }
+    if start.is_empty() { start = String.from(env.get("HOME") else "/") }
+    start = disk.whole_name(start)
+    helper.ignore_broken_pipes()
+    disk.set_env("SDL_APP_ID", "aether-files")
+    var app = App.new(start)
+    var tour = Tour.new()
+    try ui.window("AETHER Files", 1120, 720) {
+        app.meter.begin()
+        if measure { tour.act(edit app) }
+        app.frame()
+        app.meter.draw()
+        let times = app.meter.end()
+        if measure { tour.note(times) }
+    }
+}
