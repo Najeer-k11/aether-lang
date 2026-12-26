@@ -1,0 +1,52 @@
+// Measures how smooth the window really is: the time from each frame to the
+// next one, and how much of it the app needed.
+import std.ui
+import std.ui.{Rect, Point, Font, gpu}
+import files.art
+
+const Kept: usize = 180
+
+export type Meter {
+    frames: Vec[(f32, f32)], next: usize // from one to the next, and what the app needed, in milliseconds
+    last: f64, start: f64
+    export shown: bool
+}
+
+Meter has {
+    export new(): Meter = Meter(Vec[(f32, f32)].new(), 0, 0.0, 0.0, false)
+
+    export begin(edit self) { self.start = gpu.seconds() }
+
+    // Returns the times of this frame. After a pause, there is no frame before.
+    export end(edit self): (f32, f32)? {
+        let now = gpu.seconds()
+        let (passed, used) = (f32((self.start - self.last) * 1000.0), f32((now - self.start) * 1000.0))
+        self.last = self.start
+        if passed > 150.0 { return None }
+        if self.frames.len < Kept { self.frames.push((passed, used)) } else { self.frames[self.next] = (passed, used) }
+        self.next = (self.next + 1) % Kept
+        Some((passed, used))
+    }
+
+    export draw(self) {
+        if not self.shown or self.frames.is_empty() { return }
+        let box = Rect(ui.size().x - 224.0, ui.size().y - 124.0, 208.0, 92.0)
+        ui.shadow(box, ui.Black.alpha(0.4), blur: 14.0, radius: 10.0)
+        ui.fill(box, art.Raised.alpha(0.96), radius: 10.0)
+        var (sum, most, work) = (0.0f32, 0.0f32, 0.0f32)
+        for f in self.frames {
+            sum += f.0
+            most = most.max(f.0)
+            work += f.1
+        }
+        let n = f32(self.frames.len)
+        let small = Font(size: 11.5)
+        ui.draw_text("{1000.0 / (sum / n).max(0.1):.0} frames/s", Point(box.x + 12.0, box.y + 8.0), art.Ink, Font(size: 13.0, weight: 600))
+        ui.draw_text("longest {most:.1} ms, work {work / n:.2} ms", Point(box.x + 12.0, box.y + 26.0), art.Quiet, small)
+        for i in 0..<self.frames.len {
+            let f = self.frames[(self.next + i) % self.frames.len]
+            let high = (f.0 * 1.6).min(36.0).max(1.0)
+            ui.fill(Rect(box.x + 12.0 + f32(i), box.y + box.h - 8.0 - high, 1.0, high), if f.0 > sum / n * 1.6 { art.Alarm } else { art.Accent.alpha(0.6) })
+        }
+    }
+}

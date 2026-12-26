@@ -1,0 +1,22 @@
+// What the file explorer does with names; see tests/files.rs
+import files.disk
+
+main() {
+    // The app compares small letters.
+    var names = Vec[str].from(["chapter 10", "chapter 2", "chapter 1", "b", "a", "file 007", "file 7", "file 8", "a.txt", "నమస్కారం"])
+    names.sort_by((a, b) => disk.compare(a, b))
+    for n in names { print(n) }
+    print("")
+    for n in ["a.txt", "backup.tar.gz", ".profile", "no ending", "point."] {
+        let (start, ending) = disk.split_ending(n)
+        print("{n}: '{start}' '{ending}'")
+    }
+    print("")
+    for p in ["/home/me/a.txt", "/home", "/"] {
+        let (above, name) = disk.parts(p)
+        print("{p}: '{above}' '{name}'")
+    }
+    print("{disk.join("/", "a")} {disk.join("/home", "a")}")
+    print("")
+    for s in [0u64, 999, 1000, 48213, 999_499, 999_600, 88_123_456, 5_000_000_000] { print(disk.size_text(s)) }
+}

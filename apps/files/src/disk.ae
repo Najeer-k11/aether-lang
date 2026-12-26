@@ -1,0 +1,272 @@
+// What the system knows about files, and what it can do with them. Reading a
+// folder happens in a second process, because a disk may take its time.
+import core.ptr
+
+@repr(C)
+type Facts {
+    device: u64, number: u64, links: u64, mode: u32, user: u32, group: u32, unused: u32, kind: u64
+    size: i64, block: i64, blocks: i64, read: [i64; 2], changed: [i64; 2], moved: [i64; 2], more: [i64; 3]
+}
+
+extern "c" {
+    open_folder(name: str): *var u8 = "opendir"
+    next_entry(folder: *var u8): *u8 = "readdir"
+    close_folder(folder: *var u8): i32 = "closedir"
+    ask(name: str, edit facts: Facts): i32 = "stat"
+    ask_link(name: str, edit facts: Facts): i32 = "lstat"
+    real_name(name: str, edit to: [u8]): *var u8 = "realpath"
+    new_folder(name: str, mode: u32): i32 = "mkdir"
+    move_name(from_folder: i32, from: str, to_folder: i32, to: str, how: u32): i32 = "renameat2"
+    problem_place(): *i32 = "__errno_location"
+    problem_text(number: i32): *u8 = "strerror"
+    local_time(edit seconds: i64, edit parts: [i32]): *u8 = "localtime_r"
+    start_watching(how: i32): i32 = "inotify_init1"
+    watch_name(file: i32, name: str, what: u32): i32 = "inotify_add_watch"
+    stop_watching(file: i32, number: i32): i32 = "inotify_rm_watch"
+    read_bytes(file: i32, edit to: [u8], size: usize): i64 = "read"
+    set_variable(name: str, value: str, again: i32): i32 = "setenv"
+}
+
+const Here: i32 = -100
+
+problem(): i32 { trust "every task has its own number there" { problem_place().read() } }
+
+// What went wrong, in words
+export words_of(number: i32): String { trust "the text is copied at once" { ptr.text(problem_text(number)) } }
+
+export set_env(name: str, value: str) { trust "there are no other threads yet" { set_variable(name, value, 1) } }
+
+facts(name: str): Facts? {
+    var f = Facts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [0; 2], [0; 2], [0; 2], [0; 3])
+    trust "it has the size that the system writes" {
+        // A link to nothing is still there.
+        if ask(name, edit f) != 0 and ask_link(name, edit f) != 0 { return None }
+    }
+    Some(f)
+}
+
+export exists(name: str): bool = facts(name).is_some()
+export is_folder(name: str): bool = if facts(name) is Some(f) { f.mode & 0o170000 == 0o040000 } else { false }
+
+// The whole name of a file, without links, . and .. in it
+export whole_name(name: str): String {
+    var buffer = Vec[u8].filled(0, len: 4097)
+    trust "the longest name has 4096 bytes" { if real_name(name, edit buffer).is_null() { return String.from(name) } }
+    var n = 0usize
+    while buffer[n] != 0 { n += 1 }
+    String.from_utf8_lossy(buffer[0..<n])
+}
+
+// ---- Names
+
+// The folder of a file, and its name in there
+export parts(path: str): (str, str) {
+    let b = path.bytes()
+    var i = b.len
+    while i > 0 and b[i - 1] != b'/' { i -= 1 }
+    (path[0..<(if i > 1 { i - 1 } else { i })], path[i..<path.len])
+}
+
+export join(folder: str, name: str): String = if folder.ends_with("/") { "{folder}{name}" } else { "{folder}/{name}" }
+
+// A name without its ending, and the ending with its point. A name that starts
+// with a point has no ending.
+export split_ending(name: str): (str, str) {
+    let b = name.bytes()
+    var i = b.len
+    while i > 1 and b[i - 1] != b'.' { i -= 1 }
+    if i <= 1 { return (name, "") }
+    (name[0..<i - 1], name[i - 1..<name.len])
+}
+
+// A name that nothing in the folder has yet
+export free_name(folder: str, name: str): String {
+    if not exists(join(folder, name)) { return String.from(name) }
+    let (start, ending) = split_ending(name)
+    var n = 1
+    repeat {
+        let new: String = if n == 1 { "{start} (copy){ending}" } else { "{start} (copy {n}){ending}" }
+        if not exists(join(folder, new)) { return new }
+        n += 1
+    }
+}
+
+// The order in which people expect names: large letters don't matter, and
+// file2 comes before file10. Both have small letters already.
+export compare(a: str, b: str): Ordering {
+    let (a, b) = (a.bytes(), b.bytes())
+    var (i, k) = (0usize, 0usize)
+    while i < a.len and k < b.len {
+        if is_digit(a[i]) and is_digit(b[k]) {
+            while i + 1 < a.len and a[i] == b'0' and is_digit(a[i + 1]) { i += 1 }
+            while k + 1 < b.len and b[k] == b'0' and is_digit(b[k + 1]) { k += 1 }
+            let (from, other) = (i, k)
+            while i < a.len and is_digit(a[i]) { i += 1 }
+            while k < b.len and is_digit(b[k]) { k += 1 }
+            if i - from != k - other { return (i - from).cmp(k - other) }
+            for n in 0..<i - from { if a[from + n] != b[other + n] { return a[from + n].cmp(b[other + n]) } }
+        } else {
+            if a[i] != b[k] { return a[i].cmp(b[k]) }
+            i += 1
+            k += 1
+        }
+    }
+    (a.len - i).cmp(b.len - k)
+}
+is_digit(b: u8): bool = b >= b'0' and b <= b'9'
+
+// ---- Changing things. Each returns 0, or the number of what went wrong.
+
+export make_folder(path: str): i32 { trust "this only needs the name" { if new_folder(path, 0o777) == 0 { 0 } else { problem() } } }
+
+// Never replaces another file.
+export rename(from: str, to: str): i32 {
+    trust "this only needs the names" { if move_name(Here, from, Here, to, 1) == 0 { 0 } else { problem() } }
+}
+
+// ---- A list of what is in a folder
+//
+// It is one block of bytes, so that one process can hand it to another: 32
+// bytes for each entry, and then all names. Nothing is done for an entry until
+// somebody looks at it, so a folder with 100,000 files opens as fast as one
+// with ten.
+
+export type Order = ByName | BySize | ByTime
+Order can Eq, Copy, Debug
+
+const Record: usize = 32
+
+type Entry { name: String, low: String, folder: bool, size: i64, time: i64 }
+
+put(edit to: Vec[u8], number: u64, bytes: u32) { for i in 0..<bytes { to.push(u8((number >> (i * 8)) & 255)) } }
+
+// Reads a folder. The second value says what went wrong, or is 0.
+export read_folder(path: str, order: Order, backwards: bool, hidden: bool): (Vec[u8], usize, i32) {
+    var found = Vec[Entry].new()
+    trust "every entry is only used until the next one" {
+        let d = open_folder(path)
+        if d.is_null() { return (Vec[u8].new(), 0, problem()) }
+        while true {
+            let e = next_entry(d)
+            if e.is_null() { break }
+            let name = ptr.text(e.offset(19))
+            if name.is_empty() or name == "." or name == ".." or not hidden and name.starts_with(".") { continue }
+            let f = facts(join(path, name))
+            let (size, time, mode) = if f is Some(f) { (f.size, f.changed[0], f.mode) } else { (0i64, 0i64, 0u32) }
+            let low = name.to_lowercase()
+            found.push(Entry(move name, move low, mode & 0o170000 == 0o040000, size, time))
+        }
+        close_folder(d)
+    }
+    found.sort_by((a, b) => {
+        if a.folder != b.folder { return if a.folder { Less } else { Greater } }
+        let (a, b) = if backwards { (b, a) } else { (a, b) }
+        // The largest and the newest ones come first.
+        let first = when order { ByName -> Ordering.Equal, BySize -> b.size.cmp(a.size), ByTime -> b.time.cmp(a.time) }
+        if first != Equal { first } else { compare(a.low, b.low) }
+    })
+    var bytes = Vec[u8].with_capacity(found.len * 80)
+    var at = found.len * Record
+    for e in found {
+        put(edit bytes, u64(at), 4)
+        put(edit bytes, u64(e.name.len), 2)
+        put(edit bytes, u64(e.low.len), 2)
+        put(edit bytes, if e.folder { 1 } else { 0 }, 8)
+        put(edit bytes, u64(e.size.max(0)), 8)
+        put(edit bytes, u64(e.time.max(0)), 8)
+        at += e.name.len + e.low.len
+    }
+    for e in found {
+        bytes.extend_from(e.name.bytes())
+        bytes.extend_from(e.low.bytes())
+    }
+    (move bytes, found.len, 0)
+}
+
+export type Listing { bytes: Vec[u8], export count: usize }
+
+Listing has {
+    export new(move bytes: Vec[u8], count: usize): Listing = Listing(move bytes, count)
+
+    number(self, at: usize, bytes: usize): u64 {
+        var sum: u64 = 0
+        for i in 0..<bytes { sum |= u64(self.bytes[at + i]) << u32(i * 8) }
+        sum
+    }
+    text(self, from: usize, len: usize): str = str.from_utf8(self.bytes[from..<from + len]) else "?"
+
+    export name(self, i: usize): str {
+        let at = i * Record
+        self.text(usize(self.number(at, 4)), usize(self.number(at + 4, 2)))
+    }
+    // The name in small letters
+    export low(self, i: usize): str {
+        let at = i * Record
+        self.text(usize(self.number(at, 4) + self.number(at + 4, 2)), usize(self.number(at + 6, 2)))
+    }
+    export is_folder(self, i: usize): bool = self.bytes[i * Record + 8] == 1
+    export size(self, i: usize): u64 = self.number(i * Record + 16, 8)
+    export time(self, i: usize): i64 = i64(self.number(i * Record + 24, 8))
+}
+
+// ---- Words for sizes and times
+
+export size_text(size: u64): String {
+    if size < 1000 { return "{size} B" }
+    var (n, unit) = (f64(size) / 1000.0, 0usize)
+    while n >= 999.5 and unit < 3 { n /= 1000.0; unit += 1 }
+    let name = ["KB", "MB", "GB", "TB"][unit]
+    if n < 9.95 { "{n:.1} {name}" } else { "{n:.0} {name}" }
+}
+
+const Months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+export time_text(time: i64): String {
+    if time <= 0 { return String.new() }
+    var time = time
+    // The record of C has 56 bytes; it starts with seconds, minutes, hours,
+    // the day, the month and the year.
+    var t = [0i32; 16]
+    trust "there is enough room" { local_time(edit time, edit t) }
+    let two = (n: i32) => if n < 10 { "0{n}" } else { "{n}" }
+    "{t[3]} {Months[usize(t[4].max(0).min(11))]} {t[5] + 1900}, {two(t[2])}:{two(t[1])}"
+}
+
+// ---- Seeing changes that others make
+//
+// The window has the file that says what has changed. But a helper tells the
+// system which folder to watch: for that, Linux goes through all files that it
+// knows in there, and with 100,000 of them this takes longer than a frame.
+
+export type Watch { export file: i32, export number: i32 }
+
+// New, gone, renamed and written files, and when the folder itself is gone
+const Changes: u32 = 0x3C8 | 0x400
+
+export watch(file: i32, folder: str): i32 { trust "the result is checked" { watch_name(file, folder, Changes) } }
+export forget(file: i32, number: i32) { trust "a wrong number does nothing" { stop_watching(file, number) } }
+
+Watch has {
+    export new(): Watch = Watch(trust "the result is checked later" { start_watching(0x80800) }, -1)
+
+    // Whether something in the folder has changed since the last call
+    export has_changed(self): bool {
+        if self.file < 0 { return false }
+        var (buffer, changed) = ([0u8; 4096], false)
+        while true {
+            let n = trust "the buffer is as large as it says" { read_bytes(self.file, edit buffer, 4096) }
+            if n <= 0 { break }
+            // Each event has its folder, what happened, a number, and how long
+            // the name is that follows.
+            let number = (at: usize) => u32(buffer[at]) | u32(buffer[at + 1]) << 8 | u32(buffer[at + 2]) << 16 | u32(buffer[at + 3]) << 24
+            var at = 0usize
+            while at + 16 <= usize(n) {
+                if i64(number(at)) == i64(self.number) and number(at + 4) & Changes != 0 { changed = true }
+                // Too much happened at once to say what.
+                if number(at + 4) & 0x4000 != 0 { changed = true }
+                at += 16 + usize(number(at + 12))
+            }
+        }
+        changed
+    }
+}

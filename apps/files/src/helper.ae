@@ -1,0 +1,255 @@
+// Other processes: helpers, which are this program again and do what takes
+// long, and other programs. The window never waits for any of them.
+//
+// A helper gets one order after the other through a pipe, and writes what it
+// has made into a file that only exists in memory. A short answer through
+// another pipe says that it is there.
+import core.ptr
+import files.{decode, disk}
+
+extern "c" {
+    make_pipe(edit ends: [i32], how: i32): i32 = "pipe2"
+    memory_file(name: str, how: u32): i32 = "memfd_create"
+    close_file(file: i32): i32 = "close"
+    read_bytes(file: i32, edit to: [u8], size: usize): i64 = "read"
+    read_part(file: i32, edit to: [u8], size: usize, from: i64): i64 = "pread"
+    write_bytes(file: i32, from: [u8], size: usize): i64 = "write"
+    write_part(file: i32, from: [u8], size: usize, to: i64): i64 = "pwrite"
+    make_shorter(file: i32, size: i64): i32 = "ftruncate"
+    wait_for_files(edit file: Waiting, count: u64, milliseconds: i32): i32 = "poll"
+    wait_for(child: i32, edit status: i32, options: i32): i32 = "waitpid"
+    stop(child: i32, signal: i32): i32 = "kill"
+    on_signal(number: i32, what: usize): usize = "signal"
+    own_text(text: str): *var u8 = "strdup"
+    free_text(text: *var u8) = "free"
+    find_symbol(library: *var u8, name: str): *var *var u8 = "dlsym"
+    start_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_init"
+    stop_actions(edit a: [u64]): i32 = "posix_spawn_file_actions_destroy"
+    then_copy(edit a: [u64], from: i32, to: i32): i32 = "posix_spawn_file_actions_adddup2"
+    then_open(edit a: [u64], to: i32, name: str, flags: i32, mode: u32): i32 = "posix_spawn_file_actions_addopen"
+    then_close(edit a: [u64], from: i32): i32 = "posix_spawn_file_actions_addclosefrom_np"
+    start_rules(edit a: [u64]): i32 = "posix_spawnattr_init"
+    set_rules(edit a: [u64], flags: i16): i32 = "posix_spawnattr_setflags"
+    spawn_program(
+        edit child: i32, program: str, actions: [u64], rules: [u64], arguments: [*var u8], environment: *var u8
+    ): i32 = "posix_spawnp"
+}
+
+@repr(C)
+type Waiting { file: i32, wanted: i16, happened: i16 }
+
+// A helper that ends early must not end the window too.
+export ignore_broken_pipes() { trust "1 means that nothing happens" { on_signal(13, 1) } }
+
+// Starts a program. Returns its number, or 0. `files` are its input, its
+// output, and its files 3 and 4; without them, it has none and is on its own.
+start_program(program: str, words: [String], files: (i32, i32, i32, i32)?): i32 {
+    trust "every list is as long as the C function expects, and lives until it returns" {
+        var actions = [0u64; 32]
+        var rules = [0u64; 64]
+        start_actions(edit actions)
+        start_rules(edit rules)
+        if files is Some((input, output, other, last)) {
+            // The numbers 0 to 4 may be in use for something else until they are set.
+            then_copy(edit actions, input, 100)
+            then_copy(edit actions, output, 101)
+            then_copy(edit actions, other, 102)
+            then_copy(edit actions, last, 103)
+            then_copy(edit actions, 100, 0)
+            then_copy(edit actions, 101, 1)
+            then_copy(edit actions, 102, 3)
+            then_copy(edit actions, 103, 4)
+            then_close(edit actions, 5)
+        } else {
+            for n in 0..<3 { then_open(edit actions, n, "/dev/null", 2, 0) }
+            then_close(edit actions, 3)
+            set_rules(edit rules, 0x80) // a session of its own
+        }
+        var list = Vec[*var u8].new()
+        list.push(own_text(program))
+        for w in words { list.push(own_text(w)) }
+        list.push(null)
+        let environment = find_symbol(null, "environ")
+        var child = 0
+        let result = if environment.is_null() { 1 } else { spawn_program(edit child, program, actions, rules, list, environment.read()) }
+        for text in list { free_text(text) }
+        stop_actions(edit actions)
+        if result == 0 { child } else { 0 }
+    }
+}
+
+// ---- Other programs
+
+export type Program { child: i32 }
+
+export run(program: str, words: [str]): Program? {
+    var list = Vec[String].new()
+    for w in words { list.push(String.from(w)) }
+    run_all(program, list)
+}
+export run_all(program: str, words: [String]): Program? {
+    let child = start_program(program, words, None)
+    if child > 0 { Some(Program(child)) } else { None }
+}
+
+Program has {
+    // Whether all went well, once it has ended
+    export ended(self): bool? {
+        var status = 0
+        trust "nobody else asks for its end" {
+            let n = wait_for(self.child, edit status, 1)
+            if n == 0 { None } else { Some(n > 0 and status == 0) }
+        }
+    }
+}
+
+// ---- Helpers: the side of the window
+
+// What a helper says: 0 or what went wrong, and what else there is to know
+export type Answer { export problem: i32, export size: usize, export numbers: [usize; 4] } can Copy
+
+export type Helper { child: i32, to: i32, export from: i32, file: i32, export busy: bool }
+Helper can Drop {
+    drop(move self) {
+        var status = 0
+        trust "nothing else uses these" {
+            for f in [self.to, self.from, self.file] { close_file(f) }
+            stop(self.child, 9)
+            wait_for(self.child, edit status, 0)
+        }
+    }
+}
+
+const AnswerSize: usize = 48
+
+// `watch` is the file through which it says which folder to watch.
+export start(watch: i32 = -1): Helper? {
+    trust "both lists have two places" {
+        var (orders, answers) = ([0i32; 2], [0i32; 2])
+        if make_pipe(edit orders, 0x80000) != 0 or make_pipe(edit answers, 0x80000) != 0 { return None }
+        let file = memory_file("aether-files", 1)
+        if file < 0 { return None }
+        let child = start_program("/proc/self/exe", [String.from("--helper")], Some((orders[0], answers[1], file, if watch >= 0 { watch } else { file })))
+        close_file(orders[0])
+        close_file(answers[1])
+        if child == 0 { return None }
+        Some(Helper(child, orders[1], answers[0], file, false))
+    }
+}
+
+Helper has {
+    send(edit self, order: String) {
+        var bytes = Vec[u8].new()
+        for i in 0u32..<4 { bytes.push(u8((u32(order.len) >> (i * 8)) & 255)) }
+        bytes.extend_from(order.bytes())
+        self.busy = true
+        // One order is much smaller than what a pipe takes at once.
+        trust "the list is as long as it says" { write_bytes(self.to, bytes, bytes.len) }
+    }
+
+    // Names can't contain a zero, so it stands between the parts.
+    //
+    // With `watched`, the folder is watched from now on, and no longer the one
+    // that has this number.
+    export read_folder(edit self, path: str, order: disk.Order, backwards: bool, hidden: bool, watched: i32?) {
+        let sort = when order { ByName -> 0, BySize -> 1, ByTime -> 2 }
+        let how = (if backwards { 1 } else { 0 }) + (if hidden { 2 } else { 0 }) + (if watched.is_some() { 4 } else { 0 })
+        self.send("f\0{sort}\0{how}\0{watched else -1}\0{path}")
+    }
+    export read_picture(edit self, path: str, across: usize, down: usize) { self.send("p\0{across}\0{down}\00\0{path}") }
+
+    // Its answer, if there is one. A helper that has ended also has something
+    // to read, but nothing comes.
+    export answer(edit self): Answer? {
+        var w = Waiting(self.from, 1, 0)
+        trust "the buffer is as large as it says" {
+            if wait_for_files(edit w, 1, 0) <= 0 { return None }
+            self.busy = false
+            var bytes = [0u8; 48]
+            if read_bytes(self.from, edit bytes, AnswerSize) != i64(AnswerSize) { return Some(Answer(-1, 0, [0; 4])) }
+            let number = (n: usize) => {
+                var sum = 0usize
+                for i in 0usize..<8 { sum |= usize(bytes[n * 8 + i]) << u32(i * 8) }
+                sum
+            }
+            Some(Answer(i32(number(0)), number(1), [number(2), number(3), number(4), number(5)]))
+        }
+    }
+
+    // Reads a part of what it has made, and adds it to the list.
+    export take(self, edit to: Vec[u8], from: usize, size: usize): bool {
+        let start = to.len
+        let room = Vec[u8].filled(0, len: size)
+        to.extend_from(room)
+        var done = 0usize
+        while done < size {
+            let n = trust "the list is as long as it says" { read_part(self.file, edit to[start + done..<start + size], size - done, i64(from + done)) }
+            if n <= 0 { return false }
+            done += usize(n)
+        }
+        true
+    }
+}
+
+// ---- Helpers: their own side
+
+read_all(edit to: [u8]): bool {
+    var done = 0usize
+    while done < to.len {
+        let n = trust "the list is as long as it says" { read_bytes(0, edit to[done..<to.len], to.len - done) }
+        if n <= 0 { return false }
+        done += usize(n)
+    }
+    true
+}
+
+write_all(bytes: [u8]): bool {
+    var done = 0usize
+    trust "the list is as long as it says" {
+        make_shorter(3, i64(bytes.len))
+        while done < bytes.len {
+            let n = write_part(3, bytes[done..<bytes.len], bytes.len - done, i64(done))
+            if n <= 0 { return false }
+            done += usize(n)
+        }
+    }
+    true
+}
+
+say(problem: i32, size: usize, numbers: [usize; 4]) {
+    var bytes = Vec[u8].new()
+    for n in [usize(problem.max(0)), size, numbers[0], numbers[1], numbers[2], numbers[3]] {
+        for i in 0u32..<8 { bytes.push(u8((n >> (i * 8)) & 255)) }
+    }
+    trust "the list is as long as it says" { write_bytes(1, bytes, bytes.len) }
+}
+
+// Follows orders until the window is gone.
+export serve() {
+    repeat {
+        var size = [0u8; 4]
+        if not read_all(edit size) { return }
+        let len = usize(size[0]) | usize(size[1]) << 8 | usize(size[2]) << 16 | usize(size[3]) << 24
+        if len > 100_000 { return }
+        var order = Vec[u8].filled(0, len: len)
+        if not read_all(edit order) { return }
+        let text = String.from_utf8_lossy(order)
+        var parts = Vec[String].new()
+        for p in text.split('\0') { parts.push(String.from(p)) }
+        if parts.len != 5 { return }
+        if parts[0] == "f" {
+            let sort: disk.Order = when parts[1].as_str() { "1" -> BySize, "2" -> ByTime, else -> ByName }
+            let how = parse[u32](parts[2]) else 0
+            // First this, so that no change is missed while it is read
+            let watched = if how & 4 != 0 { disk.watch(4, parts[4]) } else { -1 }
+            let (bytes, count, problem) = disk.read_folder(parts[4], sort, how & 1 != 0, how & 2 != 0)
+            let wrote = write_all(bytes)
+            let old = parse[i32](parts[3]) else -1
+            if problem != 0 { if watched >= 0 and watched != old { disk.forget(4, watched) } } else if old >= 0 and watched >= 0 and watched != old { disk.forget(4, old) }
+            say(if wrote { problem } else { 5 }, bytes.len, [count, usize((watched + 1).max(0)), 0, 0])
+        } else {
+            let made = decode.read(parts[4], parse[usize](parts[1]) else 1, parse[usize](parts[2]) else 1)
+            if made is Some(m) and write_all(m.pixels) { say(0, m.pixels.len, [m.across, m.down, m.width, m.height]) } else { say(22, 0, [0; 4]) }
+        }
+    }
+}

@@ -1,0 +1,48 @@
+// Names that are too long for their place lose their middle, so that the
+// ending can still be read. Finding out where to cut takes several
+// measurements, so the result is kept.
+import std.ui
+import std.ui.Font
+
+type Key { name: String, size: i32, weight: i32, room: i32 } can Eq, Hash
+static var Kept: Map[Key, (String, f32)] = Map[Key, (String, f32)].new()
+
+// The text that fits, and how wide it is
+export fit(name: str, font: Font, room: f32): (String, f32) {
+    let key = Key(String.from(name), i32(font.size * 16.0), font.weight, i32(room.max(0.0).min(100000.0)))
+    trust "used by one task" {
+        if Kept.get(key) is Some(k) { return copy k }
+        if Kept.len > 5000 { Kept = Map[Key, (String, f32)].new() }
+        let made = shorten(name, font, room)
+        Kept.insert(move key, copy made)
+        made
+    }
+}
+
+shorten(name: str, font: Font, room: f32): (String, f32) {
+    let whole = ui.measure(name, font).x
+    if whole <= room { return (String.from(name), whole) }
+    var starts = Vec[usize].new()
+    for (i, _) in name.char_indices() { starts.push(i) }
+    let tail = 7usize.min(starts.len / 3)
+    let end = if tail == 0 { name.len } else { starts[starts.len - tail] }
+    // The longest start that still fits
+    var (low, high) = (0usize, starts.len - tail)
+    var best = (String.from("…"), ui.measure("…", font).x)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        let cut = if middle < starts.len { starts[middle] } else { name.len }
+        let text: String = "{name[0..<cut].trim_end()}…{name[end..<name.len]}"
+        let wide = ui.measure(text, font).x
+        if wide <= room {
+            low = middle
+            best = (move text, wide)
+        } else { high = middle - 1 }
+    }
+    best
+}
+
+// Draws text whose middle is at `y`.
+export at_middle(text: str, x: f32, y: f32, color: ui.Color, font: Font) {
+    ui.draw_text(text, ui.Point(x, y - ui.measure(text, font).y / 2.0), color, font)
+}

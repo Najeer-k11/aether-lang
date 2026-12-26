@@ -1,0 +1,247 @@
+// The pictures: small ones for the folders, and large ones for the viewer.
+//
+// Helpers read the files. What is left for the window is to hand the pixels to
+// the graphics card, a few in each frame: a large picture is cut into strips
+// for that, because all of it at once would take longer than a frame.
+import std.ui
+import std.ui.gpu
+import files.helper
+import files.helper.Helper
+
+// Small ones are made for this size.
+export const Across: f32 = 128.0
+export const Down: f32 = 100.0
+
+export type Thumb {
+    export image: ui.Image?
+    export width: usize, export height: usize // of the whole picture
+    export born: f64
+    time: i64, seen: f64
+}
+
+export type Strip { export image: ui.Image, export first: usize, export rows: usize }
+
+// A large picture. `export` of the strips only once all are there.
+export type Large {
+    export path: String
+    across: usize, export down: usize
+    strips: Vec[Strip], next: usize
+    export width: usize, export height: usize
+    export whole: bool, export broken: bool, export born: f64
+    seen: f64
+}
+
+type Job = Nothing | Small(String, i64) | Big(String)
+Job can Copy
+
+export type Thumbs {
+    helpers: Vec[Helper], jobs: Vec[Job], since: Vec[f64]
+    all: Map[String, Thumb]
+    wanted: Vec[(String, i64)]
+    large: Vec[Large]                 // the last few
+    asked: (String, usize, usize)     // the large one that is needed
+    tidied: f64
+}
+
+const Most: usize = 1200    // small pictures that are kept, about 50 KB each
+const MostLarge: usize = 5
+const Rows: usize = 200     // of a strip
+const Budget: f64 = 0.0015  // seconds in each frame for handing over pixels
+
+Thumbs has {
+    export new(): Thumbs {
+        var t = Thumbs(Vec[Helper].new(), Vec[Job].new(), Vec[f64].new(), Map[String, Thumb].new(), Vec[(String, i64)].new(), Vec[Large].new(), (String.new(), 0, 0), 0.0)
+        for _ in 0..<5 { t.hire() }
+        t
+    }
+    hire(edit self) {
+        if helper.start() is Some(h) {
+            self.helpers.push(move h)
+            self.jobs.push(Nothing)
+            self.since.push(0.0)
+        }
+    }
+
+    // The small picture of a file, if it is there. Otherwise it is made soon.
+    export small(edit self, path: String, time: i64): Thumb? {
+        let now = ui.seconds()
+        if self.all.contains(path) {
+            self.all[path].seen = now
+            if self.all[path].time == time { return self.all.get(path) }
+        }
+        self.wanted.push((copy path, time))
+        self.all.get(path)
+    }
+
+    // The large picture of a file, not larger than so many pixels
+    export big(edit self, path: String, across: usize, down: usize): Large? {
+        for n in 0..<self.large.len {
+            if self.large[n].path == path {
+                self.large[n].seen = ui.seconds()
+                return Some(self.large[n])
+            }
+        }
+        self.asked = (copy path, across, down)
+        None
+    }
+
+    // Finishes and starts jobs. Call it at the end of each frame.
+    export look_after(edit self) {
+        let start = gpu.seconds()
+        let now = ui.seconds()
+        for i in 0..<self.helpers.len {
+            if self.reading(i) {
+                // The rest of a large picture
+                if gpu.seconds() - start < Budget { self.next_strip(i) }
+                ui.animate()
+                continue
+            }
+            if not self.helpers[i].busy { continue }
+            if now - self.since[i] > 20.0 { self.fire(i); continue }
+            // Others wait for the next frame if this one is full.
+            if gpu.seconds() - start > Budget { ui.animate(); continue }
+            let Some(a) = self.helpers[i].answer() else {
+                ui.watch(self.helpers[i].from)
+                continue
+            }
+            if a.problem < 0 { self.fire(i); continue }
+            self.finish(i, a)
+            ui.animate()
+        }
+        self.begin()
+        self.wanted.clear()
+        self.asked = (String.new(), 0, 0)
+        if self.all.len > Most and now - self.tidied > 1.0 { self.tidy(now) }
+    }
+
+    reading(self, i: usize): bool {
+        let Big(path) = self.jobs[i] else { return false }
+        if self.helpers[i].busy { return false }
+        self.large.any(l => l.path == path and not l.whole)
+    }
+
+    // Gives work to those who have none.
+    begin(edit self) {
+        let now = ui.seconds()
+        for i in 0..<self.helpers.len {
+            if self.helpers[i].busy or self.reading(i) { continue }
+            if not self.asked.0.is_empty() and not self.jobs.any(j => if j is Big(p) { p == self.asked.0 } else { false }) {
+                let (path, across, down) = copy self.asked
+                self.helpers[i].read_picture(path, across, down)
+                self.jobs[i] = Job.Big(move path)
+                self.since[i] = now
+                ui.watch(self.helpers[i].from)
+                continue
+            }
+            var next: usize? = None
+            for (n, w) in self.wanted.enumerate() {
+                if not self.jobs.any(j => if j is Small(p, _) { p == w.0 } else { false }) { next = Some(n); break }
+            }
+            let Some(n) = next else { return }
+            let (path, time) = self.wanted.remove(n)
+            // As sharp as the display is
+            let by = 1.0 / ui.pixel()
+            self.helpers[i].read_picture(path, usize((Across * by).ceil()), usize((Down * by).ceil()))
+            self.jobs[i] = Job.Small(move path, time)
+            self.since[i] = now
+            ui.watch(self.helpers[i].from)
+        }
+    }
+
+    finish(edit self, i: usize, a: helper.Answer) {
+        let now = ui.seconds()
+        let [across, down, width, height] = a.numbers
+        when copy self.jobs[i] {
+            Nothing -> {}
+            Small(path, time) -> {
+                self.jobs[i] = Nothing
+                var pixels = Vec[u8].new()
+                let good = a.problem == 0 and self.helpers[i].take(edit pixels, 0, a.size)
+                let image = if good { Some(ui.Image.new(u32(across), u32(down), pixels)) } else { None }
+                self.all.insert(copy path, Thumb(move image, width, height, now, time, now))
+            }
+            Big(path) -> {
+                // Those that nobody looks at any more
+                while self.large.len >= MostLarge {
+                    var oldest = 0usize
+                    for (n, l) in self.large.enumerate() { if l.seen < self.large[oldest].seen { oldest = n } }
+                    self.large.remove(oldest)
+                }
+                let good = a.problem == 0
+                self.large.push(Large(copy path, across, down, Vec[Strip].new(), 0, width, height, not good, not good, now, now))
+                if not good { self.jobs[i] = Nothing }
+            }
+        }
+    }
+
+    next_strip(edit self, i: usize) {
+        var n = self.large.len
+        if self.jobs[i] is Big(path) { for (k, l) in self.large.enumerate() { if l.path == path { n = k } } }
+        if n == self.large.len { self.jobs[i] = Nothing; return }
+        let (across, down, at) = (self.large[n].across, self.large[n].down, self.large[n].next)
+        // One row more on both sides, so that the strips join without a line
+        let first = at.max(1) - 1
+        let rows = (at + Rows + 1).min(down) - first
+        var pixels = Vec[u8].new()
+        if self.helpers[i].take(edit pixels, first * across * 4, rows * across * 4) {
+            self.large[n].strips.push(Strip(ui.Image.new(u32(across), u32(rows), pixels), first, rows))
+            self.large[n].next = (at + Rows).min(down)
+        } else { self.large[n].broken = true }
+        if self.large[n].next == down or self.large[n].broken {
+            self.large[n].whole = true
+            self.large[n].born = ui.seconds()
+            self.jobs[i] = Nothing
+        }
+    }
+
+    // A helper that has ended, or takes forever: another one takes its place,
+    // and nobody asks for that picture again.
+    fire(edit self, i: usize) {
+        let now = ui.seconds()
+        when copy self.jobs[i] {
+            Nothing -> {}
+            Small(path, time) -> { self.all.insert(copy path, Thumb(None, 0, 0, now, time, now)) }
+            Big(path) -> self.large.push(Large(copy path, 0, 0, Vec[Strip].new(), 0, 0, 0, true, true, now, now))
+        }
+        self.helpers.remove(i)
+        self.jobs.remove(i)
+        self.since.remove(i)
+        self.hire()
+        ui.animate()
+    }
+
+    // Forgets the small pictures that weren't seen for the longest time.
+    tidy(edit self, now: f64) {
+        self.tidied = now
+        var times = Vec[f64].new()
+        for (_, t) in self.all { times.push(t.seen) }
+        times.sort_by((a, b) => if a < b { Less } else if a > b { Greater } else { Equal })
+        let limit = times[times.len - Most * 3 / 4]
+        var gone = Vec[String].new()
+        for (path, t) in self.all { if t.seen < limit { gone.push(copy path) } }
+        for path in gone { self.all.remove(path) }
+    }
+}
+
+// Draws a small picture so that it fills its place; what doesn't fit is cut off.
+export draw(image: ui.Image, place: ui.Rect, alpha: f32, radius: f32) {
+    let (w, h) = (f32(image.width), f32(image.height))
+    let by = (place.w / w).max(place.h / h)
+    if by <= 0.0 { return }
+    let (across, down) = (place.w / by / w, place.h / by / h)
+    ui.draw_image(image, place, part: ui.Rect((1.0 - across) / 2.0, (1.0 - down) / 2.0, across, down), alpha: alpha, radius: radius)
+}
+
+Large has {
+    export draw(self, place: ui.Rect, alpha: f32) {
+        for (n, s) in self.strips.enumerate() {
+            let (from, to) = (n * Rows, ((n + 1) * Rows).min(self.down))
+            let y = (r: usize) => place.y + place.h * f32(r) / f32(self.down)
+            let part = ui.Rect(0.0, f32(from - s.first) / f32(s.rows), 1.0, f32(to - from) / f32(s.rows))
+            ui.draw_image(s.image, ui.Rect(place.x, y(from), place.w, y(to) - y(from)), part: part, alpha: alpha)
+        }
+    }
+}
+
+// Whether a file is a picture that can be shown
+export is_picture(ending: str): bool = when ending { ".jpg" | ".jpeg" | ".png" | ".webp" | ".gif" -> true, else -> false }

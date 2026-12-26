@@ -1,0 +1,30 @@
+a
+a.txt
+b
+chapter 1
+chapter 2
+chapter 10
+file 007
+file 7
+file 8
+నమస్కారం
+
+a.txt: 'a' '.txt'
+backup.tar.gz: 'backup.tar' '.gz'
+.profile: '.profile' ''
+no ending: 'no ending' ''
+point.: 'point' '.'
+
+/home/me/a.txt: '/home/me' 'a.txt'
+/home: '/' 'home'
+/: '/' ''
+/a /home/a
+
+0 B
+999 B
+1.0 KB
+48 KB
+999 KB
+1.0 MB
+88 MB
+5.0 GB

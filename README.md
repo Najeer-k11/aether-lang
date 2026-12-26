@@ -43,7 +43,7 @@ AETHER is one answer.
 - **Fast and safe, but easier to read.** It has no garbage collector, like Rust, but also no lifetimes to write. Words such as `edit`, `move` and `when` say what happens, instead of symbols that have to be learned first.
 - **Its own look.** The first drafts looked too much like Rust, and a version with indentation instead of braces didn't feel right. Both were thrown away.
 - **For apps, not only for programs.** Some apps, like Telegram, feel so smooth that one wonders how they do it. AETHER should make that normal, so windows, text and smooth scrolling belong to the language's own library.
-- **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/) and [the code editor](apps/editor/).
+- **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/), [the code editor](apps/editor/) and [the file explorer](apps/files/).
 
 It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](docs/performance.md) say so.
 
@@ -51,7 +51,7 @@ It doesn't claim to beat every language at everything. Where it is slower, [the 
 
 You need a C compiler, `gcc` or `clang`, and nothing else. AETHER runs on Linux, where Debian, Ubuntu and Arch were tested, and on Windows for programs without a window: [the first command is a bit longer there](docs/getting-started.md#on-windows).
 
-In a copy of this repository:
+[Download it](https://github.com/Najeer-k11/aether-lang/releases/latest) for Linux or Windows; [Getting started](docs/getting-started.md#1-install) says where to put it. Or build it, in a copy of this repository:
 
 ```sh
 mkdir bin
@@ -89,13 +89,14 @@ error: `names` was moved and can't be used any more
   = help: write `copy` where it is moved to keep it
 ```
 
-## Real apps: a terminal and a code editor
+## Real apps: a terminal, a code editor and a file explorer
 
 To try them, first install [the libraries for windows](docs/getting-started.md#4-the-first-app-with-a-window) and a graphics driver with Vulkan. Then:
 
 ```sh
 sh apps/terminal/install.sh      # builds the terminal and adds it to the apps of your desktop
 sh apps/editor/install.sh        # the same for the editor
+sh apps/files/install.sh         # and for the file explorer
 ```
 
 ![The terminal, showing a picture made of letters](docs/terminal.png)
@@ -105,6 +106,10 @@ sh apps/editor/install.sh        # the same for the editor
 ![The code editor](docs/editor.png)
 
 [`apps/editor`](apps/editor/) is a code editor, about 3,000 lines. It has tabs, colors for 24 languages, a list of files, find and replace, and saves by itself. A file with a million lines doesn't slow it down. It shows the errors in AETHER code while you type. It is new, and doesn't have several cursors or wrapping of long lines yet.
+
+![The file explorer](docs/files.png)
+
+[`apps/files`](apps/files/) is a file explorer, about 3,300 lines, made to be smooth: files glide to their places, and pictures grow out of their small ones. On a display with 144 Hz, it missed none of 1,862 frames in a folder with 100,000 files. [How it does that](apps/files/README.md#why-it-is-smooth).
 
 ## How fast is it?
 
@@ -204,6 +209,8 @@ cargo clippy --release --all-targets
 ```
 
 The tests with Rust need up to 6 GB of memory and a few minutes. They also run on Windows, where those that need Linux are left out. Both compilers have no dependencies except a C compiler. [`aetherc/README.md`](aetherc/README.md) says how the compiler works, step by step.
+
+[The workflow for releases](.github/workflows/release.yml) builds and tests both on Linux and on Windows, for each pull request, and publishes them when a tag such as `v0.1.0` is pushed. [What has changed](CHANGELOG.md).
 
 After a change to the compiler or to `runtime.h`, write its C code again: `bin/aetherc build aetherc --emit-c -o bootstrap/aetherc.c`.
 

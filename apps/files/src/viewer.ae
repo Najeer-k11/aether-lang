@@ -1,0 +1,211 @@
+// Shows a picture in the whole window. It grows out of its place in the
+// folder, and goes back there. All pictures of the folder are next to each
+// other, and the window looks at one place of this long row; so somebody who
+// is faster than the movement never has to wait for it.
+import std.ui
+import std.ui.{Rect, Point, Color, Font, gpu}
+import files.{art, disk, motion, thumbs, words}
+import files.folder.{Folder, Look}
+import files.motion.{Spring, Lights}
+import files.thumbs.Thumbs
+
+export type Viewer {
+    all: Vec[usize]          // places of the pictures in the folder
+    row: Spring              // which of them is in the middle, also between two
+    first: usize, last: usize // what was looked through so far
+    opened: Spring
+    export closing: bool
+    fresh: bool              // the mouse button that opened it is still down
+}
+
+export has_picture(f: Folder, n: usize): bool {
+    let i = f.shown[n]
+    not f.list.is_folder(i) and thumbs.is_picture(disk.split_ending(f.list.low(i)).1)
+}
+
+// Where a picture is in the folder: as large as it fits, or cut in a list
+export place_of(l: Look, width: usize, height: usize): Rect {
+    if width == 0 or height == 0 { return l.art }
+    let (w, h) = (f32(width), f32(height))
+    let by = (l.art.w / w).min(l.art.h / h).min(1.0)
+    let whole = Rect(l.art.x + (l.art.w - w * by) / 2.0, l.art.y + (l.art.h - h * by) / 2.0, w * by, h * by)
+    motion.mix_rect(l.art, whole, l.grid)
+}
+
+Viewer has {
+    export new(n: usize): Viewer {
+        var v = Viewer([n], Spring.new(0.0), n, n, Spring.new(0.0), false, true)
+        v.opened.to = 1.0
+        ui.animate()
+        v
+    }
+
+    export close(edit self) {
+        self.closing = true
+        self.opened.to = 0.0
+        ui.animate()
+    }
+    export is_gone(self): bool = self.closing and self.opened.at < 0.004
+
+    // The place in the folder of what is shown
+    export now(self): usize = self.all[usize(self.row.to.max(0.0)).min(self.all.len - 1)]
+
+    export go(edit self, by: f32) {
+        self.row.to = (self.row.to + by).max(0.0).min(f32(self.all.len - 1))
+        ui.animate()
+    }
+
+    // Looks for the other pictures of the folder, a little in each frame.
+    look_around(edit self, f: Folder) {
+        let start = gpu.seconds()
+        while self.last + 1 < f.shown.len {
+            if gpu.seconds() - start > 0.0007 { ui.animate(); break }
+            for _ in 0..<64 {
+                if self.last + 1 >= f.shown.len { break }
+                self.last += 1
+                if has_picture(f, self.last) { self.all.push(self.last) }
+            }
+        }
+        if self.first == 0 { return }
+        var before = Vec[usize].new()
+        while self.first > 0 {
+            if gpu.seconds() - start > 0.0014 { ui.animate(); break }
+            for _ in 0..<64 {
+                if self.first == 0 { break }
+                self.first -= 1
+                if has_picture(f, self.first) { before.push(self.first) }
+            }
+        }
+        if before.is_empty() { return }
+        before.reverse()
+        // All others move to the right, and so does what the window looks at.
+        let more = f32(before.len)
+        before.extend_from(self.all)
+        self.all = move before
+        self.row.at += more
+        self.row.to += more
+    }
+
+    // Draws one picture of the row. `off` is how far it is from the middle.
+    draw_one(self, f: Folder, edit t: Thumbs, k: usize, off: f32, area: Rect, folder: Rect, grid: bool) {
+        let n = self.all[k]
+        let i = f.shown[n]
+        let path = disk.join(f.path, f.list.name(i))
+        let by = 1.0 / ui.pixel()
+        let open = self.opened.at
+        let (across, down) = (usize((ui.size().x * by).round()), usize((ui.size().y * by).round()))
+        var (width, height) = (0usize, 0usize)
+        if t.small(path, f.list.time(i)) is Some(s) { (width, height) = (s.width, s.height) }
+        if t.big(path, across, down) is Some(l) and l.width > 0 { (width, height) = (l.width, l.height) }
+        let known = width > 0
+        let (w, h) = if known { (f32(width) / by, f32(height) / by) } else { (480.0f32, 320.0f32) }
+        let fits = (area.w / w).min(area.h / h).min(1.0)
+        var to = Rect(area.x + (area.w - w * fits) / 2.0, area.y + (area.h - h * fits) / 2.0, w * fits, h * fits)
+        to = to.moved(off * (ui.size().x + 40.0), 0.0)
+        // The one in the middle grows out of its place in the folder.
+        var (place, alpha) = (to, open)
+        var radius: f32 = 0.0
+        if k == usize(self.row.to.max(0.0)) {
+            let (look, _) = f.look(n, folder, grid)
+            let from = place_of(look, width, height)
+            if from.y + from.h > folder.y and from.y < folder.y + folder.h {
+                place = motion.mix_rect(from, to, open)
+                alpha = 1.0
+                radius = motion.mix(6.0, 0.0, open.min(1.0))
+            } else {
+                // It was scrolled away meanwhile.
+                place = to.inset((1.0 - open) * to.w.min(to.h) * 0.15)
+            }
+        }
+        var shown = false
+        if t.small(path, f.list.time(i)) is Some(s) and s.image is Some(image) {
+            thumbs.draw(image, place, alpha, radius)
+            shown = true
+        } else if known or open > 0.5 { ui.fill(place, art.Raised.alpha(alpha), radius: 8.0) }
+        if t.big(path, across, down) is Some(l) and l.whole {
+            if l.broken {
+                if not shown { ui.draw_label("This picture can't be read", place, art.Quiet.alpha(alpha)) }
+                return
+            }
+            // The sharp one takes the place of the small one.
+            let new = f32((ui.seconds() - l.born) / 0.16).max(0.0).min(1.0)
+            if new < 1.0 { ui.animate() }
+            l.draw(place, alpha * new * ((open - 0.35) / 0.5).max(0.0).min(1.0))
+        }
+    }
+
+    // One frame. Returns whether the picture should be opened with another app.
+    export frame(edit self, f: Folder, edit t: Thumbs, edit lights: Lights, folder: Rect, grid: bool): bool {
+        self.opened.step(if self.closing { 21.0 } else { 17.0 })
+        self.row.step(16.0)
+        self.look_around(f)
+        let open = self.opened.at.min(1.0)
+        let whole = Rect(0.0, 0.0, ui.size().x, ui.size().y)
+        ui.fill(whole, ui.rgb(0x05080C).alpha(0.94 * open))
+        let area = Rect(24.0, 56.0, (whole.w - 48.0).max(10.0), (whole.h - 80.0).max(10.0))
+        let middle = self.row.at
+        let count = self.all.len
+        // What is wanted most is asked for last, because the last one counts.
+        let low = usize(middle.floor().max(0.0))
+        let main = usize(self.row.to.max(0.0)).min(count - 1)
+        for k in [low, low + 1] { if k < count and k != main { let off = f32(k) - middle; if off.abs() < 1.0 { self.draw_one(f, edit t, k, off, area, folder, grid) } } }
+        self.prepare(f, edit t, main)
+        let off = f32(main) - middle
+        if off.abs() < 1.0 { self.draw_one(f, edit t, main, off, area, folder, grid) }
+
+        let n = self.all[main]
+        let i = f.shown[n]
+        let ink = (c: Color) => c.alpha(((open - 0.4) / 0.6).max(0.0))
+        let (name, wide) = words.fit(f.list.name(i), Font(size: 14.0, weight: 600), whole.w - 420.0)
+        words.at_middle(name, 24.0, 28.0, ink(art.Ink), Font(size: 14.0, weight: 600))
+        var more: String = "{main + 1} of {count}   {disk.size_text(f.list.size(i))}"
+        if t.small(disk.join(f.path, f.list.name(i)), f.list.time(i)) is Some(s) and s.width > 0 { more = "{more}   {s.width} × {s.height}" }
+        words.at_middle(more, 24.0 + wide + 18.0, 28.0, ink(art.Quiet), Font(size: 13.0))
+
+        // Buttons
+        let input = ui.input()
+        var hit = false
+        for (n, what) in [art.Sign.Before, art.Sign.Next, art.Sign.Cross].enumerate() {
+            let c = when what { Before -> Point(40.0, whole.h / 2.0), Next -> Point(whole.w - 40.0, whole.h / 2.0), else -> Point(whole.w - 32.0, 28.0) }
+            if what == Before and main == 0 or what == Next and main + 1 == count { continue }
+            let place = Rect(c.x - 20.0, c.y - 20.0, 40.0, 40.0)
+            let over = ui.hovered(place)
+            let light = lights.of(u64(900 + n), over)
+            ui.circle(c, 20.0, ink(ui.White).alpha((0.06 + 0.12 * light) * open))
+            art.sign(what, c, ink(ui.White))
+            if over and input.pressed and not self.closing {
+                hit = true
+                when what { Before -> self.go(-1.0), Next -> self.go(1.0), else -> self.close() }
+            }
+        }
+        if not input.held { self.fresh = false }
+        if self.closing { return false }
+        if input.pressed and not hit and not self.fresh { self.close() }
+        if input.wheel.y != 0.0 { self.go(if input.wheel.y > 0.0 { -1.0 } else { 1.0 }) }
+        if input.key is Some(k) {
+            when k.key {
+                Left | Up | PageUp -> self.go(-1.0)
+                Right | Down | PageDown -> self.go(1.0)
+                Home -> self.go(-f32(count))
+                End -> self.go(f32(count))
+                Escape | Space | Backspace -> self.close()
+                Enter -> { return true }
+                else -> {}
+            }
+        }
+        false
+    }
+
+    // Reads the pictures next to this one before anybody asks for them.
+    prepare(self, f: Folder, edit t: Thumbs, main: usize) {
+        if not self.opened.is_still() { return }
+        let by = 1.0 / ui.pixel()
+        for k in [main.max(1) - 1, main + 1] {
+            if k >= self.all.len or k == main { continue }
+            let i = f.shown[self.all[k]]
+            let path = disk.join(f.path, f.list.name(i))
+            t.small(path, f.list.time(i))
+            t.big(path, usize((ui.size().x * by).round()), usize((ui.size().y * by).round()))
+        }
+    }
+}

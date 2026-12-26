@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AETHER Files
+Comment=A smooth file explorer
+Exec=HOME/.local/bin/aether-files %f
+Icon=aether-files
+Categories=System;FileManager;
+StartupWMClass=aether-files
