@@ -1,0 +1,136 @@
+# Builds AETHER for Linux and Windows and tests what it has built. For a tag
+# such as v0.1.0, it also publishes the files as a release.
+#
+#     git tag -a v0.1.0 -m "AETHER 0.1.0" && git push origin v0.1.0
+#
+# The number has to be the one in compiler/Cargo.toml, and CHANGELOG.md needs a
+# part for it, which becomes the text of the release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  FLAGS: -std=gnu2x -O3 -fwrapv -fno-strict-aliasing -w -static
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        # Without shared libraries, so that it runs on every distribution
+        run: |
+          mkdir -p aether/bin aether/lib aether/share/doc/aether
+          gcc $FLAGS -o aether/bin/aetherc bootstrap/aetherc.c -lm
+          cp -r compiler/std aether/lib/aether
+          cp -r LICENSE examples aether/share/doc/aether/
+          tar czf aether-linux-x86_64.tar.gz aether
+      - name: Test
+        run: |
+          mkdir "$RUNNER_TEMP/new" && tar xzf aether-linux-x86_64.tar.gz -C "$RUNNER_TEMP/new"
+          "$RUNNER_TEMP/new/aether/bin/aetherc" run tests/suite.ae "$RUNNER_TEMP/new/aether/bin/aetherc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: aether-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gcc --version
+          mkdir aether/bin, aether/lib, aether/share/doc/aether | Out-Null
+          gcc $env:FLAGS.Split(" ") -o aether/bin/aetherc.exe bootstrap/aetherc.c -lm -lws2_32
+          Copy-Item -Recurse compiler/std aether/lib/aether
+          Copy-Item -Recurse LICENSE, examples aether/share/doc/aether
+          Compress-Archive aether aether-windows-x86_64.zip
+      - name: Test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Expand-Archive aether-windows-x86_64.zip $env:RUNNER_TEMP/new
+          $aetherc = "$env:RUNNER_TEMP/new/aether/bin/aetherc.exe"
+          & $aetherc run tests/suite.ae $aetherc
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: aether-windows-x86_64.zip
+          if-no-files-found: error
+
+  # The terminal, the editor and the file explorer, for Linux only. Debian 13 is
+  # the oldest system that has all of their libraries.
+  apps:
+    needs: linux
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+      - name: Build
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang libc6-dev libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libfribidi-dev libwayland-dev libpng-dev libdeflate-dev libturbojpeg0-dev libwebp-dev
+          tar xzf aether-linux-x86_64.tar.gz
+          mkdir -p aether-apps/bin aether-apps/share/applications aether-apps/share/icons/hicolor/scalable/apps aether-apps/share/doc/aether-apps
+          for app in terminal editor files; do
+            aether/bin/aetherc build apps/$app -o aether-apps/bin/aether-$app
+            sed "s|HOME/.local/bin/||" apps/$app/aether-$app.desktop > aether-apps/share/applications/aether-$app.desktop
+            cp apps/$app/icon.svg aether-apps/share/icons/hicolor/scalable/apps/aether-$app.svg
+            cp apps/$app/README.md aether-apps/share/doc/aether-apps/$app.md
+          done
+          cp LICENSE aether-apps/share/doc/aether-apps/
+          tar czf aether-apps-linux-x86_64.tar.gz aether-apps
+      - name: Test
+        # There is no display here, but all libraries have to be found.
+        run: |
+          for app in aether-apps/bin/*; do
+            ldd $app
+            if ldd $app | grep "not found"; then exit 1; fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apps
+          path: aether-apps-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, apps]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$version\"" compiler/Cargo.toml || { echo "compiler/Cargo.toml has another version"; exit 1; }
+          awk -v start="## $version" 'index($0, "## ") == 1 { on = $0 == start || index($0, start " ") == 1; next } on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md says nothing about $version"; exit 1; }
+          cd files
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --title "AETHER $version" --notes-file ../notes.md
