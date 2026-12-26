@@ -3,8 +3,8 @@
 // that there is room for smooth edges, and without the part outside of `clip`.
 layout(location = 0) in vec4 place;   // x, y, width, height; for a line: from, to
 layout(location = 1) in vec4 color;
-layout(location = 2) in vec4 edge;    // the color of the border; for a glyph: its place in the atlas; for a picture: the part of it
-layout(location = 3) in vec4 form;    // radius, border, blur, kind (0 box, 1 line, 2 glyph, 3 picture)
+layout(location = 2) in vec4 edge;    // the color of the border; for a glyph: its place in the atlas; for a picture: the part of it; for glass: see shape.frag
+layout(location = 3) in vec4 form;    // radius, border, blur, kind (0 box, 1 line, 2 glyph, 3 picture, 4 glass, 5 and 6 blurring)
 layout(location = 4) in vec4 clip;    // left, top, right, bottom
 
 layout(set = 1, binding = 0) uniform Frame { vec2 size; float scale; float unused; };

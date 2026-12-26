@@ -208,7 +208,31 @@ export type Screen {
     glyph_rows: i32
     sampler: *var Sampler
     smooth: *var Sampler // for pictures, which may be made larger or smaller
+    format: i32
+    behind: Vec[Canvas]  // for glass: the window so far, and smaller and smaller ones to blur it
 }
+
+// Before which shape something has to be blurred, how often, and with which shapes
+type Blurring { glass: usize, steps: usize, shapes: usize } can Copy
+
+type Canvas { texture: *var Texture, width: u32, height: u32 } can Copy
+
+const Glass: f32 = 4.0
+const Smaller: f32 = 5.0
+const Larger: f32 = 6.0
+// Stands for "what is behind the glass" where pictures have their numbers
+const Behind: u32 = 0xFFFFFFFF
+
+// How often the window is made half as large to blur it. More often reaches further.
+steps_of(blur: f32): usize {
+    var steps = 1usize
+    while reach_of(steps) < blur and steps < 6 { steps += 1 }
+    steps
+}
+reach_of(steps: usize): f32 = 3.0 * f32(1u32 << u32(steps))
+
+// A shape that fills all it is drawn on, except what is outside of `part`
+whole(kind: f32, edge: [f32; 4], part: [f32; 4]): Shape = Shape(0.0, 0.0, 1.0, 1.0, [1.0; 4], edge, 0.0, 0.0, 0.0, kind, part)
 
 // Pictures that apps draw. They have numbers, because the app makes and drops
 // them at times when nothing can be sent to the card.
@@ -342,7 +366,7 @@ export open(title: str?, width: i32, height: i32): Screen? {
         var smooth_info = SamplerInfo(1, 1, 0, 2, 2, 2, 0.0, 0.0, 0, 0.0, 0.0, false, false, 0)
         let smooth = create_sampler(device, edit smooth_info)
         if sampler.is_null() or smooth.is_null() { return None }
-        Some(Screen(device, window, pipeline, null, null, 0, null, 0, sampler, smooth))
+        Some(Screen(device, window, pipeline, null, null, 0, null, 0, sampler, smooth, format, Vec[Canvas].new()))
     }
 }
 
@@ -471,26 +495,36 @@ Screen has {
         }
     }
 
-    // Draws the shapes. All between two pictures are drawn at once.
-    draw_all(self, drawing: *var Drawing, shapes: [Shape]) {
+    // Draws the shapes from `first` up to `end`. All between two pictures are
+    // drawn at once.
+    draw_all(self, drawing: *var Drawing, shapes: [Shape], first: usize, end: usize) {
         trust "all of these belong to this screen" {
             var letters = TextureSampler(self.glyphs, self.sampler)
             bind_samplers(drawing, 0, edit letters, 1)
             bind_samplers(drawing, 1, edit letters, 1)
-            var (start, shown) = (0usize, 0u32)
-            for (i, s) in shapes.enumerate() {
-                if s.kind != 3.0 { continue }
-                let number = u32(s.border)
+            var (start, shown) = (first, 0u32)
+            for i in first..<end {
+                let s = shapes[i]
+                // Letters after glass need their picture again.
+                let after = shown == Behind and s.kind != Glass
+                if s.kind != 3.0 and s.kind != Glass and not after { continue }
+                let number = if s.kind == Glass { Behind } else if s.kind == 3.0 { u32(s.border) } else { 0 }
                 if number == shown { continue }
                 if i > start { draw_shapes(drawing, 4, u32(i - start), 0, u32(start)) }
                 start = i
                 shown = number
-                if Album.sent.get(number) is Some(t) {
+                if after { bind_samplers(drawing, 0, edit letters, 1) }
+                if number == Behind {
+                    var sharp = TextureSampler(self.behind[0].texture, self.smooth)
+                    bind_samplers(drawing, 0, edit sharp, 1)
+                    var picture = TextureSampler(self.behind[1].texture, self.smooth)
+                    bind_samplers(drawing, 1, edit picture, 1)
+                } else if Album.sent.get(number) is Some(t) {
                     var picture = TextureSampler(t, self.smooth)
                     bind_samplers(drawing, 1, edit picture, 1)
                 }
             }
-            if shapes.len > start { draw_shapes(drawing, 4, u32(shapes.len - start), 0, u32(start)) }
+            if end > start { draw_shapes(drawing, 4, u32(end - start), 0, u32(start)) }
         }
     }
 
@@ -511,33 +545,160 @@ Screen has {
         self.room = room
     }
 
+    // Sends the shapes, and the glyphs and pictures that are new.
+    send(edit self, commands: *var Commands, shapes: [Shape]) {
+        if shapes.is_empty() { return }
+        self.make_room(shapes.len)
+        let size = shapes.len * mem.size_of[Shape]()
+        trust "there is room for all shapes" {
+            copy_shapes(map(self.device, self.upload, true), shapes, size)
+            unmap(self.device, self.upload)
+            let copying = begin_copy(commands)
+            var from = TransferPlace(self.upload, 0)
+            var to = BufferPart(self.shapes, 0, u32(size))
+            upload(copying, edit from, edit to, true)
+            glyphs.with_atlas(atlas => self.send_glyphs(copying, atlas))
+            self.send_pictures(copying)
+            end_copy(copying)
+        }
+    }
+
+    // Makes the textures that glass needs, for a window of this many pixels.
+    make_behind(edit self, width: u32, height: u32, steps: usize) {
+        if self.behind.len > steps and self.behind[0].width == width and self.behind[0].height == height { return }
+        self.drop_behind()
+        for i in 0..=steps {
+            let (w, h) = ((width >> u32(i)).max(1), (height >> u32(i)).max(1))
+            trust "the device exists as long as the screen" {
+                var info = TextureInfo(0, self.format, 3, w, h, 1, 1, 0, 0)
+                self.behind.push(Canvas(create_texture(self.device, edit info), w, h))
+            }
+        }
+    }
+
+    drop_behind(edit self) {
+        for c in self.behind { trust "the card keeps it until nothing uses it" { release_texture(self.device, c.texture) } }
+        self.behind.clear()
+    }
+
+    // Draws one shape that fills a texture with another one.
+    fill_from(self, commands: *var Commands, from: usize, to: usize, shape: usize) {
+        trust "both textures belong to this screen" {
+            var target = Target(self.behind[to].texture, 0, 0, [0.0; 4], 2, 0, null, 0, 0, false, false)
+            let drawing = begin_drawing(commands, edit target, 1, null)
+            self.prepare(drawing)
+            var letters = TextureSampler(self.glyphs, self.sampler)
+            bind_samplers(drawing, 0, edit letters, 1)
+            var picture = TextureSampler(self.behind[from].texture, self.smooth)
+            bind_samplers(drawing, 1, edit picture, 1)
+            draw_shapes(drawing, 4, 1, 0, u32(shape))
+            end_drawing(drawing)
+        }
+    }
+
+    prepare(self, drawing: *var Drawing) {
+        trust "all of these belong to this screen" {
+            bind_pipeline(drawing, self.pipeline)
+            var place = BufferPlace(self.shapes, 0)
+            bind_buffers(drawing, 0, edit place, 1)
+        }
+    }
+
+    // Like `paint`, after the shapes are on the card, for a window with glass.
+    // The card can't read what it is drawing on. So all that is behind the
+    // glass goes to another texture first, which is then blurred.
+    paint_glass(
+        self, commands: *var Commands, texture: *var Texture, shapes: [Shape], clear: [f32; 4], size: [f32; 4], plan: [Blurring]
+    ) {
+        trust "all of these belong to this screen" {
+            var done = 0usize
+            for b in plan {
+                var target = Target(self.behind[0].texture, 0, 0, clear, if done == 0 { 1 } else { 0 }, 0, null, 0, 0, false, false)
+                let drawing = begin_drawing(commands, edit target, 1, null)
+                self.prepare(drawing)
+                set_uniforms(commands, 0, size, 16)
+                self.draw_all(drawing, shapes, done, b.glass)
+                end_drawing(drawing)
+                done = b.glass
+                set_uniforms(commands, 0, [1.0, 1.0, 1.0, 0.0], 16)
+                for i in 0..<b.steps { self.fill_from(commands, i, i + 1, b.shapes + i) }
+                for i in 1..<b.steps { self.fill_from(commands, b.steps + 1 - i, b.steps - i, b.shapes + b.steps + i - 1) }
+            }
+            // The last part goes to the window, on a copy of what there is.
+            var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
+            let drawing = begin_drawing(commands, edit target, 1, null)
+            self.prepare(drawing)
+            set_uniforms(commands, 0, [1.0, 1.0, 1.0, 0.0], 16)
+            var letters = TextureSampler(self.glyphs, self.sampler)
+            bind_samplers(drawing, 0, edit letters, 1)
+            var picture = TextureSampler(self.behind[0].texture, self.sampler)
+            bind_samplers(drawing, 1, edit picture, 1)
+            draw_shapes(drawing, 4, 1, 0, u32(shapes.len - 1))
+            set_uniforms(commands, 0, size, 16)
+            self.draw_all(drawing, shapes, done, plan[0].shapes)
+            end_drawing(drawing)
+        }
+    }
+
+    // Adds the shapes that blur what is behind glass, and says when to use them.
+    plan_glass(edit self, edit shapes: Vec[Shape], width: f32, height: f32, scale: f32): Vec[Blurring] {
+        var plan = Vec[Blurring].new()
+        let count = shapes.len
+        var i = 0usize
+        while i < count {
+            if shapes[i].kind != Glass { i += 1; continue }
+            // Glass next to glass shares what is behind it.
+            let glass = i
+            var (part, blur) = ([1.0f32, 1.0, 0.0, 0.0], 0.0f32)
+            while i < count and shapes[i].kind == Glass {
+                let s = shapes[i]
+                blur = blur.max(s.blur * scale)
+                let mirror = s.edge[0]
+                let right = if mirror > s.x { (s.x + s.w).max(2.0 * mirror - s.x) } else { s.x + s.w }
+                part = [part[0].min(s.x / width), part[1].min(s.y / height), part[2].max(right / width), part[3].max((s.y + s.h) / height)]
+                i += 1
+            }
+            // Only that part is blurred, and as much around it as can be seen in it.
+            let steps = steps_of(blur)
+            // Between two numbers of steps, the points are closer together.
+            let far = 0.5 * (blur / reach_of(steps)).max(0.5).min(1.0)
+            let (more_x, more_y) = (blur * 3.0 / (width * scale), blur * 3.0 / (height * scale))
+            part = [(part[0] - more_x).max(0.0), (part[1] - more_y).max(0.0), (part[2] + more_x).min(1.0), (part[3] + more_y).min(1.0)]
+            self.make_behind(u32((width * scale).round().max(1.0)), u32((height * scale).round().max(1.0)), steps)
+            plan.push(Blurring(glass, steps, shapes.len))
+            for k in 0..<steps {
+                let to = self.behind[k + 1]
+                shapes.push(whole(Smaller, [far / f32(to.width), far / f32(to.height), 0.0, 0.0], part))
+            }
+            for k in 1..<steps {
+                let from = self.behind[steps + 1 - k]
+                shapes.push(whole(Larger, [far / f32(from.width), far / f32(from.height), 0.0, 0.0], part))
+            }
+        }
+        if not plan.is_empty() { shapes.push(whole(3.0, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0])) }
+        plan
+    }
+
     // Puts all shapes on a texture, the first one at the bottom.
     paint(
         edit self, commands: *var Commands, texture: *var Texture, shapes: [Shape], clear: [f32; 4],
         width: f32, height: f32, scale: f32
     ) {
+        if shapes.any(s => s.kind == Glass) {
+            var more = Vec[Shape].from(shapes)
+            let plan = self.plan_glass(edit more, width, height, scale)
+            self.send(commands, more)
+            self.paint_glass(commands, texture, more, clear, [width, height, scale, 0.0], plan)
+            return
+        }
+        self.send(commands, shapes)
         trust "all of these belong to this screen" {
-            if shapes.len > 0 {
-                self.make_room(shapes.len)
-                let size = shapes.len * mem.size_of[Shape]()
-                copy_shapes(map(self.device, self.upload, true), shapes, size)
-                unmap(self.device, self.upload)
-                let copying = begin_copy(commands)
-                var from = TransferPlace(self.upload, 0)
-                var to = BufferPart(self.shapes, 0, u32(size))
-                upload(copying, edit from, edit to, true)
-                glyphs.with_atlas(atlas => self.send_glyphs(copying, atlas))
-                self.send_pictures(copying)
-                end_copy(copying)
-            }
             var target = Target(texture, 0, 0, clear, 1, 0, null, 0, 0, false, false)
             let drawing = begin_drawing(commands, edit target, 1, null)
             if shapes.len > 0 {
-                bind_pipeline(drawing, self.pipeline)
-                var place = BufferPlace(self.shapes, 0)
-                bind_buffers(drawing, 0, edit place, 1)
+                self.prepare(drawing)
                 set_uniforms(commands, 0, [width, height, scale, 0.0], 16)
-                self.draw_all(drawing, shapes)
+                self.draw_all(drawing, shapes, 0, shapes.len)
             }
             end_drawing(drawing)
         }
@@ -594,6 +755,7 @@ Screen has {
                 release_transfer(self.device, self.upload)
             }
             if not self.glyphs.is_null() { release_texture(self.device, self.glyphs) }
+            for c in self.behind { release_texture(self.device, c.texture) }
             for (_, t) in Album.sent { release_texture(self.device, t) }
             Album.sent = Map[u32, *var Texture].new()
             release_sampler(self.device, self.sampler)

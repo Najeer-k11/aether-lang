@@ -1,6 +1,6 @@
 # A file explorer in AETHER
 
-A list or tiles, previews of pictures, search, and the usual work with files. Everything moves: files glide to their new places, and a picture grows out of its small one. Written in AETHER, on top of [`std.ui`](../../spec/07-stdlib.md#12a-user-interfaces).
+A list or tiles, previews of pictures, search, and the usual work with files. Everything moves: files glide to their new places, and a picture grows out of its small one. The bar with the places is made of glass, and the files shine through it. Written in AETHER, on top of [`std.ui`](../../spec/07-stdlib.md#12a-user-interfaces).
 
 ```sh
 cd compiler && cargo build --release
