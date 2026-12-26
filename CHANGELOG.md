@@ -12,7 +12,7 @@ The first release. This is young software: expect changes and missing parts.
 
 **The compiler needs a C compiler to build programs**: `gcc` or `clang` on Linux, and one of [MinGW-w64](https://www.mingw-w64.org) on Windows. [How to install it](https://github.com/Najeer-k11/aether-lang/blob/v0.1.0/docs/getting-started.md#1-install).
 
-**The apps** need the libraries of Debian 13, Ubuntu 25.04, Arch or something newer, and a graphics driver with Vulkan.
+**The apps** need SDL 3.4 or newer, as in Ubuntu 26.04 and Arch, [some more libraries](https://github.com/Najeer-k11/aether-lang/blob/v0.1.0/docs/getting-started.md#4-the-first-app-with-a-window), libpng, libdeflate, libturbojpeg and libwebp, and a graphics driver with Vulkan.
 
 What there is:
 

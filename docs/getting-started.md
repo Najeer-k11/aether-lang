@@ -17,7 +17,7 @@ curl -L https://github.com/Najeer-k11/aether-lang/releases/latest/download/aethe
 ~/.local/bin/aetherc            # shows what it can do
 ```
 
-It is in `~/.local/bin`, which many systems have in the `PATH` already, and its library in `~/.local/lib/aether`. The terminal, the code editor and the file explorer are in `aether-apps-linux-x86_64.tar.gz`, which is unpacked the same way. They need [more libraries](#4-the-first-app-with-a-window).
+It is in `~/.local/bin`, which many systems have in the `PATH` already, and its library in `~/.local/lib/aether`. The terminal, the code editor and the file explorer are in `aether-apps-linux-x86_64.tar.gz`, which is unpacked the same way. They need [the libraries for windows](#4-the-first-app-with-a-window), and libpng, libdeflate, libturbojpeg and libwebp for pictures.
 
 ### From source
 
@@ -131,9 +131,9 @@ Windows need a few libraries and a graphics driver with Vulkan:
 |---|---|
 | Arch | `sudo pacman -S clang sdl3 freetype2 harfbuzz fontconfig fribidi` |
 | Fedora | `sudo dnf install clang SDL3-devel freetype-devel harfbuzz-devel fontconfig-devel fribidi-devel` |
-| Debian 13, Ubuntu 25.04 | `sudo apt install clang libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev` |
+| Ubuntu 26.04 | `sudo apt install clang libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev` |
 
-Arch and Ubuntu 26.04 have been tested so far.
+SDL has to be version 3.4 or newer, so Debian 13 and Ubuntu 25.04 are too old. Arch and Ubuntu 26.04 have been tested so far.
 
 Write this into `counter.ae`:
 

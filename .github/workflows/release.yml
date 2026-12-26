@@ -45,6 +45,8 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CC: gcc # The clang of Visual Studio, which is found first, can't do it.
     defaults:
       run:
         shell: pwsh
@@ -71,12 +73,12 @@ jobs:
           path: aether-windows-x86_64.zip
           if-no-files-found: error
 
-  # The terminal, the editor and the file explorer, for Linux only. Debian 13 is
-  # the oldest system that has all of their libraries.
+  # The terminal, the editor and the file explorer, for Linux only. They need
+  # SDL 3.4, which Debian 13 and Ubuntu 25.04 don't have yet.
   apps:
     needs: linux
     runs-on: ubuntu-latest
-    container: debian:trixie
+    container: ubuntu:26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -84,6 +86,8 @@ jobs:
         with:
           name: linux
       - name: Build
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
           apt-get install -y --no-install-recommends clang libc6-dev libsdl3-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
