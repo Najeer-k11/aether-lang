@@ -1516,9 +1516,9 @@ impl Interp {
                         self.store(inst, base, place, v, to)?;
                     }
                 }
-                Rvalue::Borrow { place: from, how, .. } => {
+                Rvalue::Borrow { place: from, how, edit, .. } => {
                     let to = inst.locals[place.local as usize].ty;
-                    let v = self.borrow(inst, base, from, *how, to)?;
+                    let v = self.borrow(inst, base, from, *edit, *how, to)?;
                     self.store(inst, base, place, v, to)?;
                 }
                 Rvalue::Call { args, region, info, .. } => {
@@ -1950,7 +1950,7 @@ impl Interp {
 
     // ---- Values -----------------------------------------------------------
 
-    fn borrow(&mut self, inst: &Inst, base: u32, place: &Place, how: How, to: Ty) -> Run<Value> {
+    fn borrow(&mut self, inst: &Inst, base: u32, place: &Place, edit: bool, how: How, to: Ty) -> Run<Value> {
         let from = match how {
             How::Plain(t) => self.ty(inst, t),
             How::OptField(step) => {
@@ -1963,6 +1963,18 @@ impl Interp {
             }
             How::Skip => return Ok(Value::Gone),
         };
+        // Who may edit a variable that is a view itself may also replace it.
+        if edit && from == to && matches!(self.kind(to), TyKind::Str | TyKind::Slice(_)) {
+            let mut place = place.clone();
+            if place.proj.last() == Some(&Proj::Deref(Pointer::View)) {
+                place.proj.pop();
+            }
+            if let Loc::Cell(p) = self.resolve(inst, base, &place)?
+                && !matches!(self.heap.get(&p)?, Value::Gone)
+            {
+                return Ok(Value::Ref(p));
+            }
+        }
         let mut loc = self.resolve(inst, base, place)?;
         // `e` in `catch { e -> ... }` is the error alone.
         if let Loc::Cell(p) = &loc
