@@ -3,7 +3,7 @@
 import core.mem
 import std.ui
 
-export type Spring { export at: f32, export to: f32, speed: f32 } can Copy, Debug
+export type Spring { export at: f32, export to: f32, export speed: f32 } can Copy, Debug
 
 Spring has {
     export new(at: f32): Spring = Spring(at, at, 0.0)

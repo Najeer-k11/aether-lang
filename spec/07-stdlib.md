@@ -171,6 +171,7 @@ main() ! ui.WindowError {
 - **Frames only happen when needed:** after input, after `ui.redraw()`, and while `ui.animate()` is called in every frame. In between, other tasks run.
 - **No click is lost.** Each press and release gets a frame of its own, however short it is. Mouse movements are combined.
 - **Drawing:** `background`, `fill`, `outline`, `shadow`, `circle`, `line`. What is drawn later is on top. Positions don't depend on the pixels of the display: on a sharp display, everything is drawn with more pixels.
+- **Glass:** `ui.glass(place, tint, blur: 90, radius: 24, rim: 26)` is a pane through which all that was drawn before it can be seen, blurred. The `rim` is how wide the round edge is, which bends the light like a lens. Next to a list there is often nothing behind a bar; with `mirror: x`, it shows what is on the right of that line, as if it went on under the glass.
 - **Layout:** `column` puts things below each other and `row` next to each other, so nothing needs a position:
 
   ```aether

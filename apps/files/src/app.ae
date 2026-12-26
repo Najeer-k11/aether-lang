@@ -59,7 +59,7 @@ export type App {
     export meter: Meter
 }
 
-const SideWide: f32 = 208.0
+const SideWide: f32 = 220.0
 const Top: f32 = 56.0
 const Heads: f32 = 32.0
 
@@ -584,9 +584,11 @@ App has {
     }
 
     draw_side(edit self, active: bool) {
-        let area = Rect(0.0, 0.0, SideWide, ui.size().y)
-        ui.fill(area, art.Side)
-        ui.draw_text("Files", Point(20.0, 17.0), art.Ink, Font(size: 17.0, weight: 700))
+        // A pane of glass. The files go on under it, mirrored.
+        let area = Rect(8.0, 8.0, SideWide - 16.0, ui.size().y - 16.0)
+        ui.shadow(area.moved(0.0, 3.0), ui.Black.alpha(0.35), blur: 16.0, radius: 24.0)
+        ui.glass(area, art.Side.mix(ui.White, 0.08).alpha(0.34), blur: 90.0, radius: 24.0, rim: 26.0, mirror: SideWide - 8.0)
+        ui.draw_text("Files", Point(28.0, 21.0), art.Ink, Font(size: 17.0, weight: 700))
         // The longest place that contains this folder
         var here = Nobody
         for (n, p) in self.places.enumerate() {
@@ -598,13 +600,17 @@ App has {
             self.pill.to = f32(here)
         }
         let pill = self.pill.step(17.0)
-        ui.fill(Rect(8.0, ui.whole_pixels(Top + pill * 40.0), SideWide - 16.0, 38.0), art.Chosen, radius: 10.0)
+        // A drop: it gets longer while it moves, and then round again.
+        let longer = (self.pill.speed.abs() * 1.1).min(16.0)
+        let drop = Rect(16.0, ui.whole_pixels(Top + pill * 40.0) - longer / 2.0, SideWide - 32.0, 38.0 + longer).inset(longer * 0.12)
+        ui.fill(drop, ui.White.alpha(0.13), radius: 19.0)
+        ui.outline(drop, ui.White.alpha(0.16), radius: 19.0)
         var target = Nobody
         for n in 0..<self.places.len {
-            let place = Rect(8.0, Top + f32(n) * 40.0, SideWide - 16.0, 38.0)
+            let place = Rect(16.0, Top + f32(n) * 40.0, SideWide - 32.0, 38.0)
             let over = active and ui.hovered(place)
             let light = self.lights.of(u64(100 + n), over)
-            if light > 0.0 and n != here { ui.fill(place, ui.White.alpha(0.05 * light), radius: 10.0) }
+            if light > 0.0 and n != here { ui.fill(place, ui.White.alpha(0.07 * light), radius: 19.0) }
             let near = (1.0 - (pill - f32(n)).abs()).max(0.0)
             art.sign(self.places[n].sign, Point(place.x + 21.0, place.y + 19.0), art.Accent.mix(art.Ink, near))
             words.at_middle(self.places[n].name, place.x + 42.0, place.y + 19.0, art.Ink.alpha(0.8 + 0.2 * near), Font(size: 14.0, weight: 500))
@@ -620,7 +626,6 @@ App has {
         let whole = ui.size()
         let middle = Top / 2.0
         let left = SideWide
-        ui.fill(Rect(left, 0.0, whole.x - left, Top + Heads), art.Paper)
         if self.button(1, Back, Point(left + 26.0, middle), not self.past.is_empty(), active) { self.go_back() }
         if self.button(2, Ahead, Point(left + 62.0, middle), not self.future.is_empty(), active) { self.go_ahead() }
         if self.button(3, Up, Point(left + 98.0, middle), self.now.path != "/", active) { self.go_up() }
@@ -867,8 +872,9 @@ App has {
         if active { self.use_mouse() }
         self.now.roll(area, self.grid, active and not i.ctrl)
         self.draw_folder(active)
-        self.draw_top(active)
+        // Before the top, so that its words don't shine through the glass
         self.draw_side(active)
+        self.draw_top(active)
         self.draw_menu()
 
         var outside = false

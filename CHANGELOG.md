@@ -1,5 +1,9 @@
 # Changes
 
+## Not released yet
+
+- `ui.glass` draws a pane of glass: what is behind it shines through, blurred, and its rim bends the light like a lens. The sidebar of the file explorer is made of it.
+
 ## 0.1.0 (2026-12-26)
 
 The first release. This is young software: expect changes and missing parts.
