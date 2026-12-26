@@ -16,13 +16,15 @@ A program goes through these steps, from the first to the last:
 
 It writes exactly the same C code as the Rust one, also for itself. So it can build itself, and the result is the same program again.
 
-It only runs on Linux so far: to start the C compiler, `compile.ae` asks the system for things that Windows doesn't have. The programs that the Rust one builds do run on Windows.
+It runs on Linux and on Windows. What it asks of the system, such as starting the C compiler and listing a directory, is in [`runtime.h`](../compiler/std/runtime.h) for both, and it reaches that through `extern "c"`.
 
-Before the Rust one can go, two of its commands have to follow: `run`, which runs a program without building it, and `check --lines`, which editors use. A C compiler will still be needed.
+It has all commands of the Rust one. `run` builds a program in a temporary place and starts it, so it needs a C compiler, and the Rust one doesn't. `check --lines` is what editors use.
+
+[`bootstrap/aetherc.c`](../bootstrap/) is the C code that it writes for itself. With it, a C compiler is all that is needed to build the compiler. [`tests/suite.ae`](../tests/suite.ae) tests it without the Rust one.
 
 ```sh
-cd compiler && cargo build --release && cd ..
-compiler/target/release/aetherc build aetherc -o own-aetherc
+mkdir -p bin && cc -std=gnu2x -O1 -fwrapv -fno-strict-aliasing -w -o bin/aetherc bootstrap/aetherc.c -lm
+bin/aetherc build aetherc -o own-aetherc     # it builds itself
 ./own-aetherc tree examples/01_hello.ae      # the syntax tree of a file
 ./own-aetherc tokens examples/01_hello.ae
 ./own-aetherc ast examples/01_hello.ae       # what the next steps get

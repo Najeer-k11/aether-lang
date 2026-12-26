@@ -17,6 +17,7 @@
 mod body;
 mod glue;
 mod library;
+mod steady;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
@@ -208,7 +209,8 @@ pub fn generate(p: Program, code: Code, sources: &[Source]) -> Result<Compiled, 
     }
     let links: String = g.libraries.iter().map(|l| format!(" -l{l}")).collect();
     let note = if links.is_empty() { String::new() } else { format!("/* Needs{links} */\n") };
-    Ok(Compiled { code: format!("{note}{RUNTIME}\n{}\n{}\n{}", g.types, g.heads, g.code), libraries: g.libraries })
+    let (more, code) = steady::second_versions(g.code);
+    Ok(Compiled { code: format!("{note}{RUNTIME}\n{}\n{}{more}\n{code}", g.types, g.heads), libraries: g.libraries })
 }
 
 /// A string literal of C

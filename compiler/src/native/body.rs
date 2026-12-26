@@ -76,6 +76,9 @@ struct Slot {
     /// The caller tells whether there is an old value.
     out: bool,
     param: bool,
+    /// An `edit` slice of which the function uses a copy of its own, so that
+    /// the C compiler knows that writing an element doesn't change its length
+    near: bool,
     /// Whether a generator had another item
     has: bool,
     special: Special,
@@ -413,6 +416,7 @@ impl Gen<'_> {
                 flag,
                 out: param && sig.params[i - 1].0 == Convention::Out && self.drops(ty),
                 param,
+                near: false,
                 has: false,
                 special: if tasks { Special::Tasks } else { Special::No },
                 moved: if flag { moved.remove(&(i as Local)).unwrap_or_default() } else { Vec::new() },
@@ -421,7 +425,35 @@ impl Gen<'_> {
         let result = slots[0].ty;
         let views = |k: &TyKind| matches!(k, TyKind::Str | TyKind::Slice(_) | TyKind::RegionPtr(_));
         let gives_views = slots[0].view || body.subscript || self.p.types.contains(result, &views);
-        Frame { source, map, slots, out: String::new(), is_drop, gives_views, stops, ends: String::new(), plain: HashSet::new() }
+        let mut ends = String::new();
+        if held.is_empty() && !gives_views && !self.drops(result) {
+            for i in self.near_slices(sig) {
+                slots[i].near = true;
+                let _ = write!(ends, "*from{i} = near{i}; ");
+            }
+        }
+        Frame { source, map, slots, out: String::new(), is_drop, gives_views, stops, ends, plain: HashSet::new() }
+    }
+
+    /// The `edit` parameters that are slices, if nothing that the function can
+    /// reach is able to keep a pointer to one of them. Such things, closures
+    /// and generators, have to be cleaned up.
+    fn near_slices(&mut self, sig: &Sig) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (i, (c, ty)) in sig.params.iter().enumerate() {
+            if !matches!(c, Convention::Edit | Convention::Out) {
+                continue;
+            }
+            let element = match self.kind(*ty) {
+                TyKind::Slice(e) if *c == Convention::Edit => Some(*e),
+                _ => None,
+            };
+            if self.drops(element.unwrap_or(*ty)) {
+                return Vec::new();
+            }
+            found.extend(element.map(|_| i + 1));
+        }
+        found
     }
 
     fn finish(&mut self, f: Frame, head: String, start: String) {
@@ -441,6 +473,9 @@ impl Gen<'_> {
                 let _ = writeln!(out, "    {c} l0 = {zero};");
             } else if !l.param {
                 let _ = writeln!(out, "    {c}{} l{i};", if l.pointer { "*" } else { "" });
+            }
+            if l.near {
+                let _ = writeln!(out, "    {c} near{i} = *l{i}; {c}* from{i} = l{i}; l{i} = &near{i};");
             }
             if l.storage {
                 let _ = writeln!(out, "    {c} s{i};");

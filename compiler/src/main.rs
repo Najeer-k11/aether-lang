@@ -226,8 +226,8 @@ fn build(args: &[String]) -> ExitCode {
     let name = path.canonicalize().ok().and_then(|p| p.file_stem().map(PathBuf::from)).unwrap_or("program".into());
     let mut to = to.unwrap_or_else(|| if emit { name.with_extension("c") } else { name });
     // Windows only starts a program if its name ends like this.
-    if cfg!(windows) && !emit && to.extension().is_none() {
-        to.set_extension("exe");
+    if cfg!(windows) && !emit && !to.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        to.as_mut_os_string().push(".exe");
     }
     let done = if emit { std::fs::write(&to, &code.code).map_err(|e| e.to_string()) } else { compile(&code, &to) };
     match done {

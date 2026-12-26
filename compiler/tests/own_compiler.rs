@@ -378,7 +378,7 @@ fn reads_like_the_other_one() {
     let sources = [right, wrong, below("../examples")].concat();
     let upset = upset(&place, &sources);
     let mut count = [0, 0];
-    for file in upset.iter().take(500) {
+    for file in upset.iter().take(1000) {
         let (graphs, errors, _) = say(rust, "mir", std::slice::from_ref(file));
         count[errors.is_empty() as usize] += !graphs.is_empty() as usize;
     }

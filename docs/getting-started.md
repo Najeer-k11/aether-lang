@@ -2,36 +2,42 @@
 
 ## 1. Install
 
-AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a recent [Rust](https://rustup.rs) (tested with 1.99) to build its compiler, and `clang` or `gcc`, which turn your programs into native ones.
+AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a C compiler, `gcc` or `clang`, and nothing else. It builds the compiler once, and later turns your programs into native ones.
+
+| System | Command |
+|---|---|
+| Debian, Ubuntu | `sudo apt install gcc` |
+| Arch | `sudo pacman -S gcc` |
+
+In a copy of this repository:
 
 ```sh
-git clone https://github.com/Najeer-k11/aether-lang.git
-cd aether-lang/compiler
-cargo build --release
+mkdir bin
+cc -std=gnu2x -O1 -fwrapv -fno-strict-aliasing -w -o bin/aetherc bootstrap/aetherc.c -lm
+bin/aetherc            # shows what it can do
 ```
 
-The compiler is one file, `target/release/aetherc`. Put it where your shell finds it:
+`bootstrap/aetherc.c` is the compiler, as the C code that it writes for itself. `bin/aetherc` finds the library in `compiler/std`, so the copy of the repository has to stay. Add `bin` to your `PATH`, and `aetherc` works everywhere. If the library is somewhere else, `AETHER_LIBRARY` says where.
+
+The compiler can build itself again from its source, which then takes more time to make it faster:
 
 ```sh
-mkdir -p ~/.local/bin
-cp target/release/aetherc ~/.local/bin/
-aetherc            # shows what it can do
+bin/aetherc build aetherc -o bin/aetherc-new && mv bin/aetherc-new bin/aetherc
 ```
 
-If the shell says "command not found", add `~/.local/bin` to your `PATH`.
+There is also the first compiler, written in Rust: `cd compiler && cargo build --release` makes `compiler/target/release/aetherc`. It takes the same commands, and its `run` needs no C compiler. Only the tests need it.
 
 ### On Windows
 
-The compiler is built the same way, with Rust for Windows. `aetherc check` and `aetherc run` then work at once.
+The C compiler has to be the gcc or clang of [MinGW-w64](https://www.mingw-w64.org), with its `bin` directory in your `PATH`. It was tested with gcc from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-x86_64-gcc`, then `C:\msys64\mingw64\bin`) and with clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). The clang of Visual Studio can't do it; if that one is found first, set `CC` to the other one.
 
-`aetherc build` needs the gcc or clang of [MinGW-w64](https://www.mingw-w64.org), with its `bin` directory in your `PATH`. It was tested with gcc from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-x86_64-gcc`, then `C:\msys64\mingw64\bin`) and with clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). The clang of Visual Studio can't do it; if that one is found first, set `CC` to the other one.
+In a copy of this repository, in PowerShell:
 
 ```powershell
-git clone https://github.com/Najeer-k11/aether-lang.git
-cd aether-lang\compiler
-cargo build --release
-.\target\release\aetherc.exe run ..\examples\01_hello.ae
-.\target\release\aetherc.exe build ..\examples\04_types.ae -o types    # makes types.exe
+mkdir bin
+gcc -std=gnu2x -O1 -fwrapv -fno-strict-aliasing -w -o bin\aetherc.exe bootstrap\aetherc.c -lm -lws2_32
+bin\aetherc.exe run examples\01_hello.ae
+bin\aetherc.exe build examples\04_types.ae -o types    # makes types.exe
 .\types.exe
 ```
 
@@ -67,7 +73,7 @@ Hello, world!
 1 to 10 is 55
 ```
 
-`run` is good for trying things: it starts at once, but is slow at heavy work. `build` makes a small, fast program that needs nothing else to run.
+`run` is good for trying things: it builds the program in a temporary place, starts it and removes it again. `build` makes a small, fast program that stays, and that needs nothing else to run.
 
 | Command | What it does |
 |---|---|

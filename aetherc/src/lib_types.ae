@@ -313,7 +313,9 @@ Gen has {
                 let (e, k, v) = try self.entry(t)
                 var one = self.copy_at("n->k", "e->k", k)
                 one.push_str(self.copy_at("n->v", "e->v", v))
-                "*to = (ae_map){{0}}; AE_ENTRIES({e}, p, e) {{ struct {e}* n = ae_add_entry(to, e->hash, sizeof *n); {one}}}"
+                let rehash = self.rehash(e, k)
+                let hash: String = if self.plain_key(k) { "{rehash}(e)" } else { say("e->hash") }
+                "*to = (ae_map){{0}}; AE_ENTRIES({e}, p, e) {{ struct {e}* n = ae_add_entry(to, {hash}, sizeof *n, {rehash}); {one}}}"
             }
             _ -> fail NoCode
         }
@@ -358,9 +360,29 @@ Gen has {
         let name: String = "Entry{k.n}_{v.n}"
         if self.is_new(name) {
             let (ck, cv) = (self.c(k), self.c(v))
-            self.put_type("struct {name} {{ uint64_t hash; {ck} k; {cv} v; }};")
+            let hash = if self.plain_key(k) { "" } else { "uint64_t hash; " }
+            self.put_type("struct {name} {{ {hash}{ck} k; {cv} v; }};")
         }
         (move name, k, v)
+    }
+
+    // Whether hashing a key is as cheap as reading its hash from memory
+    export plain_key(self, k: Ty): bool = when self.kind(k) {
+        Int(_) | Bool | Char -> true
+        _ -> false
+    }
+
+    // The function that hashes the key of an entry again, if entries don't
+    // have their hash
+    export rehash(edit self, e: str, k: Ty): String {
+        if not self.plain_key(k) { return say("0") }
+        let name: String = "hash_{e}"
+        if self.is_new(name) {
+            let hash = self.hash_at("((const struct {e}*)e)->k", k, "ae_seed[0]")
+            self.put_head("static uint64_t {name}(const void* e);")
+            self.put_code("static uint64_t {name}(const void* e) {{ return {hash}; }}")
+        }
+        name
     }
 
     export slot_of(edit self, t: Ty): (String, Ty) ! NotWritten {
@@ -379,12 +401,13 @@ Gen has {
         let name: String = "find_{e}"
         if self.is_new(name) {
             let (c, equal) = (self.c(k), self.equal_at("e->k", "(*k)", k))
-            let hash = self.hash_at("(*k)", k, "0x51ed270b7a1fu")
+            let hash = self.hash_at("(*k)", k, "ae_seed[0]")
             let head: String = "static struct {e}* {name}(ae_map* m, {c}* k, uint64_t* hash)"
+            let same = if self.plain_key(k) { "" } else { "e->hash == h && " }
             self.put_head("{head};")
             self.put_code("""
                 {head} {{
-                    uint64_t h = {hash} | 1;
+                    uint64_t h = {hash};
                     *hash = h;
                     ae_table* t = m->table;
                     if (!t) return 0;
@@ -394,7 +417,7 @@ Gen has {
                         if ((n ^ (uint32_t)(h >> 32)) & ~(uint32_t)t->mask) continue;
                         n &= (uint32_t)t->mask;
                         struct {e}* e = (struct {e}*)t->entries + (n - 1);
-                        if (e->hash == h && {equal}) return e;
+                        if ({same}!ae_gone(t, n - 1) && {equal}) return e;
                     }}
                 }}
                 """)

@@ -1069,3 +1069,197 @@ main() {
 //> end
 //> drop number 7
 //> drop number 0
+//// maps and sets without what was removed
+// Numbers as keys don't have their hash in the map, texts do.
+check[K: Hash + Eq + Copy + Debug](keys: [K]) {
+    var m = Map[K, i32].new()
+    var s = Set[K].new()
+    for (i, k) in keys.enumerate() {
+        m.insert(copy k, i32(i))
+        s.insert(copy k)
+    }
+    for (i, k) in keys.enumerate() {
+        if i % 3 == 0 { m.remove(k) }
+        if i % 2 == 0 { s.remove(k) }
+    }
+    print("{m.len} {s.len} {m.remove(keys[0]).is_none()} {m.contains(keys[0])} {m.get(keys[1]) else -1}")
+    // One that was removed comes back at the end, also after the map has grown.
+    m.insert(copy keys[0], 1000)
+    let other = copy m
+    for (i, k) in keys.enumerate() { if i % 3 == 1 { m.remove(k) } }
+    for k in keys { if not m.contains(k) { m.insert(copy k, 7) } }
+    var sum = 0
+    for v in m.values() { sum += v }
+    var left = 0
+    for (k, v) in other.each() { left += v }
+    var found = 0
+    for k in keys { if s.contains(k) { found += 1 } }
+    print("{m.len} {sum} {other.len} {left} {found}")
+    m.insert(copy keys[2], 5)
+    print("{m.get(keys[0]) else -1} {m.get(keys[2]) else -1} {other.get(keys[2]) else -1}")
+}
+main() {
+    var numbers = Vec[i64].new()
+    var texts = Vec[String].new()
+    for i in 0..<1000 {
+        numbers.push(i64(i) * 4_294_967_296 - 7)
+        texts.push("key {i}")
+    }
+    check(numbers)
+    check(texts)
+    check(['a', 'b', 'c', 'd'])
+    check([1u128, 2, 3, 170_141_183_460_469_231_731_687_303_715_884_105_727])
+    var small = Map[bool, i32].new()
+    small.insert(true, 1)
+    small.insert(false, 2)
+    small.remove(true)
+    small.insert(true, 3)
+    print("{small:?}")
+}
+//> 666 500 true false 1
+//> 1000 172162 667 333667 500
+//> 1000 5 2
+//> 666 500 true false 1
+//> 1000 172162 667 333667 500
+//> 1000 5 2
+//> 2 2 true false 1
+//> 4 1016 3 1003 2
+//> 1000 5 2
+//> 2 2 true false 1
+//> 4 1016 3 1003 2
+//> 1000 5 2
+//> {false: 2, true: 3}
+//// slices that several functions change
+fill(edit v: [i32], edit w: [i32]) {
+    for edit x in v { x += 1 }
+    for i in 0..<w.len { w[i] = v[i] * 2 }
+}
+last(edit v: [i32], n: usize): i32 = v[n]
+main() {
+    var a = [1, 2, 3, 4]
+    var b = [0, 0]
+    fill(edit a, edit b)
+    print("{a:?} {b:?}")
+    print(last(edit a, 4))
+}
+//> [2, 3, 4, 5] [4, 6]
+//! index 4 is out of bounds: the length is 4
+//? 101
+//// sums in loops, up to the largest number and past it
+// Sums in loops are checked once for the largest number, or each time.
+triangle(n: usize): usize = n * (n + 1) / 2
+scaled(i: i32, by: i32): i32 = (i + 3) * by / 7
+cellSTOP(i: i64, n: i64): i64 = i * n + 1
+half(i: u64, x: f64): f64 = f64(i * i + 1) * x
+sums(n: usize, k: usize): usize {
+    var sum: usize = 0
+    for i in 0..<n { sum = triangle(i + k) ^ sum }
+    sum
+}
+signs(from: i32, to: i32, by: i32): i32 {
+    var all = 0
+    for i in from..<to { all = scaled(i, by) ^ all }
+    all
+}
+small(n: u8): u8 {
+    var last: u8 = 0
+    for i in 0..<n { last = i * 3 + 1 }
+    last
+}
+wide(xs: [f64], step: usize): f64 {
+    var sum = 0.0
+    for i in 0..<20 { sum += xs[i * step] }
+    sum
+}
+main() {
+    print("{sums(5, 1)} {sums(1000, 7)} {sums(0, 1)}")
+    var named = 0.0
+    for i in 0i64..<100 { named += f64(cellSTOP(i, 7)) }
+    print(named)
+    // The largest number whose square fits, and what is just below the limit
+    print(sums(12, 4_294_967_280))
+    print("{signs(0, 100, 5)} {signs(-50, 50, 3)} {signs(0, 40, -9)} {signs(5, 5, 1)}")
+    print("{small(20)} {small(85)}")
+    var x = 0.0
+    for i in 0..<30u64 { x += half(i, 0.5) }
+    print(x)
+    let xs = Vec[f64].filled(0.25, len: 100)
+    print(wide(xs, 5))
+    print(signs(0, 1000, 3_000_000))
+}
+//> 1 346860 0
+//> 34750
+//> 116
+//> 111 -23 32 0
+//> 58 253
+//> 4292.5
+//> 5
+//! 716 * 3000000 doesn't fit in `i32`
+//? 101
+//// numbers and letters as text
+// Numbers become text and text becomes numbers, also at the limits.
+main() {
+    for x in [0.0, 0.5, 1.5, 2.5, 0.125, 0.375, -0.0005, 1e15, 123456789012345.6, 4503599627370496.5, 1e22, 1e-7, 0.1, 100.0, 1234.5, 5e-324] {
+        print("{x} {x:?} {x:.0} {x:.2} {x:.3} {x:.18}")
+    }
+    // Next to a power of two, the shortest text isn't always the nearest one.
+    for x in [5.684341886080802e-14, 5.960464477539063e-8, 6.189700196426902e26, 0.25] { print("{x:?}") }
+    let below = parse[f64]("7.678447687145630e-239") else 0.0
+    print("{below:?}")
+    for t in ["1.", ".5", "-0", "00012.500", "9007199254740993", "0.1", "1e5", "-12.25", "123456789.123456789", ".", "1..2", "+1", ""] {
+        print("{t}: {parse[f64](t) else -99.0}")
+    }
+    for t in ["2147483647", "2147483648", "-2147483648", "-2147483649", "-", "12a", "000000000000000000000000007", "-0"] {
+        print("{t}: {parse[i32](t) else -99} {parse[u8](t) else 99}")
+    }
+    print("{parse[i64]("9223372036854775807") else 0} {parse[i64]("9223372036854775808") else 0} {parse[u64]("18446744073709551615") else 0}")
+    for t in ["", "AbC xyZ @[`{{09", "ABCDEFGHÄbcdefgh", "Straße ÉÀ", "ǅ"] { print("[{t.to_lowercase()}] [{t.to_uppercase()}]") }
+}
+//> 0 0.0 0 0.00 0.000 0.000000000000000000
+//> 0.5 0.5 0 0.50 0.500 0.500000000000000000
+//> 1.5 1.5 2 1.50 1.500 1.500000000000000000
+//> 2.5 2.5 2 2.50 2.500 2.500000000000000000
+//> 0.125 0.125 0 0.12 0.125 0.125000000000000000
+//> 0.375 0.375 0 0.38 0.375 0.375000000000000000
+//> -0.0005 -0.0005 -0 -0.00 -0.001 -0.000500000000000000
+//> 1000000000000000 1000000000000000.0 1000000000000000 1000000000000000.00 1000000000000000.000 1000000000000000.000000000000000000
+//> 123456789012345.6 123456789012345.6 123456789012346 123456789012345.59 123456789012345.594 123456789012345.593750000000000000
+//> 4503599627370496 4503599627370496.0 4503599627370496 4503599627370496.00 4503599627370496.000 4503599627370496.000000000000000000
+//> 10000000000000000000000 1e22 10000000000000000000000 10000000000000000000000.00 10000000000000000000000.000 10000000000000000000000.000000000000000000
+//> 0.0000001 1e-7 0 0.00 0.000 0.000000100000000000
+//> 0.1 0.1 0 0.10 0.100 0.100000000000000006
+//> 100 100.0 100 100.00 100.000 100.000000000000000000
+//> 1234.5 1234.5 1234 1234.50 1234.500 1234.500000000000000000
+//> 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005 5e-324 0 0.00 0.000 0.000000000000000000
+//> 5.684341886080802e-14
+//> 5.960464477539063e-8
+//> 6.189700196426902e26
+//> 0.25
+//> 7.67844768714563e-239
+//> 1.: 1
+//> .5: 0.5
+//> -0: -0
+//> 00012.500: 12.5
+//> 9007199254740993: 9007199254740992
+//> 0.1: 0.1
+//> 1e5: 100000
+//> -12.25: -12.25
+//> 123456789.123456789: 123456789.12345679
+//> .: -99
+//> 1..2: -99
+//> +1: -99
+//> : -99
+//> 2147483647: 2147483647 99
+//> 2147483648: -99 99
+//> -2147483648: -2147483648 99
+//> -2147483649: -99 99
+//> -: -99 99
+//> 12a: -99 99
+//> 000000000000000000000000007: 7 7
+//> -0: 0 0
+//> 9223372036854775807 0 18446744073709551615
+//> [] []
+//> [abc xyz @[`{09] [ABC XYZ @[`{09]
+//> [abcdefghäbcdefgh] [ABCDEFGHÄBCDEFGH]
+//> [straße éà] [STRASSE ÉÀ]
+//> [ǆ] [Ǆ]

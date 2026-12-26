@@ -1,0 +1,41 @@
+// The notes: one per line of a file.
+import std.{fs, io}
+
+export type Store { path: String, export notes: Vec[String] }
+
+Store has {
+    // Reads the notes of a file. A file that isn't there has none.
+    export open(path: str): Store ! io.Error {
+        var notes = Vec[String].new()
+        if fs.exists(path) {
+            let text = try fs.read_text(path)
+            for line in text.lines() { if not line.is_empty() { notes.push(String.from(line)) } }
+        }
+        Store(String.from(path), move notes)
+    }
+
+    // Keeps one more note, and returns how many there are now. The file is
+    // replaced at once or not at all, so it is never half written.
+    export add(edit self, note: str): usize ! io.Error {
+        var one_line = String.new()
+        for c in note.trim().chars() { one_line.push(if c == '\n' or c == '\r' { ' ' } else { c }) }
+        var text = String.new()
+        for n in self.notes {
+            text.push_str(n)
+            text.push('\n')
+        }
+        text.push_str(one_line)
+        text.push('\n')
+        try fs.write_atomic(self.path, text.bytes())
+        // Only a note that is in the file is kept here too.
+        self.notes.push(move one_line)
+        self.notes.len
+    }
+
+    // All notes with their numbers, one per line
+    export list(self): String {
+        var text = String.new()
+        for (i, n) in self.notes.enumerate() { text.write_fmt("{i + 1}. {n}\n") }
+        text
+    }
+}

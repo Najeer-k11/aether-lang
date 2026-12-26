@@ -2,6 +2,7 @@
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
 #ifdef _WIN32
+#define _CRT_RAND_S
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,6 +17,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -766,13 +768,20 @@ AE_COLD __attribute__((noreturn)) static void ae_bad_index(int64_t i, size_t len
     ae_trap(at, "index %lld is out of bounds: the length is %zu", (long long)i, len);
 }
 
-static inline size_t ae_at(uint64_t i, size_t len, const char* at) {
-    if (AE_UNLIKELY(i >= len)) {
-        if ((int64_t)i < 0) ae_trap(at, "index %llu is out of bounds: the length is %zu", (unsigned long long)i, len);
-        ae_bad_index((int64_t)i, len, at);
-    }
-    return i;
+AE_COLD __attribute__((noreturn)) static void ae_bad_position(uint64_t i, size_t len, const char* at) {
+    if ((int64_t)i < 0) ae_trap(at, "index %llu is out of bounds: the length is %zu", (unsigned long long)i, len);
+    ae_bad_index((int64_t)i, len, at);
 }
+
+// Not a function: the C compiler combines the address of an element with the
+// field that is read before it looks into functions, and then it doesn't see
+// that `xs[i].a` and `xs[i].b` are in the same element.
+#define ae_at(i, len, at) ({                                             \
+    uint64_t index_ = (i);                                               \
+    size_t len_ = (len);                                                 \
+    if (AE_UNLIKELY(index_ >= len_)) ae_bad_position(index_, len_, at);  \
+    (size_t)index_;                                                      \
+})
 
 static inline size_t ae_at_wide(i128 i, size_t len, const char* at) {
     if (AE_UNLIKELY(i < 0 || i >= (i128)len)) ae_bad_index((int64_t)i, len, at);
@@ -874,13 +883,53 @@ static void ae_put_base(ae_vec* b, u128 n, unsigned base, bool upper) {
     ae_put(b, end, (size_t)(text + 129 - end));
 }
 
+static double ae_strtod(const char* s, char** end, bool narrow) {
+    if (narrow) return strtof(s, end);
+    double x = strtod(s, end);
+#ifdef _WIN32
+    // The one of MinGW gives a power of two for some texts that are nearer to
+    // the number below it.
+    int e;
+    if (fabs(frexp(x, &e)) == 0.5) x = (double)strtold(s, end);
+#endif
+    return x;
+}
+
+// These are exact as `double`, so dividing by one of them rounds only once.
+static const double ae_tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
 // The fewest digits that read back as the same number: `0.d1d2d3... * 10^e`
 static int ae_shortest(double x, bool narrow, char* digits, int* e) {
     char s[40];
+    // Most numbers in programs have few digits. If `m / 10^k` is the number,
+    // and `m` has 15 digits at most, no other number that short is.
+    for (int k = 0; !narrow && x >= 1e-5 && k <= 20 && x * ae_tens[k] < 1e15; k++) {
+        uint64_t m = (uint64_t)(x * ae_tens[k] + 0.5);
+        if ((double)m / ae_tens[k] != x) continue;
+        int n = 0;
+        for (uint64_t left = m; left; left /= 10) n++;
+        *e = n - k;
+        for (; m % 10 == 0; m /= 10) n--;
+        for (int i = n; i; m /= 10) digits[--i] = (char)('0' + m % 10);
+        return n;
+    }
     int least = narrow ? 6 : 15, most = narrow ? 9 : 17;
+    if (x < (narrow ? 0x1p-126 : 0x1p-1022)) least = 1; // the smallest numbers have fewer digits
     for (int p = least; p <= most; p++) {
         snprintf(s, sizeof s, "%.*e", p - 1, x);
-        if (p == most || (narrow ? strtof(s, 0) == (float)x : strtod(s, 0) == x)) break;
+        if (p == most || ae_strtod(s, 0, narrow) == x) break;
+        // Below a power of two, numbers are closer together than above it. The
+        // next larger text can be the number when the nearest one isn't.
+        int half;
+        if (frexp(x, &half) != 0.5) continue;
+        for (char* c = p > 1 ? s + p : s; ; c--) {
+            if (*c == '.') continue;
+            if (*c != '9') { ++*c; break; }
+            *c = '0';
+            if (c == s) break;
+        }
+        if (s[0] != '0' && ae_strtod(s, 0, narrow) == x) break;
     }
     int n = 0;
     char* c = s;
@@ -920,6 +969,27 @@ static void ae_put_float(ae_vec* b, double x, bool narrow, int mode) {
 static void ae_put_fixed(ae_vec* b, double x, int precision) {
     if (isnan(x)) { ae_put(b, "NaN", 3); return; }
     if (isinf(x)) { ae_put(b, x < 0 ? "-inf" : "inf", x < 0 ? 4 : 3); return; }
+    uint64_t bits, by = 1;
+    memcpy(&bits, &x, 8);
+    // The number is `m * 2^-shift`. Usually `m * 10^precision` fits into 128
+    // bits, so it can be rounded without losing anything.
+    int shift = 1075 - (int)(bits >> 52 & 2047);
+    if (precision <= 18 && shift >= 1 && shift <= 127 && shift != 1075) {
+        for (int i = 0; i < precision; i++) by *= 10;
+        u128 all = (u128)((bits & (((uint64_t)1 << 52) - 1)) | (uint64_t)1 << 52) * by;
+        u128 whole = all >> shift, rest = all - (whole << shift), half = (u128)1 << (shift - 1);
+        whole += rest > half || (rest == half && (whole & 1));
+        if (whole <= UINT64_MAX) {
+            char text[32], *end = text + 32, *s = end;
+            uint64_t left = (uint64_t)whole;
+            for (int i = 0; i < precision; i++, left /= 10) *--s = (char)('0' + left % 10);
+            if (precision) *--s = '.';
+            do *--s = (char)('0' + left % 10); while (left /= 10);
+            if (bits >> 63) *--s = '-';
+            ae_put(b, s, (size_t)(end - s));
+            return;
+        }
+    }
     int n = snprintf(0, 0, "%.*f", precision, x);
     ae_reserve(b, (size_t)n + 1, 1);
     snprintf((char*)b->data + b->len, (size_t)n + 1, "%.*f", precision, x);
@@ -961,6 +1031,7 @@ static inline uint32_t ae_decode(const unsigned char* p, size_t* i) {
 
 static inline void ae_put_char(ae_vec* b, uint32_t c) {
     char s[4];
+    if (AE_LIKELY(c < 0x80)) { ae_put_byte(b, (char)c); return; }
     ae_put(b, s, (size_t)ae_encode(c, s));
 }
 
@@ -1043,7 +1114,17 @@ static bool ae_in_ranges(uint32_t c, const uint32_t (*ranges)[2], size_t n) {
 // each with up to three new ones.
 static ae_vec ae_change_case(ae_slice s, const uint32_t (*table)[4], size_t n) {
     ae_vec out = {0};
-    for (size_t i = 0; i < s.len;) {
+    // The table begins with `A` or `a`. Up to the first character that isn't
+    // ASCII, only one bit of the 26 letters changes.
+    const unsigned char* p = s.ptr;
+    size_t start = 0;
+    while (s.len - start >= 8 && !(ae_load_8((const char*)p + start) & 0x8080808080808080u)) start += 8;
+    while (start < s.len && p[start] < 0x80) start++;
+    ae_reserve(&out, s.len, 1);
+    unsigned char first = (unsigned char)table[0][0], *to = out.data;
+    for (size_t i = 0; i < start; i++) to[i] = (unsigned char)(p[i] ^ ((unsigned char)(p[i] - first) < 26 ? 32 : 0));
+    out.len = start;
+    for (size_t i = start; i < s.len;) {
         uint32_t c = ae_decode(s.ptr, &i);
         size_t lo = 0, hi = n;
         while (lo < hi) {
@@ -1175,6 +1256,17 @@ static bool ae_parse_int(ae_slice s, bool is_signed, u128 most, u128 least, i128
     i = negative;
     if (i >= s.len) return false;
     u128 n = 0, limit = negative ? least : most;
+    if (s.len - i <= 18) {
+        // Nothing overflows here, so one comparison at the end is enough.
+        uint64_t few = 0;
+        for (; i < s.len; i++) {
+            if (p[i] < '0' || p[i] > '9') return false;
+            few = few * 10 + (uint64_t)(p[i] - '0');
+        }
+        if (few > limit) return false;
+        *out = negative ? -(i128)few : (i128)few;
+        return true;
+    }
     for (; i < s.len; i++) {
         if (p[i] < '0' || p[i] > '9') return false;
         unsigned d = (unsigned)(p[i] - '0');
@@ -1187,6 +1279,24 @@ static bool ae_parse_int(ae_slice s, bool is_signed, u128 most, u128 least, i128
 
 static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
     if (s.len == 0) return false;
+    // Few digits, and maybe a point: the digits and the power of ten are
+    // exact, so one division gives the nearest number.
+    const char* p = s.ptr;
+    size_t i = p[0] == '-', count = 0, behind = 0;
+    uint64_t m = 0;
+    bool point = false;
+    for (; !narrow && i < s.len && m < (uint64_t)1 << 49; i++) {
+        if (p[i] == '.' && !point) { point = true; continue; }
+        if (p[i] < '0' || p[i] > '9') break;
+        m = m * 10 + (uint64_t)(p[i] - '0');
+        count++;
+        behind += point;
+    }
+    if (count && i == s.len && m <= (uint64_t)1 << 53 && behind <= 22) {
+        *out = (double)m / ae_tens[behind];
+        if (p[0] == '-') *out = -*out;
+        return true;
+    }
     char small[64], *text = s.len < 64 ? small : ae_alloc(s.len + 1), *end;
     memcpy(text, s.ptr, s.len);
     text[s.len] = 0;
@@ -1198,7 +1308,7 @@ static bool ae_parse_float(ae_slice s, double* out, bool narrow) {
         if (*c >= '0' && *c <= '9') digits = true;
         else if (!(*c == '.' || *c == 'e' || *c == 'E' || ((*c == '-' || *c == '+') && c > word && (c[-1] == 'e' || c[-1] == 'E')))) ok = false;
     }
-    *out = narrow ? strtof(text, &end) : strtod(text, &end);
+    *out = ae_strtod(text, &end, narrow);
     ok = ok && digits && *end == 0 && end != text;
     if (s.len >= 64) ae_free(text);
     return ok;
@@ -1425,10 +1535,31 @@ AE_SORT(ae_sort_64, uint64_t)
 
 // ---- Hashing --------------------------------------------------------------
 
+// Different in each process, so that nobody can prepare keys that all lead to
+// the same place of a map. The first is where every hash starts.
+static uint64_t ae_seed[2];
+
+static void ae_make_seed(void) {
+#ifdef _WIN32
+    unsigned parts[4];
+    for (int i = 0; i < 4; i++) if (rand_s(&parts[i])) ae_trap("start", "the system gives no random numbers");
+    memcpy(ae_seed, parts, sizeof ae_seed);
+#else
+    size_t got = 0;
+    while (got < sizeof ae_seed) {
+        ssize_t n = getrandom((char*)ae_seed + got, sizeof ae_seed - got, 0);
+        if (n < 0 && errno != EINTR) ae_trap("start", "the system gives no random numbers");
+        if (n > 0) got += (size_t)n;
+    }
+#endif
+    ae_seed[1] |= 1;
+}
+
+// Every bit of the product counts, the upper half too. Without the seed,
+// nobody can tell which numbers give the same result.
 static inline uint64_t ae_mix(uint64_t h, uint64_t x) {
-    h ^= x;
-    h *= 0x9E3779B97F4A7C15u;
-    return h ^ h >> 32;
+    u128 product = (u128)(h ^ x) * ae_seed[1];
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
 }
 
 static inline uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
@@ -1445,38 +1576,49 @@ static inline uint64_t ae_mix_bytes(uint64_t h, ae_slice s) {
 
 // ---- Maps and pools -------------------------------------------------------
 
-// Entries are in the order in which they were added, and begin with their
-// hash, which is 0 for one that was removed. `index` has the number of an
-// entry plus one, at the place that its hash leads to. The bits above are from
-// the hash, so that most wrong entries needn't be looked at.
-typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; } ae_table;
+// Entries are in the order in which they were added. They begin with their
+// hash, except if the key is a plain number: hashing that again is faster than
+// reading more memory. `index` has the number of an entry plus one, at the
+// place that its hash leads to. The bits above are from the hash, so that most
+// wrong entries needn't be looked at. `gone` has a bit for each entry that was
+// removed, and is null until the first one is. `last` is the entry that `get`
+// has found last, or null: programs often change what they have just looked at.
+typedef struct { size_t used, cap, mask; uint32_t* index; char* entries; uint64_t* gone; void* last; } ae_table;
+// Gives the hash of an entry that doesn't have it, or is null if all have it.
+typedef uint64_t (*ae_rehash)(const void*);
 typedef struct { size_t len; ae_table* table; } ae_map;
 typedef struct { size_t len; ae_vec slots, free; } ae_pool;
 
+static inline bool ae_gone(const ae_table* t, size_t i) {
+    return AE_UNLIKELY(t->gone != 0) && t->gone[i / 64] >> (i % 64) & 1;
+}
+
 #define AE_ENTRIES(E, m, e) \
     for (size_t i_ = 0; (m)->table && i_ < (m)->table->used; i_++) \
-        for (struct E* e = (struct E*)(m)->table->entries + i_; e && e->hash; e = 0)
+        for (struct E* e = ae_gone((m)->table, i_) ? 0 : (struct E*)(m)->table->entries + i_; e; e = 0)
 
 static void ae_free_table(ae_table* t) {
     if (!t) return;
     ae_free(t->index);
     ae_free(t->entries);
+    ae_free(t->gone);
     ae_free(t);
 }
 
 // Makes room for one more, and leaves out what was removed.
-AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
+AE_COLD static void ae_grow_table(ae_map* m, size_t size, ae_rehash rehash) {
     ae_table* old = m->table;
     size_t cap = 8;
     while (cap < m->len * 2 || cap == m->len) cap *= 2;
     if (cap > UINT32_MAX / 4) ae_trap("memory", "there is no memory for %zu entries", cap);
     ae_table* t = ae_alloc(sizeof *t);
-    *t = (ae_table){0, cap, cap * 2 - 1, ae_zeroed(cap * 2 * sizeof(uint32_t)), ae_alloc(cap * size)};
+    *t = (ae_table){0, cap, cap * 2 - 1, ae_zeroed(cap * 2 * sizeof(uint32_t)), ae_alloc(cap * size), 0, 0};
     for (size_t i = 0; old && i < old->used; i++) {
+        if (ae_gone(old, i)) continue;
         char* e = old->entries + i * size;
         uint64_t hash;
-        memcpy(&hash, e, 8);
-        if (!hash) continue;
+        if (rehash) hash = rehash(e);
+        else memcpy(&hash, e, 8);
         memcpy(t->entries + t->used * size, e, size);
         size_t at = (hash >> 7) & t->mask;
         while (t->index[at]) at = (at + 1) & t->mask;
@@ -1487,11 +1629,11 @@ AE_COLD static void ae_grow_table(ae_map* m, size_t size) {
 }
 
 // The caller fills in the entry that this gives.
-static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
-    if (!m->table || m->table->used == m->table->cap) ae_grow_table(m, size);
+static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size, ae_rehash rehash) {
+    if (!m->table || m->table->used == m->table->cap) ae_grow_table(m, size, rehash);
     ae_table* t = m->table;
     char* e = t->entries + t->used * size;
-    memcpy(e, &hash, 8);
+    if (!rehash) memcpy(e, &hash, 8);
     size_t at = (hash >> 7) & t->mask;
     while (t->index[at]) at = (at + 1) & t->mask;
     t->index[at] = (uint32_t)++t->used | ((uint32_t)(hash >> 32) & ~(uint32_t)t->mask);
@@ -1501,8 +1643,11 @@ static void* ae_add_entry(ae_map* m, uint64_t hash, size_t size) {
 
 // The entry keeps its place in the index, so that others are still found.
 static void ae_remove_entry(ae_map* m, void* e, size_t size) {
-    (void)size;
-    memset(e, 0, 8);
+    ae_table* t = m->table;
+    size_t i = (size_t)((char*)e - t->entries) / size;
+    if (!t->gone) t->gone = ae_zeroed((t->cap + 63) / 64 * sizeof *t->gone);
+    t->gone[i / 64] |= (uint64_t)1 << (i % 64);
+    t->last = 0;
     m->len--;
 }
 
@@ -2358,6 +2503,7 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     for (int i = 0; i < argc; i++) argv[i] = ae_w32_narrow(wide[i]);
     ae_argc = argc;
     ae_argv = argv;
+    ae_make_seed();
     // Or every `\n` would become `\r\n`.
     for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
     ae_out.lines = isatty(1);
@@ -2390,6 +2536,7 @@ static void ae_on_fault(int signal, siginfo_t* info, void* context) {
 static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_argc = argc;
     ae_argv = argv;
+    ae_make_seed();
     ae_out.lines = isatty(1);
     atexit(ae_flush); // a C function may end the program
     clock_gettime(CLOCK_MONOTONIC, &ae_started);
@@ -2417,3 +2564,283 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     return ae_status;
 }
 #endif
+
+// ---- Other programs and directories ---------------------------------------
+
+// What a compiler asks of the system. A program reaches these through
+// `extern "c"`, by their names, so they are kept even if nothing here uses
+// them. Paths have `/` everywhere.
+#define AE_SYS __attribute__((used)) static
+
+#ifdef _WIN32
+// One line with all words, with quotes as programs there take them apart
+static char* ae_w32_quoted(char* to, const char* word) {
+    *to++ = '"';
+    for (const char* c = word;; c++) {
+        size_t slashes = 0;
+        for (; *c == '\\'; c++) slashes++;
+        if (*c == '"' || !*c) slashes = slashes * 2 + (*c == '"');
+        while (slashes--) *to++ = '\\';
+        if (!*c) break;
+        *to++ = *c;
+    }
+    *to++ = '"';
+    return to;
+}
+
+static HANDLE ae_w32_output(const char* path, DWORD usual) {
+    SECURITY_ATTRIBUTES passed_on = {sizeof passed_on, 0, true};
+    if (!path) return GetStdHandle(usual);
+    wchar_t* wide = ae_w32_wide(path);
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &passed_on, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    free(wide);
+    return file;
+}
+
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given, const char* output, const char* errors) {
+    (void)program; // the first word
+    size_t room = 1;
+    for (char** w = words; *w; w++) room += strlen(*w) * 2 + 3;
+    char *line = malloc(room), *to = line;
+    if (!line) return -1;
+    for (char** w = words; *w; w++) {
+        if (w != words) *to++ = ' ';
+        to = ae_w32_quoted(to, *w);
+        // Windows only finds a program in a directory if `\` stands between them.
+        for (char* c = line; w == words && c < to; c++) if (*c == '/') *c = '\\';
+    }
+    *to = 0;
+    wchar_t* wide = ae_w32_wide(line);
+    free(line);
+    SECURITY_ATTRIBUTES passed_on = {sizeof passed_on, 0, true};
+    HANDLE from = GetStdHandle(STD_INPUT_HANDLE), into = 0;
+    if (given && !CreatePipe(&from, &into, &passed_on, 0)) {
+        free(wide);
+        return -1;
+    }
+    if (given) SetHandleInformation(into, HANDLE_FLAG_INHERIT, 0); // or the input would never end
+    ae_flush();
+    STARTUPINFOW start = {.cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = from,
+                          .hStdOutput = ae_w32_output(output, STD_OUTPUT_HANDLE), .hStdError = ae_w32_output(errors, STD_ERROR_HANDLE)};
+    PROCESS_INFORMATION child;
+    // A file for its output that can't be made counts as a start that failed.
+    bool ready = (!output || start.hStdOutput != INVALID_HANDLE_VALUE) && (!errors || start.hStdError != INVALID_HANDLE_VALUE);
+    bool started = ready && CreateProcessW(0, wide, 0, 0, true, 0, 0, 0, &start, &child);
+    DWORD e = ready ? GetLastError() : ERROR_ACCESS_DENIED;
+    free(wide);
+    if (given) CloseHandle(from);
+    if (output && start.hStdOutput != INVALID_HANDLE_VALUE) CloseHandle(start.hStdOutput);
+    if (errors && start.hStdError != INVALID_HANDLE_VALUE) CloseHandle(start.hStdError);
+    if (!started) {
+        if (given) CloseHandle(into);
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? -2 : -1;
+    }
+    for (size_t sent = 0; given && sent < size;) {
+        DWORD n = 0, most = size - sent > (1u << 20) ? 1u << 20 : (DWORD)(size - sent);
+        if (!WriteFile(into, input + sent, most, &n, 0)) break; // it may stop reading early
+        sent += n;
+    }
+    if (given) CloseHandle(into);
+    DWORD status = 1;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &status);
+    CloseHandle(child.hProcess);
+    CloseHandle(child.hThread);
+    return status > 255 ? 255 : (int32_t)status; // a program that broke has a huge number there
+}
+
+typedef struct { HANDLE search; WIN32_FIND_DATAW found; bool first; char name[MAX_PATH * 4]; } ae_w32_folder;
+
+AE_SYS void* ae_sys_open_folder(const char* path) {
+    size_t n = strlen(path);
+    char* all = malloc(n + 3);
+    ae_w32_folder* f = calloc(1, sizeof *f);
+    if (!all || !f) return 0;
+    memcpy(all, path, n);
+    memcpy(all + n, "/*", 3);
+    wchar_t* wide = ae_w32_wide(all);
+    f->search = FindFirstFileW(wide, &f->found);
+    f->first = true;
+    free(all);
+    free(wide);
+    if (f->search != INVALID_HANDLE_VALUE) return f;
+    free(f);
+    return 0;
+}
+
+AE_SYS const char* ae_sys_next_entry(void* folder) {
+    ae_w32_folder* f = folder;
+    if (!f->first && !FindNextFileW(f->search, &f->found)) return 0;
+    f->first = false;
+    WideCharToMultiByte(CP_UTF8, 0, f->found.cFileName, -1, f->name, sizeof f->name, 0, 0);
+    return f->name;
+}
+
+AE_SYS int32_t ae_sys_close_folder(void* folder) {
+    ae_w32_folder* f = folder;
+    FindClose(f->search);
+    free(f);
+    return 0;
+}
+
+// A path of Windows as text, with `/`. Returns its length, or -1.
+static int64_t ae_w32_path(const wchar_t* wide, char* to, size_t room) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, to, (int)room, 0, 0);
+    if (n <= 0) return -1;
+    for (char* c = to; *c; c++) if (*c == '\\') *c = '/';
+    return n - 1;
+}
+
+AE_SYS int64_t ae_sys_program(char* to, size_t room) {
+    static wchar_t wide[32768];
+    DWORD n = GetModuleFileNameW(0, wide, 32768);
+    return n && n < 32768 ? ae_w32_path(wide, to, room) : -1;
+}
+
+AE_SYS const char* ae_sys_whole_path(const char* path, char* to) {
+    static wchar_t whole[32768];
+    wchar_t* wide = ae_w32_wide(path);
+    DWORD n = GetFullPathNameW(wide, 32768, whole, 0);
+    bool there = n && n < 32768 && GetFileAttributesW(whole) != INVALID_FILE_ATTRIBUTES;
+    free(wide);
+    return there && ae_w32_path(whole, to, 4096) >= 0 ? to : 0;
+}
+
+AE_SYS void ae_sys_more_stack(void) {} // the C compiler has a fixed stack there
+AE_SYS void ae_sys_usual_stack(void) {}
+
+AE_SYS int32_t ae_sys_make_folder(const char* path) {
+    wchar_t* wide = ae_w32_wide(path);
+    bool made = CreateDirectoryW(wide, 0);
+    free(wide);
+    return made ? 0 : -1;
+}
+
+AE_SYS int32_t ae_sys_remove_folder(const char* path) {
+    wchar_t* wide = ae_w32_wide(path);
+    bool gone = RemoveDirectoryW(wide);
+    free(wide);
+    return gone ? 0 : -1;
+}
+AE_SYS const char* ae_sys_suffix(void) { return ".exe"; }
+AE_SYS int32_t ae_sys_id(void) { return (int32_t)GetCurrentProcessId(); }
+#else
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern char** environ;
+
+static int32_t ae_sys_started(const char* program, char** words, const uint8_t* input, size_t size, bool given, const char* output, const char* errors) {
+    posix_spawn_file_actions_t first;
+    int file = -1;
+    // A file for its output that can't be made counts as a start that failed,
+    // and must not look like a program that isn't there.
+    for (int i = 0; i < 2; i++) {
+        int made = (i ? errors : output) ? open(i ? errors : output, O_WRONLY | O_CREAT | O_TRUNC, 0666) : 0;
+        if (made < 0) return -1;
+        if (made) close(made);
+    }
+    posix_spawn_file_actions_init(&first);
+    if (output) posix_spawn_file_actions_addopen(&first, 1, output, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (errors) posix_spawn_file_actions_addopen(&first, 2, errors, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (given) {
+        // A file in memory, so that nothing waits for anything
+        file = memfd_create("input", MFD_CLOEXEC);
+        for (size_t sent = 0; file >= 0 && sent < size;) {
+            ssize_t n = write(file, input + sent, size - sent);
+            if (n <= 0 && errno != EINTR) break;
+            if (n > 0) sent += (size_t)n;
+        }
+        if (file < 0 || lseek(file, 0, SEEK_CUR) != (off_t)size || lseek(file, 0, SEEK_SET)) {
+            if (file >= 0) close(file);
+            posix_spawn_file_actions_destroy(&first);
+            return -1;
+        }
+        posix_spawn_file_actions_adddup2(&first, file, 0);
+    }
+    ae_flush();
+    pid_t child;
+    int status, result = posix_spawnp(&child, program, &first, 0, words, environ);
+    posix_spawn_file_actions_destroy(&first);
+    if (file >= 0) close(file);
+    if (result) return result == ENOENT ? -2 : -1;
+    while (waitpid(child, &status, 0) != child) if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+AE_SYS void* ae_sys_open_folder(const char* path) { return opendir(path); }
+
+AE_SYS const char* ae_sys_next_entry(void* folder) {
+    struct dirent* entry = readdir(folder);
+    return entry ? entry->d_name : 0;
+}
+
+AE_SYS int32_t ae_sys_close_folder(void* folder) { return closedir(folder); }
+AE_SYS int64_t ae_sys_program(char* to, size_t room) { return readlink("/proc/self/exe", to, room); }
+AE_SYS const char* ae_sys_whole_path(const char* path, char* to) { return realpath(path, to); }
+// A directory that is new, and that only this user can look into
+AE_SYS int32_t ae_sys_make_folder(const char* path) { return mkdir(path, 0700); }
+AE_SYS int32_t ae_sys_remove_folder(const char* path) { return rmdir(path); }
+
+// Code can be nested deeply, and a C compiler follows it by calling itself.
+// The programs that are started later get this limit too, until it is put back.
+static struct rlimit ae_sys_stack;
+static bool ae_sys_stack_changed;
+
+AE_SYS void ae_sys_more_stack(void) {
+    struct rlimit now;
+    if (getrlimit(RLIMIT_STACK, &now)) return;
+    ae_sys_stack = now;
+    ae_sys_stack_changed = true;
+    now.rlim_cur = now.rlim_max < ((rlim_t)1 << 30) ? now.rlim_max : (rlim_t)1 << 30;
+    setrlimit(RLIMIT_STACK, &now);
+}
+
+AE_SYS void ae_sys_usual_stack(void) {
+    if (ae_sys_stack_changed) setrlimit(RLIMIT_STACK, &ae_sys_stack);
+    ae_sys_stack_changed = false;
+}
+
+AE_SYS const char* ae_sys_suffix(void) { return ""; }
+AE_SYS int32_t ae_sys_id(void) { return (int32_t)getpid(); }
+#endif
+
+// Starts a program and waits for it. Its words begin with its name and end
+// with a null. `ae_sys_run` gives it `size` bytes to read; with the others it
+// reads what this program would read. `ae_sys_start_to` writes what it prints,
+// and what it says about errors, into two files. The result is its status, -1
+// if it can't be started, or -2 if there is no such program.
+AE_SYS int32_t ae_sys_run(const char* program, char** words, const uint8_t* input, size_t size) {
+    return ae_sys_started(program, words, input, size, true, 0, 0);
+}
+
+AE_SYS int32_t ae_sys_start(const char* program, char** words) { return ae_sys_started(program, words, 0, 0, false, 0, 0); }
+
+AE_SYS int32_t ae_sys_start_to(const char* program, char** words, const char* output, const char* errors) {
+    return ae_sys_started(program, words, 0, 0, false, output, errors);
+}
+
+// The whole input of this program as text with a zero at its end, which the
+// caller frees, or null if it can't be read.
+AE_SYS char* ae_sys_input(void) {
+    size_t len = 0, cap = 1 << 16;
+    char* all = malloc(cap);
+    while (all) {
+        ssize_t n = read(0, all + len, cap - len - 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) free(all);
+            if (n < 0) return 0;
+            break;
+        }
+        len += (size_t)n;
+        if (cap - len < 2) {
+            char* more = realloc(all, cap *= 2);
+            if (!more) free(all);
+            all = more;
+        }
+    }
+    if (all) all[len] = 0;
+    return all;
+}

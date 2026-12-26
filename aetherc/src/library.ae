@@ -2,15 +2,23 @@
 import core.ptr
 import std.{env, fs, io}
 
+// `runtime.h` has these, for Linux and for Windows.
 extern "c" {
-    open_folder(name: str): *var u8 = "opendir"
-    next_entry(folder: *var u8): *u8 = "readdir"
-    close_folder(folder: *var u8): i32 = "closedir"
-    link_target(path: str, edit to: [u8], size: usize): i64 = "readlink"
+    open_folder(name: str): *var u8 = "ae_sys_open_folder"
+    next_entry(folder: *var u8): *u8 = "ae_sys_next_entry"
+    close_folder(folder: *var u8): i32 = "ae_sys_close_folder"
+    own_path(edit to: [u8], size: usize): i64 = "ae_sys_program"
+    path_of(name: str, edit to: [u8]): *u8 = "ae_sys_whole_path"
+    suffix_of_programs(): *u8 = "ae_sys_suffix"
 }
 
-// Where the name starts in what `readdir` gives, on 64-bit Linux
-const NameAt: usize = 19
+// Programs end with `.exe` on Windows, and with nothing elsewhere.
+export suffix(): String = trust "the text is copied at once" { ptr.text(suffix_of_programs()) }
+
+export windows(): bool = not suffix().is_empty()
+
+// Windows also takes `\` between the parts of a path.
+between(b: u8, windows: bool): bool = b == b'/' or (windows and b == b'\\')
 
 // The parts that have only an interface, because the compiler knows them
 export const Interfaces: [str; 19] = [
@@ -33,19 +41,37 @@ export file_of(path: str): String {
 }
 
 // Where the library is: what `AETHER_LIBRARY` says, or `lib/aether` next to
-// the directory with the compiler
+// the directory with the compiler. In a copy of the repository, it is in
+// `compiler/std`.
 export folder(): String {
     if env.get("AETHER_LIBRARY") is Some(path) and not path.is_empty() { return String.from(path) }
     var b = [0u8; 4096]
-    let size = trust "there is room for this many bytes" { link_target("/proc/self/exe", edit b, 4096) }
+    let size = trust "there is room for this many bytes" { own_path(edit b, 4096) }
     let program = str.from_utf8(b[0..<usize(size.max(0))]) catch { _ -> "" }
-    "{parent(parent(program))}/lib/aether"
+    let above = parent(parent(program))
+    let installed: String = "{above}/lib/aether"
+    if is_folder(installed) { installed } else { "{above}/compiler/std" }
 }
 
 parent(path: str): str from path {
+    let windows = windows()
     var end = 0usize
-    for (i, b) in path.bytes().enumerate() { if b == b'/' { end = i } }
+    for (i, b) in path.bytes().enumerate() { if between(b, windows) { end = i } }
     path[0..<end]
+}
+
+// A directory for files that are only needed for a moment
+export temporary(): String {
+    let named = if windows() { env.get("TEMP") } else { env.get("TMPDIR") }
+    String.from(named else "/tmp")
+}
+
+// A path from the root on, without `.` and `..`, or nothing if it isn't there
+export whole(path: str): String? {
+    var b = [0u8; 4096]
+    let found = trust "there is room for the longest path" { not path_of(path, edit b).is_null() }
+    let end = b.as_slice().find([0]) else 0
+    if found { Some(String.from(str.from_utf8(b[0..<end]) else "")) } else { None }
 }
 
 // The names in a directory, or `None` if it isn't one
@@ -57,7 +83,7 @@ entries(path: str): Vec[String]? {
         repeat {
             let entry = next_entry(folder)
             if entry.is_null() { break }
-            let name = ptr.text(entry.offset(NameAt))
+            let name = ptr.text(entry)
             if name != "." and name != ".." { names.push(move name) }
         }
         close_folder(folder)
@@ -69,8 +95,9 @@ export is_folder(path: str): bool = entries(path).is_some()
 
 // `src/hello.ae` is `hello`.
 export module_name(path: str): String {
+    let windows = windows()
     var start = 0usize
-    for (i, b) in path.bytes().enumerate() { if b == b'/' { start = i + 1 } }
+    for (i, b) in path.bytes().enumerate() { if between(b, windows) { start = i + 1 } }
     let name = path[start..<path.len]
     var end = name.len
     for (i, b) in name.bytes().enumerate() { if b == b'.' and i > 0 { end = i } }

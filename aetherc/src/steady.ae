@@ -1,0 +1,461 @@
+// Loops that count don't have to check each sum for itself.
+//
+// `+`, `*` and `/` by a constant never get smaller if a number that goes in
+// gets larger, as long as none is negative. So if nothing overflows for the
+// last number that a loop counts to, nothing does for the others. A loop
+// whose sums are all like this gets a second version without checks. Before
+// the loop starts, the sums are done once for the last number: if they fit,
+// the second version runs, and if not, the first one, which stops the
+// program at the right place. The C compiler can do several rounds of the
+// second version at a time.
+//
+// C compilers find out by themselves that `i + 1` fits if `i` is less than
+// something. So this is only done if the counted number is multiplied, or
+// goes into a function that does.
+//
+// This works on the C code of whole functions, like `unroll`.
+import aetherc.native.replaced
+
+const Fewest: u32 = 8            // loops with fewer rounds aren't worth the test
+const Most: usize = 80           // statements in a loop or function that gets a second version
+const Whole: [str; 10] =
+    ["int8_t", "int16_t", "int32_t", "int64_t", "i128", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "u128"]
+const End: str = "\n}}\n"
+
+// A function that gets a second version
+type Leaf {
+    params: Vec[String]          // their types, or nothing if they aren't whole numbers
+    result: String               // its type, if it only grows as well, or nothing
+} can Copy
+
+// The new functions, and their first lines
+type Second { leaf: Leaf, heads: String, code: String } can Copy
+
+// The number of a variable: `l12` is 12.
+local(s: str): u32? {
+    let Some(n) = s.strip_prefix("l") else { return None }
+    if n.is_empty() or not n.bytes().all(b => b >= b'0' and b <= b'9') { return None }
+    Some(parse[u32](n) catch { _ -> return None })
+}
+
+is_digit(b: u8): bool = b >= b'0' and b <= b'9'
+is_word(b: u8): bool = is_digit(b) or b >= b'a' and b <= b'z' or b >= b'A' and b <= b'Z' or b == b'_'
+
+// The parts around the last place where a character is
+split_last(text: str, at: u8): (str, str)? from text {
+    var i = text.len
+    while i > 0 {
+        i -= 1
+        if text.bytes()[i] == at { return Some((text[0..<i], text[i + 1..<text.len])) }
+    }
+    None
+}
+
+// How often a line has `before`, the variable, and `after`
+uses(line: str, before: str, l: u32, after: str): usize {
+    let name: String = "{before}l{l}{after}"
+    let b = line.bytes()
+    var (count, from) = (0usize, 0usize)
+    while line[from..<line.len].find(name.as_str()) is Some(k) {
+        let i = from + k
+        from = i + name.len
+        if i > 0 and is_word(b[i - 1]) { continue }
+        if after.is_empty() and from < b.len and is_digit(b[from]) { continue }
+        count += 1
+    }
+    count
+}
+
+// The types of a function's variables, if they are whole numbers
+types_of(head: str, lines: [String]): Map[u32, String] {
+    var found = Map[u32, String].new()
+    if head.split_once("(") is Some((_, params)) {
+        for p in (params.strip_suffix(") {{") else params).split(", ") { add_type(edit found, p) }
+    }
+    for line in lines {
+        if line == "b0:;" { break }
+        if line.strip_prefix("    ") is Some(l) and l.strip_suffix(";") is Some(d) { add_type(edit found, d) }
+    }
+    found
+}
+
+add_type(edit found: Map[u32, String], declared: str) {
+    if (declared.strip_suffix(" = 0") else declared).split_once(" ") is Some((ty, name)) {
+        if Whole.contains(ty) and local(name) is Some(l) { found.insert(l, String.from(ty)) }
+    }
+}
+
+// What is known about the statements of a loop or function
+view type Walk {
+    types: Map[u32, String]
+    all: [String]                // all statements of the function
+    here: [String]               // those that are looked at
+    outside: bool                // whether variables that are only set elsewhere count
+    steady: Vec[u32]             // variables that only grow, in the order in which they were found
+    constants: Vec[u32]
+    moving: Vec[u32]             // variables that are different in each round
+    tests: String                // does the sums for the largest numbers; `@stop` if one fails
+    fast: Vec[String]
+    worth: bool                  // whether a product that is different in each round needs no check
+}
+
+Walk has {
+    type_of(self, l: u32): str from self = if self.types.get(l) is Some(t) { t.as_str() } else { "" }
+
+    // Whether a variable is set by one statement only, and by nothing else
+    once(self, l: u32): bool {
+        if self.type_of(l).is_empty() { return false }
+        var count = 0usize
+        for s in self.all {
+            count += uses(s, "", l, " = ")
+            if uses(s, "&", l, "") > 0 { return false }
+        }
+        count == 1
+    }
+
+    grows(edit self, l: u32): bool {
+        if self.steady.contains(l) { return true }
+        if not self.outside or self.type_of(l).is_empty() { return false }
+        for s in self.here { if uses(s, "", l, " = ") > 0 { return false } }
+        for s in self.all { if uses(s, "&", l, "") > 0 { return false } }
+        self.tests.write_fmt("m{l} = l{l}; ")
+        if self.type_of(l).starts_with("i") { self.tests.write_fmt("if (m{l} < 0) @stop; ") }
+        self.steady.push(l)
+        true
+    }
+
+    // Returns the statement without its checks, if they can't fail.
+    set(edit self, to: u32, e: str): String? {
+        if not self.once(to) { return None }
+        let ty = String.from(self.type_of(to))
+        if local(e) is Some(from) {
+            if self.type_of(from) != ty or not self.grows(from) { return None }
+            if self.constants.contains(from) { self.constants.push(to) }
+            if self.moving.contains(from) { self.moving.push(to) }
+            self.tests.write_fmt("m{to} = m{from}; ")
+            self.steady.push(to)
+            return None
+        }
+        let cast: String = "({ty})"
+        if e.strip_prefix(cast.as_str()) is Some(rest) and rest.strip_suffix("ll") is Some(n) {
+            if n.is_empty() or not n.bytes().all(b => is_digit(b)) { return None }
+            if n != "0" { self.constants.push(to) }
+            self.tests.write_fmt("m{to} = {e}; ")
+            self.steady.push(to)
+            return None
+        }
+        // `x = l1, y = l2; ` at the start of a calculation
+        let start: String = "({{ {ty} x = "
+        let Some(calculated) = e.strip_prefix(start.as_str()) else { return None }
+        let Some((x, others)) = calculated.split_once(", y = ") else { return None }
+        let Some((y, rest)) = others.split_once("; ") else { return None }
+        let (Some(a), Some(b)) = (local(x), local(y)) else { return None }
+        if not self.grows(a) or not self.grows(b) { return None }
+        let moves = self.moving.contains(a) or self.moving.contains(b)
+        for (name, symbol) in [("add", '+'), ("mul", '*')] {
+            let check: String = "{ty} r; if (AE_UNLIKELY(__builtin_{name}_overflow(x, y, &r))) ae_overflow("
+            if rest.starts_with(check.as_str()) {
+                self.tests.write_fmt("if (__builtin_{name}_overflow(m{a}, m{b}, &m{to})) @stop; ")
+                self.steady.push(to)
+                if moves {
+                    self.moving.push(to)
+                    if symbol == '*' { self.worth = true }
+                }
+                return Some("    {{ l{to} = ({ty})(l{a} {symbol} l{b}); }}")
+            }
+        }
+        if rest.starts_with("if (AE_UNLIKELY(y == 0)) ae_by_zero(x, \"/\", ") and self.constants.contains(b) {
+            self.tests.write_fmt("m{to} = m{a} / m{b}; ")
+            self.steady.push(to)
+            if moves { self.moving.push(to) }
+            return Some("    {{ l{to} = ({ty})(l{a} / l{b}); }}")
+        }
+        None
+    }
+
+    // `double t1 = f_a_2(amb, l3, l4); l5 = t1;`
+    call(edit self, inner: str, called: Called, leaf: Leaf): String? {
+        if called.args.len != leaf.params.len { return None }
+        var (given, moves) = (String.new(), false)
+        for (i, ty) in leaf.params.enumerate() {
+            if ty.is_empty() { continue }
+            let Some(a) = local(called.args[i]) else { return None }
+            if self.type_of(a) != ty or not self.grows(a) { return None }
+            if not given.is_empty() { given.push_str(", ") }
+            given.write_fmt("m{a}")
+            if self.moving.contains(a) { moves = true }
+        }
+        if not leaf.result.is_empty() {
+            let to = called.to
+            if self.type_of(to) != leaf.result or not self.once(to) { return None }
+            if not given.is_empty() { given.push_str(", ") }
+            given.write_fmt("&m{to}")
+            self.steady.push(to)
+            if moves { self.moving.push(to) }
+        }
+        self.tests.write_fmt("if (!fits_{called.name}({given})) @stop; ")
+        if moves { self.worth = true }
+        let start: String = "{called.name}("
+        let Some((before, after)) = inner.split_once(start.as_str()) else { return None }
+        Some("    {{ {before}fast_{called.name}({after} }}")
+    }
+
+    // Looks at a statement. `leaf` is the function that it calls, if that has
+    // a second version.
+    step(edit self, line: str, leaf: Leaf?) {
+        let inner = inside(line)
+        var fast: String? = None
+        if set_in(inner) is Some((to, e)) { fast = self.set(to, e) } else if leaf is Some(f) and call_in(inner) is Some(called) {
+            fast = self.call(inner, called, f)
+        }
+        self.fast.push(fast else String.from(line))
+    }
+
+    // Whether it is worth it, and no check of a sum is left
+    done(self): bool = self.worth and not self.fast.any(l => l.contains("ae_overflow("))
+
+    // Declares what the tests calculate with, except for some.
+    declared(self, except: [u32]): String {
+        var text = String.new()
+        for l in self.steady { if not except.contains(l) { text.write_fmt("{self.type_of(l)} m{l}; ") } }
+        text
+    }
+}
+
+inside(line: str): str from line = if line.strip_prefix("    {{ ") is Some(l) { l.strip_suffix(" }}") else "" } else { "" }
+
+// `l1 = l2 + l3;` sets the variable 1.
+set_in(inner: str): (u32, str)? from inner {
+    let Some(s) = inner.strip_suffix(";") else { return None }
+    let Some((name, e)) = s.split_once(" = ") else { return None }
+    let Some(to) = local(name) else { return None }
+    Some((to, e))
+}
+
+// `double t1 = f_a_2(amb, l3, l4); l5 = t1;` calls `f_a_2` for `l5`.
+type Called { name: String, args: Vec[String], to: u32 }
+
+call_in(inner: str): Called? {
+    let Some((before, rest)) = inner.split_once("(") else { return None }
+    let Some((kept, name)) = split_last(before, b' ') else { return None }
+    let Some((args, after)) = rest.split_once("); ") else { return None }
+    let Some(declared) = kept.strip_suffix(" =") else { return None }
+    let Some((_, t)) = split_last(declared, b' ') else { return None }
+    let from: String = " = {t};"
+    let Some(target) = after.strip_suffix(from.as_str()) else { return None }
+    let Some(to) = local(target) else { return None }
+    Some(Called(String.from(name), args.split(", ").skip(1).map(a => String.from(a)).collect(), to))
+}
+
+// The part of the code that ends with one function: its first line, and the
+// others without the last `}`
+parts(chunk: str): (String, Vec[String])? {
+    let Some(text) = chunk.strip_suffix(End) else { return None }
+    var head = String.new()
+    var lines = Vec[String].new()
+    for l in text.lines() {
+        if l.ends_with(" {{") and not l.starts_with(" ") and not l.starts_with("}}") {
+            head = String.from(l)
+            lines.clear()
+        } else { lines.push(String.from(l)) }
+    }
+    if head.is_empty() { None } else { Some((move head, move lines)) }
+}
+
+// The name of the function that a line starts
+name_of(head: str): str from head {
+    let Some((before, _)) = head.split_once("(") else { return "" }
+    if split_last(before, b' ') is Some((_, name)) { name } else { "" }
+}
+
+// The two functions that a function without branches gets: `fits_f` says
+// whether nothing overflows for some numbers or smaller ones, and `fast_f`
+// is the function without checks.
+second_version(first: str, lines: [String]): Second? {
+    let Some(head) = first.strip_prefix("static ") else { return None }
+    var start = 0usize
+    for (i, l) in lines.enumerate() { if l == "b0:;" and start == 0 { start = i + 1 } }
+    if start == 0 or lines.len <= start or lines[lines.len - 1] != "    return l0;" { return None }
+    let here = lines[start..<lines.len - 1]
+    if here.len > Most or not here.all(l => l.starts_with("    {{ ")) { return None }
+    let types = types_of(head, lines)
+    let Some((_, listed)) = head.split_once("(") else { return None }
+    var (params, own, given) = (Vec[String].new(), Vec[u32].new(), String.new())
+    var good = true
+    for p in (listed.strip_suffix(") {{") else listed).split(", ").skip(1) {
+        let name = if split_last(p, b' ') is Some((_, n)) { n } else { "" }
+        let Some(l) = local(name) else {
+            good = false
+            break
+        }
+        let ty = String.from(types.get(l) else "")
+        params.push(copy ty)
+        if ty.is_empty() { continue }
+        if here.any(s => uses(s, "", l, " = ") + uses(s, "&", l, "") > 0) { good = false }
+        own.push(l)
+        if not given.is_empty() { given.push_str(", ") }
+        given.write_fmt("{ty} m{l}")
+    }
+    if not good { return None }
+    var w = Walk(copy types, here, here, false, copy own, Vec[u32].new(), copy own, String.new(), Vec[String].new(), false)
+    for l in here { w.step(l, None) }
+    if not w.done() { return None }
+    let result = String.from(if w.steady.contains(0) { w.type_of(0) } else { "" })
+    var last = String.new()
+    if not result.is_empty() {
+        if not given.is_empty() { given.push_str(", ") }
+        given.write_fmt("{result}* out")
+        last.push_str("*out = m0; ")
+    }
+    let name = name_of(head)
+    let fits: String = "__attribute__((always_inline)) static inline bool fits_{name}({given})"
+    let call: String = "{name}("
+    let Some((before, after)) = head.split_once(call.as_str()) else { return None }
+    let fast: String = "__attribute__((always_inline)) static inline {before}fast_{name}({after.strip_suffix(" {{") else after}"
+    var code: String =
+        "{fits} {{\n    {w.declared(own)}{replaced(w.tests, "@stop", "return false")}{last}return true;\n}}\n{fast} {{\n"
+    for l in lines[0..<start] { code.write_fmt("{l}\n") }
+    for l in w.fast { code.write_fmt("{l}\n") }
+    code.push_str("    return l0;\n}}\n")
+    let heads: String = "{fits};\n{fast};\n"
+    Some(Second(Leaf(move params, move result), move heads, move code))
+}
+
+// `{ if (l1.next < l1.end) l2 = l1.next++; else goto b3; goto b4; }` as the
+// numbers 1, 2, 3 and 4
+counting(line: str): (u32, u32, u32, u32)? {
+    let Some(rest) = line.strip_prefix("    {{ if (") else { return None }
+    let Some((s, after)) = rest.split_once(".next < ") else { return None }
+    let Some(state) = local(s) else { return None }
+    let test: String = "l{state}.end) "
+    let Some(set) = after.strip_prefix(test.as_str()) else { return None }
+    let Some((i, step)) = set.split_once(" = ") else { return None }
+    let Some(item) = local(i) else { return None }
+    let next: String = "l{state}.next++; else goto b"
+    let Some(ways) = step.strip_prefix(next.as_str()) else { return None }
+    let Some((a, b)) = (ways.strip_suffix("; }}") else return None).split_once("; goto b") else { return None }
+    let end = parse[u32](a) catch { _ -> return None }
+    let body = parse[u32](b) catch { _ -> return None }
+    Some((state, item, end, body))
+}
+
+// The functions of a program, and what was found out about them
+view type Leaves {
+    code: str
+    chunks: [(usize, usize)]     // where each function starts and ends
+    names: Map[String, usize]
+    found: Map[usize, Second?]
+    wanted: Vec[usize]           // those that the loops of the current function need
+}
+
+Leaves has {
+    look(edit self, name: str): Leaf? {
+        let i = self.names.get(String.from(name)) else return None
+        if not self.found.contains(i) {
+            let (start, end) = self.chunks[i]
+            let made = if parts(self.code[start..<end]) is Some((head, lines)) { second_version(head, lines) } else { None }
+            self.found.insert(i, move made)
+        }
+        if self.found[i] is Some(s) {
+            self.wanted.push(i)
+            Some(copy s.leaf)
+        } else { None }
+    }
+}
+
+// Adds second versions of the loops of one function. Returns nothing if there
+// are none.
+loops(chunk: str, head: str, lines: [String], edit leaves: Leaves): String? {
+    let types = types_of(head, lines)
+    var changed = Vec[String].new()
+    var added = String.new()
+    for (i, line) in lines.enumerate() {
+        let Some((state, item, end, body)) = counting(line) else { continue }
+        if i == 0 { continue }
+        let Some(block) = (lines[i - 1].strip_prefix("b") else "").strip_suffix(":;") else { continue }
+        let back: String = "    {{ goto b{block}; }}"
+        var n = 0usize
+        while i + 1 + n < lines.len and lines[i + 1 + n] != back { n += 1 }
+        if i + 1 + n >= lines.len or n < 2 or n > Most { continue }
+        let entry: String = "b{body}:;"
+        let counter: String = "l{state}."
+        if lines[i + 1] != entry { continue }
+        let here = lines[i + 2..<i + 1 + n]
+        // The way into the loop changes, but not a text that looks like it.
+        let way: String = "goto b{block};"
+        if lines.any(l => l.contains('"') and l.contains(way.as_str())) { continue }
+        if not here.all(l => l.starts_with("    {{ ") and not l.contains("goto ") and not l.contains("return") and not l.contains(counter.as_str())) {
+            continue
+        }
+        let ty = types.get(item) else continue
+        var tests = String.new()
+        if ty.starts_with("i") { tests.write_fmt("if (l{state}.next < 0) @stop; ") }
+        tests.write_fmt("if (l{state}.next >= l{state}.end || l{state}.end - l{state}.next < {Fewest}) @stop; m{item} = l{state}.end - 1; ")
+        var w = Walk(
+            copy types, lines, here, true, Vec[u32].from([item]), Vec[u32].new(), Vec[u32].from([item]), move tests, Vec[String].new(), false
+        )
+        // The number that is counted is only set by the loop.
+        if not w.once(item) { continue }
+        for l in here {
+            let called = if set_in(inside(l)).is_none() and call_in(inside(l)) is Some(c) { leaves.look(c.name) } else { None }
+            w.step(l, called)
+        }
+        if not w.done() { continue }
+        if changed.is_empty() { for l in lines { changed.push(String.from(l)) } }
+        let new_way: String = "goto g{block};"
+        for k in 0..<changed.len { if k != i + 1 + n { changed[k] = replaced(changed[k], way, new_way) } }
+        let first: String = "goto b{block}"
+        added.write_fmt("g{block}:;\n    {{ {w.declared([])}{replaced(w.tests, "@stop", first)}goto q{block}; }}\nq{block}:;\n")
+        added.write_fmt("    {{ if (l{state}.next < l{state}.end) l{item} = l{state}.next++; else goto b{end}; }}\n")
+        for l in w.fast { added.write_fmt("{l}\n") }
+        added.write_fmt("    {{ goto q{block}; }}\n")
+    }
+    if changed.is_empty() { return None }
+    var text = String.from(chunk[0..<(chunk.find(head) else 0)])
+    text.write_fmt("{head}\n")
+    for l in changed { text.write_fmt("{l}\n") }
+    text.write_fmt("{added}}}\n")
+    Some(move text)
+}
+
+// Gives the loops of a program second versions. Returns new declarations and
+// the changed code.
+export second_versions(code: str): (String, String) {
+    var chunks = Vec[(usize, usize)].new()
+    var at = 0usize
+    while code[at..<code.len].find(End) is Some(k) {
+        chunks.push((at, at + k + End.len))
+        at += k + End.len
+    }
+    if at < code.len { chunks.push((at, code.len)) }
+    var names = Map[String, usize].new()
+    for (i, (start, end)) in chunks.enumerate() {
+        let c = code[start..<end]
+        if not c.contains("ae_overflow(") or c.contains("\nb1:;") { continue }
+        if parts(c) is Some((head, _)) { names.insert(String.from(name_of(head)), i) }
+    }
+    var leaves = Leaves(code, chunks, move names, Map[usize, Second?].new(), Vec[usize].new())
+    var (heads, all, later) = (String.new(), String.with_capacity(code.len + code.len / 16), String.new())
+    var used = Set[usize].new()
+    for (start, end) in chunks {
+        let c = code[start..<end]
+        if not c.contains(".next++; else goto b") {
+            all.push_str(c)
+            continue
+        }
+        leaves.wanted.clear()
+        let made = if parts(c) is Some((head, lines)) { loops(c, head, lines, edit leaves) } else { None }
+        if made is Some(changed) {
+            all.push_str(changed)
+            for i in leaves.wanted {
+                if not used.insert(i) { continue }
+                if leaves.found[i] is Some(s) {
+                    heads.push_str(s.heads)
+                    later.push_str(s.code)
+                }
+            }
+        } else { all.push_str(c) }
+    }
+    all.push_str(later)
+    (move heads, move all)
+}

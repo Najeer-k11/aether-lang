@@ -17,6 +17,8 @@ fn examples() -> Vec<String> {
     let mut paths: Vec<_> = fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples"))
         .unwrap()
         .map(|e| e.unwrap().path())
+        // A project with several files is a directory.
+        .filter(|p| p.extension().is_some_and(|e| e == "ae"))
         .collect();
     paths.sort();
     paths.iter().map(|p| fs::read_to_string(p).unwrap()).collect()

@@ -1,0 +1,97 @@
+// A small HTTP server that counts, and a client that sends it many requests
+// at once and then waits for all of the answers.
+import std.net
+
+const Batches: i32 = 4000
+const Together: i32 = 64
+
+view type Request { path: str, size: usize }
+
+// The first request in some bytes, if all of it is there
+parse_request(bytes: [u8]): Request? {
+    let Some(end) = bytes.find(b"\r\n\r\n") else { return None }
+    let head = str.from_utf8(bytes[..<end]) catch { _ -> "" }
+    var words = (head.lines().next() else "").split(' ')
+    if words.next() != Some("GET") { return Some(Request("", end + 4)) }
+    let path = words.next() else ""
+    for line in head.lines().skip(1) {
+        if line.split_once(':') is Some((name, value)) and name.eq_ignore_case("content-length") and value.trim() != "0" {
+            return Some(Request("", end + 4))
+        }
+    }
+    Some(Request(path, end + 4))
+}
+
+serve(edit listener: net.TcpListener) ! net.Error {
+    var stream = try listener.accept()
+    var counts = Map[String, i32].new()
+    var buffer = Vec[u8].new()
+    var chunk = [0u8; 16384]
+    repeat {
+        let n = try stream.read(edit chunk)
+        if n == 0 { return }
+        buffer.extend_from(chunk[..<n])
+        var answers = String.new()
+        var used: usize = 0
+        while parse_request(buffer[used..<buffer.len]) is Some(r) {
+            used += r.size
+            if r.path.strip_prefix("/count/") is Some(name) {
+                let key = String.from(name)
+                let count = (counts.get(key) else 0) + 1
+                counts.insert(move key, count)
+                let body: String = "{count}\n"
+                answers.write_fmt("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.len}\r\n\r\n{body}")
+            } else { answers.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") }
+        }
+        let rest = Vec[u8].from(buffer[used..<buffer.len])
+        buffer = move rest
+        try stream.write_all(answers.bytes())
+    }
+}
+
+ask(addr: net.SocketAddr): (i64, usize) ! net.Error {
+    var stream = try net.TcpStream.connect(addr)
+    var x: i64 = 42
+    var (sum, size) = (0i64, 0usize)
+    var chunk = [0u8; 16384]
+    for _ in 0..<Batches {
+        var requests = String.new()
+        for _ in 0..<Together {
+            x = (x * 1103515245 + 12345) % 2147483648
+            requests.write_fmt("GET /count/item{x / 64 % 1000} HTTP/1.1\r\nHost: localhost\r\nAccept: text/plain\r\n\r\n")
+        }
+        try stream.write_all(requests.bytes())
+        var (missing, buffer) = (Together, Vec[u8].new())
+        while missing > 0 {
+            let n = try stream.read(edit chunk)
+            if n == 0 { fail Closed }
+            size += n
+            buffer.extend_from(chunk[..<n])
+            // Each answer ends with a number and a line end behind the empty line.
+            var used: usize = 0
+            while buffer[used..<buffer.len].find(b"\r\n\r\n") is Some(i) {
+                let body = used + i + 4
+                let Some(length) = buffer[body..<buffer.len].find(b"\n") else { break }
+                for b in buffer[body..<body + length] { sum += i64(b - b'0') }
+                used = body + length + 1
+                missing -= 1
+            }
+            let rest = Vec[u8].from(buffer[used..<buffer.len])
+            buffer = move rest
+        }
+    }
+    (sum, size)
+}
+
+main() ! net.Error {
+    let addr = try net.SocketAddr.parse("127.0.0.1:47713")
+    var listener = try net.TcpListener.bind(addr)
+    scope {
+        spawn { serve(edit listener) catch { e -> print("the server stopped: {e}") } }
+        let (sum, size) = ask(addr) catch { e -> {
+            print("the client stopped: {e}")
+            (0i64, 0usize)
+        } }
+        print("{sum} {size}")
+    }
+}

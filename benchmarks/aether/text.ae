@@ -1,0 +1,52 @@
+// Reads a log: takes each line apart, counts words without regard to case,
+// and replaces a part of the text.
+const Syllables: [str; 12] = ["ba", "Ko", "ri", "te", "mu", "La", "so", "ne", "vi", "Da", "pe", "gu"]
+const Levels: [str; 4] = ["INFO", "WARN", "ERROR", "DEBUG"]
+
+type Count { word: String, times: i32 } can Copy
+
+main() {
+    var x: i64 = 42
+    var log = String.new()
+    for i in 0..<120_000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        log.write_fmt("2026-12-{x / 64 % 28 + 1:02} {Levels[usize(x / 4096 % 4)]} worker-{x / 64 % 16}: ")
+        for w in 0..<8 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            if w > 0 { log.push(' ') }
+            for s in 0..<x / 65536 % 3 + 1 { log.push_str(Syllables[usize((x / 64 >> (s * 5)) % 12)]) }
+            if x / 1024 % 9 == 0 { log.push(',') }
+        }
+        log.push_str(".\n")
+    }
+
+    var counts = Map[String, i32].new()
+    var (lines, errors) = (0, 0)
+    for line in log.lines() {
+        lines += 1
+        let Some((head, message)) = line.split_once(": ") else { continue }
+        if head.contains("ERROR") { errors += 1 }
+        for part in message.split(' ') {
+            let word = part.strip_suffix(".") else (part.strip_suffix(",") else part)
+            if word.is_empty() { continue }
+            let key = word.to_lowercase()
+            let times = counts.get(key) else 0
+            counts.insert(move key, times + 1)
+        }
+    }
+    var all = Vec[Count].new()
+    for (word, times) in counts.each() { all.push(Count(copy word, times)) }
+    all.sort_by((a, b) => if a.times != b.times { b.times.cmp(a.times) } else { a.word.cmp(b.word) })
+    for c in all[0..<5] { print("{c.word} {c.times}") }
+
+    // `ERROR` becomes `FAILURE`.
+    var changed = String.new()
+    var rest = log.as_str()
+    while rest.find("ERROR") is Some(i) {
+        changed.push_str(rest[0..<i])
+        changed.push_str("FAILURE")
+        rest = rest[i + 5..<rest.len]
+    }
+    changed.push_str(rest)
+    print("{lines} {errors} {all.len} {log.len} {changed.len}")
+}

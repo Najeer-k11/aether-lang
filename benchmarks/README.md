@@ -2,6 +2,8 @@
 
 The language compared with others. There is also [the terminal compared with kitty](terminals.md).
 
+**These are older results.** [`docs/performance.md`](../docs/performance.md) has the current ones, with C, Rust and Go. Since then, AETHER has become faster, Rust is built with fat LTO, and `sort` is the same quicksort in all languages. What is called `sort` on this page is `library_sort` now.
+
 Nine small programs, each written the usual way in six languages, with the same algorithm and the same output. Measured on 2026-12-22 with `python3 benchmarks/run.py 15`.
 
 ## Where AETHER loses
@@ -94,6 +96,28 @@ All on the same day, in milliseconds. None of the changes was made for one progr
 | Node | 26.15.0 | nothing, it compiles while running | bounds |
 
 Everything is built for a baseline x86-64 processor.
+
+## Compared with Go
+
+The same programs are in [`go`](go/). The numbers above don't have Go, so these are from another machine: a laptop with an Intel Core i5-12450HX and Ubuntu 26.04 in WSL 2, with clang 21, Rust 1.101 and Go 1.26; 10 rounds, median, in milliseconds. The compiler was the one in AETHER, built from `bootstrap/aetherc.c`.
+
+| | C | AETHER | Rust | Rust, with checks | Go |
+|---|---:|---:|---:|---:|---:|
+| hello | 0.6 | 0.6 | 0.8 | 0.7 | 1.4 |
+| fib | 236 | 153 | 233 | 415 | 388 |
+| nbody | 139 | 163 | 129 | 128 | 262 |
+| spectral | 153 | 200 | 154 | 171 | 155 |
+| matmul | 88 | 69 | 87 | 88 | 160 |
+| sieve | 241 | 245 | 243 | 243 | 250 |
+| sort | 237 | 28 | 50 | 50 | 172 |
+| map | 114 | 168 | 156 | 151 | 172 |
+| words | 220 | 187 | 221 | 225 | 298 |
+| trees | 173 | 57 | 242 | 241 | 168 |
+| **compared to C** | **1.00x** | **0.70x** | **0.89x** | **0.97x** | **1.27x** |
+
+AETHER is slower than Rust in `nbody`, `spectral` and `map`, and slower than Go in `spectral`. It is faster than both in the other programs, or as fast. Against C it loses the same three here; `map` takes 1.47 times as long, which is more than on the machine above. Without `sort`, it takes 0.87 times as long as C, Rust 1.07 and Go 1.36. The widest 95% confidence interval was 11.9% of the median, which is more than on the machine above.
+
+The hello program has 19 KB in AETHER, 329 KB in Rust and 1,551 KB in Go.
 
 ## How it is measured
 

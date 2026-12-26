@@ -1,3 +1,44 @@
+// Quicksort, written the same way in each language: the middle one of three
+// as pivot, and insertion sort for short pieces.
+sort(edit v: [i32]) {
+    var low: usize = 0
+    var high = v.len
+    while high - low > 16 {
+        let middle = low + (high - low) / 2
+        let (a, b, c) = (v[low], v[middle], v[high - 1])
+        let pivot = a.min(b).max(a.max(b).min(c))
+        var i = low
+        var j = high - 1
+        repeat {
+            while v[i] < pivot { i += 1 }
+            while v[j] > pivot { j -= 1 }
+            if i >= j { break }
+            let t = v[i]
+            v[i] = v[j]
+            v[j] = t
+            i += 1
+            j -= 1
+        }
+        // The shorter piece is sorted by a call, the longer one by this loop.
+        if i - low < high - i {
+            sort(edit v[low..<i])
+            low = i
+        } else {
+            sort(edit v[i..<high])
+            high = i
+        }
+    }
+    for k in low + 1..<high {
+        let x = v[k]
+        var j = k
+        while j > low and v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
 main() {
     var x: i64 = 42
     var v = Vec[i32].new()
@@ -5,7 +46,7 @@ main() {
         x = (x * 1103515245 + 12345) % 2147483648
         v.push(i32(x))
     }
-    v.sort()
+    sort(edit v)
     var h: i64 = 0
     for n in v { h = (h * 31 + i64(n)) % 1_000_000_007 }
     print(h)
