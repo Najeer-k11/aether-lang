@@ -30,9 +30,9 @@ Meter has {
 
     export draw(self) {
         if not self.shown or self.frames.is_empty() { return }
-        let box = Rect(ui.size().x - 224.0, ui.size().y - 124.0, 208.0, 92.0)
-        ui.shadow(box, ui.Black.alpha(0.4), blur: 14.0, radius: 10.0)
-        ui.fill(box, art.Raised.alpha(0.96), radius: 10.0)
+        let box = Rect(ui.size().x - 224.0, ui.size().y - 134.0, 208.0, 92.0)
+        ui.shadow(box, ui.Black.alpha(0.4), blur: 14.0, radius: 6.0)
+        ui.fill(box, art.Raised.alpha(0.96), radius: 6.0)
         var (sum, most, work) = (0.0f32, 0.0f32, 0.0f32)
         for f in self.frames {
             sum += f.0

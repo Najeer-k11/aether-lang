@@ -59,6 +59,13 @@ fn folders() {
         for file in ["file 10", "file 2", ".hidden"] {
             fs::write(folder.join(file), "x").unwrap();
         }
+        fs::create_dir_all(folder.join("inside/deeper/file folder")).unwrap();
+        fs::create_dir_all(folder.join("inside/.secret")).unwrap();
+        for (n, file) in ["inside/File 11.txt", "inside/file 9.txt", "inside/deeper/my file", "inside/.secret/file"].iter().enumerate() {
+            fs::write(folder.join(file), "x".repeat(n + 1)).unwrap();
+        }
+        // A link that leads in a circle
+        std::os::unix::fs::symlink(&folder, folder.join("inside/file circle")).unwrap();
         let program = place.join(format!("{name}-program"));
         let mut command = Command::new("gcc");
         command.args(aetherc::native::FLAGS).args(more).arg("-o").arg(&program).args(["-x", "c", "-", "-lm"]);
@@ -72,7 +79,15 @@ fn folders() {
         let errors = String::from_utf8_lossy(&got.stderr);
         assert!(got.status.success() && errors.is_empty(), "{}\n{errors}", got.status);
         let wanted = "2: No such file or directory\ninside true\nfile 2 false\nfile 10 false\n\
-            changed: false\nchanged: true\nchanged: false\ninside true\nfile 3 true\nfile 10 false\nfile 2 false\n";
+            changed: false\nchanged: true\nchanged: false\ninside true\nfile 3 true\nfile 10 false\nfile 2 false\n\
+            5 in 5 folders, more: false\n  inside/file 9.txt | file 9.txt | 2 B\n  inside/File 11.txt | file 11.txt | 1 B\n  \
+            inside/file circle | file circle | folder\n  inside/deeper/file folder | file folder | folder\n  \
+            inside/deeper/my file | my file | 3 B\n  inside/deeper/my file\n  inside/file 9.txt\n  inside/File 11.txt\n1\n\
+            6 in 6 folders, more: false\n  inside/file 9.txt | file 9.txt | 2 B\n  inside/File 11.txt | file 11.txt | 1 B\n  \
+            inside/file circle | file circle | folder\n  inside/.secret/file | file | 4 B\n  \
+            inside/deeper/file folder | file folder | folder\n  inside/deeper/my file | my file | 3 B\n  \
+            inside/.secret/file\n  inside/deeper/my file\n  inside/file 9.txt\n  inside/File 11.txt\n1\n\
+            0 in 5 folders, more: false\n0\n";
         assert_eq!(String::from_utf8_lossy(&got.stdout), wanted);
     }
     fs::remove_dir_all(&place).unwrap();

@@ -1,7 +1,7 @@
 // What the system knows about files, and what it can do with them. Reading a
 // folder happens on another thread, because a disk may take its time.
-import core.ptr
-import std.thread
+import core.{mem, ptr}
+import std.{task, thread, time}
 
 @repr(C)
 type Facts {
@@ -125,21 +125,91 @@ export rename(from: str, to: str): i32 {
     trust "this only needs the names" { if move_name(Here, from, Here, to, 1) == 0 { 0 } else { problem() } }
 }
 
-// ---- A list of what is in a folder
+// ---- A list of files
 //
-// It is one block of bytes: 32 for each entry, and then all names. So the
-// window can take it over and free it at once, and nothing is done for an entry
-// until somebody looks at it. A folder with 100,000 files opens as fast as one
-// with ten.
+// It is two blocks of bytes: 24 for each entry, and all names. So the window
+// can take it over and free it at once, and nothing is done for an entry until
+// somebody looks at it. A folder with 100,000 files opens as fast as one with
+// ten.
 
 export type Order = ByName | BySize | ByTime
 Order can Eq, Copy, Debug
 
-const Record: usize = 32
+const Record: usize = 24
 
 type Entry { name: String, low: String, folder: bool, size: i64, time: i64 }
 
 put(edit to: Vec[u8], number: u64, bytes: u32) { for i in 0..<bytes { to.push(u8((number >> (i * 8)) & 255)) } }
+
+export type Listing { records: Vec[u8], names: Vec[u8], export count: usize } can Copy
+
+Listing has {
+    export empty(): Listing = Listing(Vec[u8].new(), Vec[u8].new(), 0)
+
+    add(edit self, name: str, low: str, folder: bool, size: u64, time: i64) {
+        put(edit self.records, u64(self.names.len), 4)
+        put(edit self.records, u64(name.len), 2)
+        put(edit self.records, u64(low.len), 2)
+        // Nothing is as large as 2^63 bytes, so there is room for this.
+        put(edit self.records, size * 2 + (if folder { 1 } else { 0 }), 8)
+        put(edit self.records, u64(time.max(0)), 8)
+        self.names.extend_from(name.bytes())
+        self.names.extend_from(low.bytes())
+        self.count += 1
+    }
+
+    // Adds another list at the end.
+    export append(edit self, more: Listing) { for i in 0..<more.count { self.add(more.name(i), more.low(i), more.is_folder(i), more.size(i), more.time(i)) } }
+
+    // Forgets all but the first ones.
+    export cut(edit self, count: usize) {
+        if count >= self.count { return }
+        let end = usize(self.number(count * Record, 4))
+        self.names.truncate(end)
+        self.records.truncate(count * Record)
+        self.count = count
+    }
+
+    number(self, at: usize, bytes: usize): u64 {
+        var sum: u64 = 0
+        for i in 0..<bytes { sum |= u64(self.records[at + i]) << u32(i * 8) }
+        sum
+    }
+    text(self, from: usize, len: usize): str = str.from_utf8(self.names[from..<from + len]) else "?"
+
+    // For what was found below a folder, this is the way there, such as
+    // "photos/summer/lake.jpg".
+    export name(self, i: usize): str {
+        let at = i * Record
+        self.text(usize(self.number(at, 4)), usize(self.number(at + 4, 2)))
+    }
+    // Only the last part of the name, in small letters
+    export low(self, i: usize): str {
+        let at = i * Record
+        self.text(usize(self.number(at, 4) + self.number(at + 4, 2)), usize(self.number(at + 6, 2)))
+    }
+    export is_folder(self, i: usize): bool = self.records[i * Record + 8] & 1 == 1
+    export size(self, i: usize): u64 = self.number(i * Record + 8, 8) / 2
+    export time(self, i: usize): i64 = i64(self.number(i * Record + 16, 8))
+}
+
+// Folders first, then by what was chosen, and by the name if that is the same
+order_of(a: (bool, u64, i64, str), b: (bool, u64, i64, str), order: Order, backwards: bool): Ordering {
+    if a.0 != b.0 { return if a.0 { Less } else { Greater } }
+    let (a, b) = if backwards { (b, a) } else { (a, b) }
+    // The largest and the newest ones come first.
+    let first = when order { ByName -> Ordering.Equal, BySize -> b.1.cmp(a.1), ByTime -> b.2.cmp(a.2) }
+    if first != Equal { first } else { compare(a.3, b.3) }
+}
+
+// Puts some entries of a list in order. With many, this is for another thread.
+export sorted(list: Listing, move those: Vec[usize], order: Order, backwards: bool): Vec[usize] {
+    let facts = (i: usize) => (list.is_folder(i), list.size(i), list.time(i), list.low(i))
+    those.sort_by((a, b) => order_of(facts(a), facts(b), order, backwards))
+    those
+}
+
+// ---- Reading a folder
 
 // The number of what went wrong
 export type Refused = | Refused(i32) can Debug
@@ -172,55 +242,103 @@ export read_folder(path: str, order: Order, backwards: bool, hidden: bool): List
         }
         close_folder(d)
     }
-    found.sort_by((a, b) => {
-        if a.folder != b.folder { return if a.folder { Less } else { Greater } }
-        let (a, b) = if backwards { (b, a) } else { (a, b) }
-        // The largest and the newest ones come first.
-        let first = when order { ByName -> Ordering.Equal, BySize -> b.size.cmp(a.size), ByTime -> b.time.cmp(a.time) }
-        if first != Equal { first } else { compare(a.low, b.low) }
-    })
-    var bytes = Vec[u8].with_capacity(found.len * 80)
-    var at = found.len * Record
-    for e in found {
-        put(edit bytes, u64(at), 4)
-        put(edit bytes, u64(e.name.len), 2)
-        put(edit bytes, u64(e.low.len), 2)
-        put(edit bytes, if e.folder { 1 } else { 0 }, 8)
-        put(edit bytes, u64(e.size.max(0)), 8)
-        put(edit bytes, u64(e.time.max(0)), 8)
-        at += e.name.len + e.low.len
-    }
-    for e in found {
-        bytes.extend_from(e.name.bytes())
-        bytes.extend_from(e.low.bytes())
-    }
-    Listing(move bytes, found.len)
+    found.sort_by((a, b) => order_of((a.folder, u64(a.size.max(0)), a.time, a.low.as_str()), (b.folder, u64(b.size.max(0)), b.time, b.low.as_str()), order, backwards))
+    var list = Listing.empty()
+    for e in found { list.add(e.name, e.low, e.folder, u64(e.size.max(0)), e.time) }
+    list
 }
 
-export type Listing { bytes: Vec[u8], export count: usize }
+// ---- Searching below a folder
+//
+// Another thread goes through all folders, and sends what it finds in parts.
+// The nearest folders come first.
 
-Listing has {
-    export empty(): Listing = Listing(Vec[u8].new(), 0)
+export type Part {
+    export list: Listing
+    export folders: usize // how many were looked through so far
+    export done: bool
+    export more: bool     // there may be more, but these are enough
+}
 
-    number(self, at: usize, bytes: usize): u64 {
-        var sum: u64 = 0
-        for i in 0..<bytes { sum |= u64(self.bytes[at + i]) << u32(i * 8) }
-        sum
-    }
-    text(self, from: usize, len: usize): str = str.from_utf8(self.bytes[from..<from + len]) else "?"
+const Enough: usize = 5000
 
-    export name(self, i: usize): str {
-        let at = i * Record
-        self.text(usize(self.number(at, 4)), usize(self.number(at + 4, 2)))
+type Finder { to: task.Sender[Part], part: Listing, folders: usize, count: usize, sent: time.Instant }
+
+Finder has {
+    // Returns false if nobody wants to know any more.
+    send(edit self, done: bool): bool {
+        var part = Listing.empty()
+        mem.swap(edit part, edit self.part)
+        self.sent = time.Instant.now()
+        self.to.send(Part(move part, self.folders, done, self.count >= Enough)) else { return false }
+        true
     }
-    // The name in small letters
-    export low(self, i: usize): str {
-        let at = i * Record
-        self.text(usize(self.number(at, 4) + self.number(at + 4, 2)), usize(self.number(at + 6, 2)))
+    add(edit self, e: Entry): bool {
+        self.part.add(e.name, e.low, e.folder, u64(e.size.max(0)), e.time)
+        self.count += 1
+        self.part.count < 200 or self.send(false)
     }
-    export is_folder(self, i: usize): bool = self.bytes[i * Record + 8] == 1
-    export size(self, i: usize): u64 = self.number(i * Record + 16, 8)
-    export time(self, i: usize): i64 = i64(self.number(i * Record + 24, 8))
+}
+
+// Looks for names with `text` in them, which has small letters. What is in the
+// folder itself isn't reported, because the window knows that already.
+export find(top: str, text: str, hidden: bool, move to: task.Sender[Part]) {
+    var f = Finder(move to, Listing.empty(), 0, 0, time.Instant.now())
+    var level = Vec[String].from([String.new()])
+    while not level.is_empty() {
+        var next = Vec[String].new()
+        for inside in level {
+            if thread.stopped() { return }
+            let folder = if inside.is_empty() { String.from(top) } else { join(top, inside) }
+            // These aren't files, and some of them have no end.
+            if folder == "/proc" or folder == "/sys" or folder == "/dev" { continue }
+            let (found, below) = look_in(folder, inside, text, hidden)
+            f.folders += 1
+            for e in found {
+                if not f.add(e) { return }
+                if f.count >= Enough { f.send(true); return }
+            }
+            for b in below { next.push(copy b.1) }
+            // Soon if there is something to show, and now and then in any case
+            let passed = f.sent.elapsed()
+            if passed > 250.ms or f.part.count > 0 and passed > 30.ms { if not f.send(false) { return } }
+        }
+        level = move next
+    }
+    f.send(true)
+}
+
+// What fits in one folder, and the folders in there. Links to folders aren't
+// followed, because they could lead in circles.
+look_in(folder: str, inside: str, text: str, hidden: bool): (Vec[Entry], Vec[(String, String)]) {
+    var (found, below) = (Vec[Entry].new(), Vec[(String, String)].new())
+    trust "every entry is only used until the next one" {
+        let d = open_folder(folder)
+        if d.is_null() { return (move found, move below) }
+        while not thread.stopped() {
+            let e = next_entry(d)
+            if e.is_null() { break }
+            let name = ptr.text(e.offset(19))
+            if name.is_empty() or name == "." or name == ".." or not hidden and name.starts_with(".") { continue }
+            let low = name.to_lowercase()
+            let way = if inside.is_empty() { copy name } else { join(inside, name) }
+            // 4 is a folder. Some disks don't say what it is.
+            let kind = e.offset(18).read()
+            if kind == 4 or kind == 0 and is_real_folder(join(folder, name)) { below.push((copy low, copy way)) }
+            if inside.is_empty() or not low.contains(text) { continue }
+            let (size, time, mode) = if facts(join(folder, name)) is Some(f) { (f.size, f.changed[0], f.mode) } else { (0i64, 0i64, 0u32) }
+            found.push(Entry(move way, move low, mode & 0o170000 == 0o040000, size, time))
+        }
+        close_folder(d)
+    }
+    found.sort_by((a, b) => compare(a.low, b.low))
+    below.sort_by((a, b) => compare(a.0, b.0))
+    (move found, move below)
+}
+
+is_real_folder(name: str): bool {
+    var f = Facts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [0; 2], [0; 2], [0; 2], [0; 3])
+    trust "it has the size that the system writes" { ask_link(name, edit f) == 0 and f.mode & 0o170000 == 0o040000 }
 }
 
 // ---- Words for sizes and times
