@@ -886,7 +886,7 @@ impl Gen<'_> {
             return ("(*(ae_unit*)0)".into(), Ty::UNIT);
         };
         let info = &self.p.consts[c.0 as usize];
-        let (module, declared) = (info.env.module, info.ty);
+        let (module, declared, is_own) = (info.env.module, info.ty, info.decl.mutable);
         let from = body.locals[0].ty;
         let from = self.subst(from, &map);
         let to = match declared {
@@ -897,16 +897,23 @@ impl Gen<'_> {
         let ctype = self.c(to);
         self.funcs.insert(key, Func { name: name.clone(), sig: Sig { params: Vec::new(), result: to }, library: false });
         let _ = writeln!(self.heads, "static {ctype}* {name}(void);");
+        // Each thread has its own of a `static var`.
+        let own = if is_own { "AE_LOCAL " } else { "" };
         if let Some(simple) = self.simple_constant(&body, to) {
-            let _ = writeln!(self.code, "static inline {ctype}* {name}(void) {{ static {ctype} v = {simple}; return &v; }}");
+            let _ = writeln!(self.code, "static inline {ctype}* {name}(void) {{ static {own}{ctype} v = {simple}; return &v; }}");
             return (format!("(*{name}())"), to);
         }
         let init = self.initializer(body, map, module, from);
         let value = self.convert(format!("{init}(0)"), from, to);
+        let (asks, after) = if is_own {
+            ("AE_UNLIKELY(!done)", "done = true;")
+        } else {
+            ("AE_UNLIKELY(!ae_is_made(&done)) && ae_make(&done)", "ae_made(&done);")
+        };
         let _ = writeln!(
             self.code,
-            "static inline {ctype}* {name}(void) {{\n    static {ctype} v;\n    static bool done;\n    \
-             if (AE_UNLIKELY(!done)) {{ v = {value}; done = true; }}\n    return &v;\n}}"
+            "static inline {ctype}* {name}(void) {{\n    static {own}{ctype} v;\n    static {own}bool done;\n    \
+             if ({asks}) {{ v = {value}; {after} }}\n    return &v;\n}}"
         );
         (format!("(*{name}())"), to)
     }

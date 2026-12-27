@@ -183,11 +183,11 @@ impl Gen<'_> {
             "Sender" | "Receiver" => "ae_channel*".into(),
             "Mutex" | "RwLock" => {
                 let inner = self.c(args[0]);
-                self.define(t, format!("struct {{ {inner} v; bool held; ae_queue waiting; }}"))
+                self.define(t, format!("struct {{ {inner} v; uint32_t held; ae_queue waiting; }}"))
             }
             "SpscRing" => {
                 let (inner, n) = (self.c(args[0]), self.const_int(args[1]));
-                self.define(t, format!("struct {{ size_t from, len; {inner} a[{n}]; }}"))
+                self.define(t, format!("struct {{ ae_lock busy; size_t from, len; {inner} a[{n}]; }}"))
             }
             "SocketAddr" => "ae_address".into(),
             "BufReader" | "BufWriter" => {
@@ -301,7 +301,8 @@ impl Gen<'_> {
             }
             "RegionCell" | "Atomic" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
-                format!("*to = ae_box(*p, sizeof({}));", self.c(args[0]))
+                let copy = if name == "Atomic" { "ae_box_cell" } else { "ae_box" };
+                format!("*to = {copy}(*p, sizeof({}));", self.c(args[0]))
             }
             "Generator" | "Stream" => "*to = ae_keep_gen(*p);".into(),
             "Map" | "Set" => {
@@ -723,8 +724,8 @@ impl Gen<'_> {
                 let value = self.call_directly("$1", call.t[1], &["$0.v"]);
                 let copy = self.keep("n_", "o_", to, "!ae_views($1)", call.view);
                 format!(
-                    "while ($0.held) if (!ae_wait(&$0.waiting, AE_NEVER, at)) return ($R){{}}; \
-                     $0.held = true; $R o_ = {value}, n_ = o_; $0.held = false; ae_wake_all(&$0.waiting); \
+                    "if (!ae_hold(&$0.held, &$0.waiting, at)) return ($R){{}}; \
+                     $R o_ = {value}, n_ = o_; ae_let_loose(&$0.held, &$0.waiting); \
                      if (ae_unwinding) return o_; {copy}return n_;"
                 )
             }
@@ -745,16 +746,20 @@ impl Gen<'_> {
                 };
                 format!("{wait}if (!ae_waiting($0)) {NONE} {}", some(&format!("*({item}*)ae_take_item($0, sizeof({item}))")))
             }
-            ("SpscRing", "new") => "$R r_; r_.from = r_.len = 0; return r_;".into(),
+            ("SpscRing", "new") => "$R r_; r_.busy = (ae_lock){0}; r_.from = r_.len = 0; return r_;".into(),
             ("SpscRing", "push_or_drop") => {
                 let n = "(sizeof $0.a / sizeof *$0.a)";
-                format!("if ($0.len < {n}) $0.a[($0.from + $0.len++) % {n}] = $1; else {{ {gone}}} return ($R){{}};")
+                format!(
+                    "ae_take_lock(&$0.busy); if ($0.len < {n}) {{ $0.a[($0.from + $0.len++) % {n}] = $1; ae_give_lock(&$0.busy); }} \
+                     else {{ ae_give_lock(&$0.busy); {gone}}} return ($R){{}};"
+                )
             }
             ("SpscRing", "pop") => format!(
-                "if (!$0.len) {NONE} size_t i = $0.from; $0.from = (i + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; {}",
-                some("$0.a[i]")
+                "ae_take_lock(&$0.busy); if (!$0.len) {{ ae_give_lock(&$0.busy); {NONE} }} {item} x_ = $0.a[$0.from]; \
+                 $0.from = ($0.from + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; ae_give_lock(&$0.busy); {}",
+                some("x_")
             ),
-            ("SpscRing", "is_empty") => "return $0.len == 0;".into(),
+            ("SpscRing", "is_empty") => "ae_take_lock(&$0.busy); bool r_ = $0.len == 0; ae_give_lock(&$0.busy); return r_;".into(),
             ("ThreadPerCore" | "WorkStealing", _) => format!("return {};", self.call_directly("$1", call.t[1], &[])),
             ("Local", _) => format!("return {};", self.call_directly("$0", call.t[0], &[])),
             _ => return None,
@@ -1794,20 +1799,37 @@ impl Gen<'_> {
         }
         let TyKind::Adt(_, args) = self.kind(call.t[0]).clone() else { return None };
         let c = self.c(args[0]);
+        if owner == "Atomic" {
+            return self.atomic(name, args[0], &c);
+        }
         let cell = if owner == "Volatile" { format!("(*(volatile {c}*)&$0)") } else { format!("(*({c}*)$0)") };
         Some(match name {
-            "get" | "load" | "read" => format!("return {cell};"),
-            "set" | "store" | "write" => format!("{cell} = $1; return ($R){{}};"),
-            "swap" => format!("$R r_ = {cell}; {cell} = $1; return r_;"),
+            "get" | "read" => format!("return {cell};"),
+            "set" | "write" => format!("{cell} = $1; return ($R){{}};"),
+            _ => return None,
+        })
+    }
+
+    /// Other threads may use it at the same time.
+    fn atomic(&mut self, name: &str, of: Ty, c: &str) -> Option<String> {
+        Some(match name {
+            "load" => "$R r_; ae_load($0, &r_, sizeof r_); return r_;".into(),
+            "store" => format!("{c} old_; ae_swap($0, &$1, &old_, sizeof old_); return ($R){{}};"),
+            "swap" => "$R r_; ae_swap($0, &$1, &r_, sizeof r_); return r_;".into(),
             "fetch_add" | "fetch_sub" => {
                 let symbol = if name == "fetch_add" { "+" } else { "-" };
-                let new = self.wrapped(&format!("(u128)r_ {symbol} (u128)$1"), args[0])?;
-                format!("$R r_ = {cell}; {cell} = {new}; return r_;")
+                let new = self.wrapped(&format!("(u128)r_ {symbol} (u128)$1"), of)?;
+                format!(
+                    "$R r_; {c} n_; ae_load($0, &r_, sizeof r_); \
+                     do n_ = {new}; while (!ae_replace($0, &r_, &n_, sizeof r_)); return r_;"
+                )
             }
             "compare_exchange" => {
-                let same = self.equal_at("old_", "$1", args[0]);
+                let same = self.equal_at("old_", "$1", of);
                 format!(
-                    "{c} old_ = {cell}; if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} {cell} = $2; {}",
+                    "{c} old_; ae_load($0, &old_, sizeof old_); \
+                     do if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} \
+                     while (!ae_replace($0, &old_, &$2, sizeof old_)); {}",
                     good("old_")
                 )
             }

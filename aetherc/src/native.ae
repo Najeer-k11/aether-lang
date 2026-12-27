@@ -922,17 +922,23 @@ Gen has {
         let sig = Sig(self.p.types.params.add([]), to)
         self.funcs.insert(OfConstant(c, types), Func(self.sym(name), sig, false))
         self.put_head("static {ctype}* {name}(void);")
+        // Each thread has its own of a `static var`.
+        let is_own = self.p.const_decl(c).is_mutable
+        let own = if is_own { "AE_LOCAL " } else { "" }
         if self.simple_constant(InBodies(body), to) is Some(simple) {
-            self.put_code("static inline {ctype}* {name}(void) {{ static {ctype} v = {simple}; return &v; }}")
+            self.put_code("static inline {ctype}* {name}(void) {{ static {own}{ctype} v = {simple}; return &v; }}")
             return ("(*{name}())", to)
         }
         let init = self.initializer(body, types, info.env.module, from)
         let value = self.convert("{init}(0)", from, to)
+        let (asks, after) = if is_own { ("AE_UNLIKELY(!done)", "done = true;") } else {
+            ("AE_UNLIKELY(!ae_is_made(&done)) && ae_make(&done)", "ae_made(&done);")
+        }
         self.put_code("""
             static inline {ctype}* {name}(void) {{
-                static {ctype} v;
-                static bool done;
-                if (AE_UNLIKELY(!done)) {{ v = {value}; done = true; }}
+                static {own}{ctype} v;
+                static {own}bool done;
+                if ({asks}) {{ v = {value}; {after} }}
                 return &v;
             }}
             """)

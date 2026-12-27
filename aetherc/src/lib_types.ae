@@ -190,12 +190,12 @@ Gen has {
             StdSender | StdReceiver -> "ae_channel*"
             StdMutex | StdRwLock -> {
                 let inner = self.c(self.first_type(args))
-                return Some(self.define(t, "struct {{ {inner} v; bool held; ae_queue waiting; }}"))
+                return Some(self.define(t, "struct {{ {inner} v; uint32_t held; ae_queue waiting; }}"))
             }
             StdSpscRing -> {
                 let inner = self.c(self.first_type(args))
                 let n = self.const_int(self.types_in(args)[1])
-                return Some(self.define(t, "struct {{ size_t from, len; {inner} a[{n}]; }}"))
+                return Some(self.define(t, "struct {{ ae_lock busy; size_t from, len; {inner} a[{n}]; }}"))
             }
             StdSocketAddr -> "ae_address"
             StdBufReader | StdBufWriter -> {
@@ -307,7 +307,8 @@ Gen has {
                 let one = self.copy_at("(*x)", "(*({c}*)*p)", of)
                 "{c}* x = ae_alloc(sizeof *x); {one}*to = x;"
             }
-            StdRegionCell | StdAtomic -> "*to = ae_box(*p, sizeof({self.c(try self.inside(t))}));"
+            StdRegionCell -> "*to = ae_box(*p, sizeof({self.c(try self.inside(t))}));"
+            StdAtomic -> "*to = ae_box_cell(*p, sizeof({self.c(try self.inside(t))}));"
             StdGenerator | StdStream -> say("*to = ae_keep_gen(*p);")
             StdMap | StdSet -> {
                 let (e, k, v) = try self.entry(t)

@@ -471,19 +471,32 @@ Gen has {
         if name == "new" { return say("return ae_box(&$0, sizeof $0);") }
         let of = try self.inside(call.first())
         let c = self.c(of)
+        if owner == "Atomic" { return try self.atomic(name, of) }
         let cell: String = if owner == "Volatile" { "(*(volatile {c}*)&$0)" } else { "(*({c}*)$0)" }
         when name {
-            "get" | "load" | "read" -> "return {cell};"
-            "set" | "store" | "write" -> "{cell} = $1; return ($R){{}};"
-            "swap" -> "$R r_ = {cell}; {cell} = $1; return r_;"
+            "get" | "read" -> "return {cell};"
+            "set" | "write" -> "{cell} = $1; return ($R){{}};"
+            _ -> fail NoCode
+        }
+    }
+
+    // Other threads may use it at the same time.
+    atomic(edit self, name: str, of: Ty): String ! NotWritten {
+        let c = self.c(of)
+        when name {
+            "load" -> say("$R r_; ae_load($0, &r_, sizeof r_); return r_;")
+            "store" -> "{c} old_; ae_swap($0, &$1, &old_, sizeof old_); return ($R){{}};"
+            "swap" -> say("$R r_; ae_swap($0, &$1, &r_, sizeof r_); return r_;")
             "fetch_add" | "fetch_sub" -> {
                 let new = try self.fitted(say("(u128)r_ {if name == "fetch_add" { "+" } else { "-" }} (u128)$1"), of)
-                "$R r_ = {cell}; {cell} = {new}; return r_;"
+                "$R r_; {c} n_; ae_load($0, &r_, sizeof r_); do n_ = {new}; while (!ae_replace($0, &r_, &n_, sizeof r_)); return r_;"
             }
             "compare_exchange" -> {
                 let same = self.equal_at("old_", "$1", of)
                 flat("""
-                    {c} old_ = {cell}; if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} {cell} = $2; {good("old_")}
+                    {c} old_; ae_load($0, &old_, sizeof old_);
+                    do if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }}
+                    while (!ae_replace($0, &old_, &$2, sizeof old_)); {good("old_")}
                     """)
             }
             _ -> fail NoCode

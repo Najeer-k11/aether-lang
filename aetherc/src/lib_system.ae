@@ -192,8 +192,8 @@ Gen has {
                 let value = self.call_directly("$1", call.types[1], ["$0.v"])
                 let copied = self.keep("n_", "o_", to, "!ae_views($1)", call.is_view)
                 flat("""
-                    while ($0.held) if (!ae_wait(&$0.waiting, AE_NEVER, at)) return ($R){{}};
-                    $0.held = true; $R o_ = {value}, n_ = o_; $0.held = false; ae_wake_all(&$0.waiting);
+                    if (!ae_hold(&$0.held, &$0.waiting, at)) return ($R){{}};
+                    $R o_ = {value}, n_ = o_; ae_let_loose(&$0.held, &$0.waiting);
                     if (ae_unwinding) return o_; {copied}return n_;
                     """)
             }
@@ -211,15 +211,16 @@ Gen has {
                 }
                 "{wait}if (!ae_waiting($0)) {Nothing} {there(say("*({item}*)ae_take_item($0, sizeof({item}))"))}"
             }
-            ("SpscRing", "new") -> say("$R r_; r_.from = r_.len = 0; return r_;")
+            ("SpscRing", "new") -> say("$R r_; r_.busy = (ae_lock){{0}}; r_.from = r_.len = 0; return r_;")
             ("SpscRing", "push_or_drop") -> {
                 let n = "(sizeof $0.a / sizeof *$0.a)"
-                "if ($0.len < {n}) $0.a[($0.from + $0.len++) % {n}] = $1; else {{ {gone}}} return ($R){{}};"
+                "ae_take_lock(&$0.busy); if ($0.len < {n}) {{ $0.a[($0.from + $0.len++) % {n}] = $1; ae_give_lock(&$0.busy); }} else {{ ae_give_lock(&$0.busy); {gone}}} return ($R){{}};"
             }
             ("SpscRing", "pop") -> flat("""
-                if (!$0.len) {Nothing} size_t i = $0.from; $0.from = (i + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; {there("$0.a[i]")}
+                ae_take_lock(&$0.busy); if (!$0.len) {{ ae_give_lock(&$0.busy); {Nothing} }} {item} x_ = $0.a[$0.from];
+                $0.from = ($0.from + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; ae_give_lock(&$0.busy); {there("x_")}
                 """)
-            ("SpscRing", "is_empty") -> say("return $0.len == 0;")
+            ("SpscRing", "is_empty") -> say("ae_take_lock(&$0.busy); bool r_ = $0.len == 0; ae_give_lock(&$0.busy); return r_;")
             ("ThreadPerCore" | "WorkStealing", _) -> "return {self.call_directly("$1", call.types[1], [])};"
             ("Local", _) -> "return {self.call_directly("$0", call.types[0], [])};"
             _ -> fail NoCode

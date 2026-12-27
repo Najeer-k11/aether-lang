@@ -74,7 +74,7 @@ const PAGE: usize = 4096
 export const VERSION = "1.4.0"
 
 // Statics: exactly one instance in the program; the type must be Sync.
-// `static var` (mutable) can only be accessed inside `trust`.
+// `static var` (mutable) can only be accessed inside `trust`. Each thread has its own.
 static REQUESTS: Atomic[u64] = Atomic.new(0)
 
 // Functions
