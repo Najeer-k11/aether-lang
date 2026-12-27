@@ -5,7 +5,7 @@
 //! a view that outlived its data stops the program with an internal error.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1068,7 +1068,8 @@ impl Interp {
             TyKind::Any(..) => true,
             TyKind::Adt(id, args) => {
                 self.drop_method(t).is_some()
-                    || self.infer().is_std(t, "Job").is_some() // cancels it
+                    // These cancel a job or close a channel.
+                    || ["Job", "Sender", "Receiver"].iter().any(|n| self.infer().is_std(t, n).is_some())
                     || args.iter().any(|t| self.needs_drop(*t))
                     || self.parts_of(id, &args, None).into_iter().any(|(_, t)| self.needs_drop(t))
                     || matches!(self.p.shape(id), Shape::Variants(vs)
@@ -1167,8 +1168,12 @@ impl Interp {
                             }
                             parts.push((p.clone(), *t));
                         }
-                        Object::Sender(c) | Object::Receiver(c) if Rc::strong_count(c) == 1 => {
-                            for v in c.items.borrow_mut().drain(..) {
+                        Object::Sender(c) | Object::Receiver(c) => {
+                            // Nobody has to wait at the other end any more.
+                            c.closed.set(true);
+                            c.ends.set(c.ends.get().saturating_sub(1));
+                            let left = if c.ends.get() == 0 { std::mem::take(&mut *c.items.borrow_mut()) } else { VecDeque::new() };
+                            for v in left {
                                 self.destroy(v, args[0])?;
                             }
                         }

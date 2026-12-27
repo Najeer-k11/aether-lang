@@ -2,6 +2,7 @@
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
 #ifdef _WIN32
+#define AE_ONE_THREAD // for now; tests define it on Linux, too
 #define _CRT_RAND_S
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
@@ -2035,7 +2036,7 @@ typedef struct {
     ae_lock lock;
     ae_task* mail; // tasks that others want to wake
     int bell;      // rings when there is mail and the thread sleeps
-    int news;      // rings when a job of this thread is done, or -1; belongs to the lock of the jobs
+    int news;      // rings when a job of this thread is done, or -1; belongs to `ae_news_lock`
     bool sleeps;
 } ae_thread;
 
@@ -2104,6 +2105,7 @@ struct ae_task {
     ae_task* mail; // the next one in the mail of its thread
     bool mailed;
     bool done, cancelled, queued, has;
+    bool is_job; // with AE_ONE_THREAD: nobody minds if it fails
     _Alignas(16) char result[];
 };
 
@@ -2228,6 +2230,9 @@ static void ae_poll(int milliseconds) {
 }
 
 static inline bool ae_job_is_cancelled(void) {
+#ifdef AE_ONE_THREAD
+    if (ae_current->is_job) return ae_current->cancelled;
+#endif
     return AE_UNLIKELY(ae_job_cancelled != 0) && __atomic_load_n(ae_job_cancelled, __ATOMIC_RELAXED);
 }
 
@@ -2503,7 +2508,7 @@ static void ae_task_main(void) {
     t->shield--;
     ae_stack* mine = t->stack;
     if (AE_UNLIKELY(ae_has_mail())) ae_read_mail();
-    ae_release(t, t->at, false);
+    ae_release(t, t->at, t->is_job);
     ae_task* next = ae_choose();
     if (!next->stack) next->stack = ae_new_stack();
     ae_left_stack = mine;
@@ -2640,9 +2645,76 @@ static void ae_let_loose(uint32_t* held, ae_queue* waiting) {
 
 // ---- Channels -------------------------------------------------------------
 
-typedef struct { size_t count, first, room; ae_vec items; bool closed; ae_queue senders, receivers; } ae_channel;
+#ifdef _WIN32
+static inline bool ae_has_window(void) { return false; }
+static void ae_ring_window(ae_thread* t) { (void)t; }
+static void ae_ring_own_window(void) {}
+#else
+// What a job or a channel adds to the bell of the window, so that it knows why
+// it rang
+#define AE_NEWS ((eventfd_t)1 << 32)
 
+// For `news` of each thread
+static ae_lock ae_news_lock;
+static AE_LOCAL bool ae_rang; // and the window hasn't heard it yet
+
+static inline bool ae_has_window(void) { return ae_here->news >= 0; }
+
+static void ae_ring_window(ae_thread* t) {
+    ae_take_lock(&ae_news_lock);
+    if (t->news >= 0) eventfd_write(t->news, AE_NEWS);
+    ae_give_lock(&ae_news_lock);
+}
+
+static void ae_ring_own_window(void) {
+    if (ae_rang) return;
+    ae_rang = true;
+    eventfd_write(ae_here->news, AE_NEWS);
+}
+#endif
+
+// Both ends share this, perhaps on two threads. The lock is for all of it.
+typedef struct {
+    ae_lock lock;
+    size_t count, first, room;
+    ae_vec items;
+    bool closed;
+    ae_queue senders, receivers;
+    ae_thread* looked; // the one with a window that found nothing in here
+} ae_channel;
+
+// Another thread can only start or end between two uses, so the lock isn't
+// needed if there is none at the beginning.
+static inline bool ae_lock_channel(ae_channel* c) {
+    bool locked = ae_others;
+    if (AE_UNLIKELY(locked)) ae_take_lock(&c->lock);
+    return locked;
+}
+static inline void ae_unlock_channel(ae_channel* c, bool locked) {
+    if (AE_UNLIKELY(locked)) ae_give_lock(&c->lock);
+}
+
+// Only with the lock, here and in the next three
 static size_t ae_waiting(ae_channel* c) { return c->items.len - c->first; }
+
+static void ae_wake_these(ae_queue* q) {
+    for (ae_waiter* w = q->first; w; w = w->after) ae_wake_there(w->task);
+}
+
+// Draws a new frame if a window has looked for something in vain.
+static void ae_tell_window(ae_channel* c) {
+    if (AE_LIKELY(!c->looked)) return;
+    ae_ring_window(c->looked);
+    c->looked = 0;
+}
+
+static void ae_shut(ae_channel* c) {
+    if (c->closed) return;
+    c->closed = true;
+    ae_wake_these(&c->senders);
+    ae_wake_these(&c->receivers);
+    ae_tell_window(c);
+}
 
 static ae_channel* ae_new_channel(size_t room) {
     ae_channel* c = ae_zeroed(sizeof *c);
@@ -2651,27 +2723,75 @@ static ae_channel* ae_new_channel(size_t room) {
     return c;
 }
 
-// The place for one more item
-static void* ae_put_item(ae_channel* c, size_t size) {
-    if (c->first > 32 && c->first * 2 > c->items.len) {
-        memmove(c->items.data, (char*)c->items.data + c->first * size, ae_waiting(c) * size);
-        c->items.len -= c->first;
-        c->first = 0;
-    }
-    ae_reserve(&c->items, 1, size);
-    ae_wake_all(&c->receivers);
-    return (char*)c->items.data + c->items.len++ * size;
-}
-
-static void* ae_take_item(ae_channel* c, size_t size) {
-    ae_wake_all(&c->senders);
-    return (char*)c->items.data + c->first++ * size;
-}
-
 static void ae_close_channel(ae_channel* c) {
-    c->closed = true;
-    ae_wake_all(&c->senders);
-    ae_wake_all(&c->receivers);
+    bool locked = ae_lock_channel(c);
+    ae_shut(c);
+    ae_unlock_channel(c, locked);
+}
+
+// One end is gone, so nobody has to wait at the other one any more. Returns
+// whether that was the last end: then the caller frees what is left.
+static bool ae_leave_channel(ae_channel* c) {
+    bool locked = ae_lock_channel(c);
+    ae_shut(c);
+    bool last = !--c->count;
+    ae_unlock_channel(c, locked);
+    return last;
+}
+
+// Waits in one of the queues, and gives the lock away meanwhile.
+static bool ae_wait_channel(ae_channel* c, ae_queue* q, bool* locked, const char* at) {
+    ae_waiter w = {.task = ae_current};
+    ae_enqueue(q, &w);
+    ae_unlock_channel(c, *locked);
+    bool good = ae_wait(0, AE_NEVER, at);
+    *locked = ae_lock_channel(c);
+    ae_dequeue(&w);
+    return good;
+}
+
+typedef enum { AE_SENT, AE_CLOSED, AE_STOPPED } ae_sent;
+
+// The channel owns the item only if it was sent.
+static inline ae_sent ae_send_item(ae_channel* c, const void* item, size_t size, const char* at) {
+    bool locked = ae_lock_channel(c);
+    while (!c->closed && ae_waiting(c) >= c->room) {
+        if (ae_wait_channel(c, &c->senders, &locked, at)) continue;
+        ae_unlock_channel(c, locked);
+        return AE_STOPPED;
+    }
+    bool open = !c->closed;
+    if (open) {
+        if (c->first > 32 && c->first * 2 > c->items.len) {
+            memmove(c->items.data, (char*)c->items.data + c->first * size, ae_waiting(c) * size);
+            c->items.len -= c->first;
+            c->first = 0;
+        }
+        ae_reserve(&c->items, 1, size);
+        memcpy((char*)c->items.data + c->items.len++ * size, item, size);
+        ae_wake_these(&c->receivers);
+        ae_tell_window(c);
+    }
+    ae_unlock_channel(c, locked);
+    return open ? AE_SENT : AE_CLOSED;
+}
+
+// Returns false if there is nothing, or if the task has to stop.
+static inline bool ae_receive_item(ae_channel* c, void* to, size_t size, bool waits, const char* at) {
+    bool locked = ae_lock_channel(c), good = true;
+    while (waits && good && !c->closed && !ae_waiting(c)) good = ae_wait_channel(c, &c->receivers, &locked, at);
+    good = good && ae_waiting(c);
+    if (good) {
+        memcpy(to, (char*)c->items.data + c->first++ * size, size);
+        ae_wake_these(&c->senders);
+    }
+    if (AE_UNLIKELY(ae_has_window())) {
+        // Whoever takes only one in a frame needs another frame.
+        if (ae_waiting(c)) ae_ring_own_window();
+        else if (!c->closed) c->looked = ae_here;
+    }
+    ae_unlock_channel(c, locked);
+    return good;
 }
 
 // ---- Network --------------------------------------------------------------
@@ -3114,6 +3234,36 @@ static void ae_keep_own(void* value, void (*drop)(void*)) {
 
 // ---- Jobs -----------------------------------------------------------------
 
+#ifdef AE_ONE_THREAD
+// A job is a task of the same thread, so it goes on while the others wait.
+typedef ae_task ae_job;
+
+static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
+    (void)alone;
+    ae_job* j = ae_spawn(kind, f, 0, at);
+    j->is_job = true;
+    ae_drop_fn(&f); // it was moved here, and the task has its own share
+    return j;
+}
+static bool ae_take_result(ae_job* j, void* to) {
+    if (!j->done || !j->has) return false;
+    memcpy(to, j->result, j->kind->size);
+    j->has = false;
+    return true;
+}
+static void ae_cancel_job(ae_job* j) { ae_cancel(j); }
+static void ae_leave_job(ae_job* j) {
+    ae_cancel(j);
+    ae_release(j, j->at, true);
+}
+static bool ae_join_job(ae_job* j, const char* at) {
+    while (!j->done) if (!ae_wait(&j->finished, AE_NEVER, at)) return false;
+    return true;
+}
+__attribute__((used)) static bool ae_sys_in_job(void) { return false; }
+__attribute__((used)) static void ae_sys_news(int bell) { (void)bell; }
+__attribute__((used)) static bool ae_sys_heard(void) { return false; }
+#else
 // `thread.run`. The thread that starts a job and the one that works on it
 // share this. The last one to let go of it frees it.
 typedef struct ae_job {
@@ -3161,30 +3311,12 @@ static ae_job* ae_new_job(const ae_task_kind* kind, ae_fn f, const char* at) {
     return j;
 }
 
-#ifdef _WIN32
-// There is only one thread yet, so a job is done at once.
-static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
-    (void)alone;
-    ae_job* j = ae_new_job(kind, f, at);
-    ae_do_job(j);
-    j->done = true;
-    return j;
-}
-static void ae_cancel_job(ae_job* j) { (void)j; }
-static void ae_leave_job(ae_job* j) { ae_free_job(j); }
-static bool ae_join_job(ae_job* j, const char* at) { (void)j; (void)at; return true; }
-__attribute__((used)) static bool ae_sys_in_job(void) { return false; }
-__attribute__((used)) static void ae_sys_news(int bell) { (void)bell; }
-#else
 static struct {
     ae_lock lock; // for all of this, and for what all jobs have
     pthread_cond_t more;
     ae_job *first, *last; // in line
     int queued, threads, idle;
 } ae_jobs;
-
-// What a job adds to the bell of the window, so that it knows why it rang
-#define AE_JOB_NEWS ((eventfd_t)1 << 32)
 
 // Only with the lock
 static void ae_stop_job(ae_job* j) {
@@ -3210,7 +3342,7 @@ static void ae_work_on(ae_job* j) {
     j->runs_on = 0;
     __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
     if (j->joiner) ae_wake_there(j->joiner);
-    if (j->home && j->home->news >= 0) eventfd_write(j->home->news, AE_JOB_NEWS);
+    if (j->home) ae_ring_window(j->home);
     bool last = !--j->holders;
     ae_give_lock(&ae_jobs.lock);
     if (last) ae_free_job(j);
@@ -3300,11 +3432,20 @@ static bool ae_join_job(ae_job* j, const char* at) {
 
 __attribute__((used)) static bool ae_sys_in_job(void) { return ae_job_cancelled != 0; }
 
-// The window wants to know when jobs of its thread are done.
+// The window wants to know when jobs of its thread are done, and when
+// something comes through a channel.
 __attribute__((used)) static void ae_sys_news(int bell) {
-    ae_take_lock(&ae_jobs.lock);
+    ae_take_lock(&ae_news_lock);
     ae_here->news = bell;
-    ae_give_lock(&ae_jobs.lock);
+    ae_give_lock(&ae_news_lock);
+}
+
+// Whether that has happened since the last call. This also silences the bell.
+__attribute__((used)) static bool ae_sys_heard(void) {
+    eventfd_t count = 0;
+    ae_rang = false;
+    eventfd_read(ae_here->news, &count);
+    return count >= AE_NEWS;
 }
 #endif
 

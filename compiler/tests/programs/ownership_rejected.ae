@@ -654,10 +654,10 @@ main() { let n = 3
 
 //// job_chan
 import std.{task, thread}
-main() { let (tx, rx) = task.Channel[i32].bounded(1)
+main() { let (tx, rx) = task.Channel[(i32) -> i32].bounded(1)
  let j = thread.run { tx.close() }
  j.join() }
-// error 3: `tx` contains a `Sender[i32]`, which can't go to another thread
+// error 3: `tx` contains a `(i32) -> i32`, which can't go to another thread
 
 //// job_borrowed
 import std.{task, thread}
@@ -699,9 +699,9 @@ main() { print("{f(3)}") }
 
 //// job_result
 import std.{task, thread}
-main() { let j = thread.run { task.Channel[i32].bounded(1) }
+main() { let j = thread.run { task.Channel[thread.Job[i32]].bounded(1) }
  let c = j.join() }
-// error 2: the result contains a `Sender[i32]`, which can't go to another thread
+// error 2: the result contains a `Job[i32]`, which can't go to another thread
 
 //// job_resultfn
 import std.{task, thread}
@@ -719,9 +719,9 @@ main() { let j = thread.run(work: work)
 
 //// job_stat
 import std.{task, thread}
-static C: (task.Sender[i32], task.Receiver[i32]) = task.Channel[i32].bounded(1)
+static C: (task.Sender[thread.Job[i32]], task.Receiver[thread.Job[i32]]) = task.Channel[thread.Job[i32]].bounded(1)
 main() { C.0.close() }
-// error 2: `C` contains a `Sender[i32]`, which belongs to one thread, but all threads share `C` [keep it in a variable, and pass it to where it is used]
+// error 2: `C` contains a `Job[i32]`, which belongs to one thread, but all threads share `C` [keep it in a variable, and pass it to where it is used]
 
 //// job_statfn
 import std.thread

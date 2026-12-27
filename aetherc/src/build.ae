@@ -908,6 +908,11 @@ Builder has {
             Fallible(of, errors) -> self.first_here([of, errors], rule, edit seen)
             Adt(id, _) -> {
                 if rule != HasFunction and self.p.of_thread(id) { return Some(t) }
+                // What is in these goes from one thread to another.
+                if rule == Shares and self.p.hands_over(id) {
+                    var seen = Vec[Ty].new()
+                    return self.first_here(self.p.types.parts(t), Crosses, edit seen)
+                }
                 if self.first_here(self.p.types.parts(t), rule, edit seen) is Some(found) { return Some(found) }
                 if self.std_type(id).is_some() { return None }
                 let fields = self.fields_of(t)
@@ -943,7 +948,16 @@ Program has {
             return name == "Image" and self.text(self.modules[info.env.module.at()].path) == "std.ui"
         }
         when name {
-            "Task" | "Job" | "Sender" | "Receiver" | "Generator" | "Stream" | "Region" | "RegionCell" -> true
+            "Task" | "Job" | "Generator" | "Stream" | "Region" | "RegionCell" -> true
+            _ -> false
+        }
+    }
+
+    // Types through which threads that share a value can hand something over
+    hands_over(self, id: TypeId): bool {
+        let info = self.adts[id.at()]
+        self.is_interface(info.env.module) and when self.text(info.name) {
+            "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" -> true
             _ -> false
         }
     }

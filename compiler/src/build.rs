@@ -236,6 +236,11 @@ impl<'p> Cx<'p> {
                 if rule != Rule::HasFunction && self.of_thread(id) {
                     return Some(t);
                 }
+                // What is in these goes from one thread to another.
+                if rule == Rule::Shares && self.hands_over(id) {
+                    let mut seen = Vec::new();
+                    return args.iter().find_map(|t| self.stays_here(*t, Rule::Crosses, &mut seen));
+                }
                 if let Some(found) = args.iter().find_map(|t| self.stays_here(*t, rule, seen)) {
                     return Some(found);
                 }
@@ -257,8 +262,13 @@ impl<'p> Cx<'p> {
             return &*info.name == "Image" && &*module.path == "std.ui";
         }
         #[rustfmt::skip]
-        let found = matches!(&*info.name, "Task" | "Job" | "Sender" | "Receiver" | "Generator" | "Stream" | "Region" | "RegionCell");
+        let found = matches!(&*info.name, "Task" | "Job" | "Generator" | "Stream" | "Region" | "RegionCell");
         found
+    }
+
+    /// Types through which threads that share a value can hand something over
+    fn hands_over(&mut self, id: TypeId) -> bool {
+        matches!(self.std_name(id).as_deref(), Some("Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing"))
     }
 }
 

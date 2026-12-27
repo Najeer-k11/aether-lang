@@ -581,7 +581,7 @@ fn read_more(m: &mut Interp, inner: &Ptr, ty: Ty) -> Run<Result<Vec<u8>, Value>>
 
 fn new_channel(m: &mut Interp, capacity: usize) -> Rc<Channel> {
     let _ = m;
-    Rc::new(Channel { items: RefCell::default(), capacity, closed: Cell::new(false) })
+    Rc::new(Channel { items: RefCell::default(), capacity, closed: Cell::new(false), ends: Cell::new(2) })
 }
 
 fn split_text(m: &mut Interp, v: &Value, f: impl Fn(&str) -> Vec<&str>) -> Run<Value> {
@@ -1474,7 +1474,9 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
         ("SpscRing", "new") => |m, n, _| {
             let capacity = m.std_args(n.result, "SpscRing").map(|a| a[1]);
             let capacity = capacity.and_then(|t| if let TyKind::ConstInt(n) = m.kind(t) { Some(*n as usize) } else { None });
-            Ok(object(Object::Receiver(new_channel(m, capacity.unwrap_or(1)))))
+            let c = new_channel(m, capacity.unwrap_or(1));
+            c.ends.set(1);
+            Ok(object(Object::Receiver(c)))
         },
         ("SpscRing", "push_or_drop") => |m, n, a| {
             let o = m.object(&a[0])?;

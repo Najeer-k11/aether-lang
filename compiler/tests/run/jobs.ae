@@ -101,7 +101,7 @@ main() {
     print("{outer.join()}")
 }
 //> 23
-//// each thread has its own
+//// each thread has its own, on Linux
 import std.thread
 static var Count: i32 = 0
 next(): i32 { trust "each thread has its own" { Count += 1
@@ -114,7 +114,7 @@ main() {
 }
 //> 2
 //> 0 3
-//// left behind, on Linux
+//// left behind
 import std.{thread, time}
 type Loud { name: String }
 Loud can Drop { drop(move self) { print("gone: {self.name}") } }
@@ -140,14 +140,14 @@ main() {
 //> gone: read
 //> gone: moved
 //> end
-//// the program doesn't wait, on Linux
+//// the program doesn't wait
 import std.{thread, time}
 main() {
     let job = thread.run { time.sleep(30.s) }
     print("end")
 }
 //> end
-//// joining what was cancelled, on Linux
+//// joining what was cancelled
 import std.{thread, time}
 main() {
     let job = thread.run { time.sleep(10.s) }
@@ -164,3 +164,102 @@ main() {
     print("{job.join()}")
 }
 //! index 5 is out of bounds: the length is 2
+//// progress and results in parts
+import std.{task, thread, time}
+type Step = Started(String) | Found(i32) | Ended can Debug
+main() {
+    let (tx, rx) = task.Channel[Step].bounded(2)
+    let job = thread.run {
+        tx.send(Started(String.from("numbers"))) else return 0
+        for i in 1..=5 { tx.send(Found(i * i)) else return 0 }
+        tx.send(Ended) else return 0
+        5
+    }
+    while rx.recv() is Some(step) { print("{step:?}") }
+    print("{job.join()}")
+}
+//> Started("numbers")
+//> Found(1)
+//> Found(4)
+//> Found(9)
+//> Found(16)
+//> Found(25)
+//> Ended
+//> 5
+//// a job that answers
+import std.{task, thread}
+main() {
+    let (ask, questions) = task.Channel[String].bounded(1)
+    let (say, answers) = task.Channel[usize].bounded(1)
+    let job = thread.run { while questions.recv() is Some(q) { say.send(q.len) else { break } } }
+    for word in ["a", "three", "sixteen letters!"] {
+        ask.send(String.from(word)) else { break }
+        print("{answers.recv():?}")
+    }
+    ask.close()
+    job.join()
+    print("{answers.recv():?}")
+}
+//> Some(1)
+//> Some(5)
+//> Some(16)
+//> None
+//// nobody listens any more
+import std.{task, thread, time}
+type Loud { n: i32 }
+Loud can Drop { drop(move self) { print("gone: {self.n}") } }
+main() {
+    let (done, wait) = task.Channel[i32].bounded(1)
+    if true {
+        let (tx, rx) = task.Channel[Loud].bounded(1)
+        let job = thread.run {
+            var sent = 0
+            while true { tx.send(Loud(sent)) else { break }
+                sent += 1 }
+            done.send(sent) else { () }
+        }
+        time.sleep(20.ms)
+        if rx.recv() is Some(l) { print("got {l.n}") }
+        time.sleep(20.ms)
+        drop(move rx)
+        job.join()
+    }
+    print("{wait.recv():?} {wait.recv():?}")
+}
+//> got 0
+//> gone: 0
+//> gone: 2
+//> gone: 1
+//> Some(2) None
+//// a job that ends closes its channel
+import std.{task, thread}
+main() {
+    let (tx, rx) = task.Channel[i32].bounded(4)
+    let job = thread.run { tx.send(1) else { () } }
+    print("{rx.recv():?} {rx.recv():?}")
+    job.join()
+}
+//> Some(1) None
+//// a channel for the whole program
+import std.{task, thread}
+static Numbers: (task.Sender[u64], task.Receiver[u64]) = task.Channel[u64].bounded(3)
+main() {
+    var jobs = Vec[thread.Job[()]].new()
+    for i in 0..<8u64 { jobs.push(thread.run { for k in 0..<100 { Numbers.0.send(i * 1000 + k) else { break } } }) }
+    var sum = 0u64
+    for _ in 0..<800 { sum += Numbers.1.recv() else 0 }
+    while jobs.pop() is Some(job) { job.join() }
+    print("{sum} {Numbers.1.try_recv():?}")
+}
+//> 2839600 None
+//// waiting for nobody
+import std.{task, thread}
+main() {
+    let (tx, rx) = task.Channel[i32].bounded(1)
+    let job = thread.run { 1 }
+    print("{job.join()}")
+    rx.recv()
+    tx.close()
+}
+//> 1
+//! every task is waiting for another one, so none can go on

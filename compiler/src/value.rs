@@ -167,6 +167,8 @@ pub struct Channel {
     pub items: RefCell<VecDeque<Value>>,
     pub capacity: usize,
     pub closed: Cell<bool>,
+    /// How many of its two ends are still there
+    pub ends: Cell<u8>,
 }
 
 pub struct TaskResult {

@@ -273,9 +273,45 @@ main() {
 - `job.join()` waits for the result. **In a window, call `job.take()` in every frame instead:** it never waits, and gives the result once it is there. The window draws a new frame when a job is done.
 - Without its `Job`, a job is cancelled. It stops where it waits; long calculations can ask `thread.stopped()` now and then.
 - `thread.run(alone: true) { ... }` is for work that mostly waits, such as for a slow disk. The others share as many threads as there are processors, less one.
-- Functions in variables, tasks, channels and `ui.Image` can't go to another thread, and each thread has its own `static var`s. The compiler checks this, so there are no data races without `trust`.
-- On Windows, a job is done at once on the same thread for now. The result is the same, but the program waits for it.
+- Functions in variables, tasks and `ui.Image` can't go to another thread, and each thread has its own `static var`s. The compiler checks this, so there are no data races without `trust`.
+- On Windows, jobs share the thread of the program for now, and so its `static var`s. The result is the same, but nothing else happens while a job calculates.
+
+A job can also send results while it goes on, through a channel:
+
+```aether
+import std.{task, thread}
+
+type News = Found(String) | Searched(i32)
+
+main() {
+    let (send, news) = task.Channel[News].bounded(16)
+    let job = thread.run {
+        for n in 1..=3 {
+            if n == 2 { send.send(Found(String.from("a match"))) else { return } }
+            send.send(Searched(n)) else { return }
+        }
+    }
+    while news.recv() is Some(item) {
+        when item {
+            Found(text) -> print("found {text}")
+            Searched(n) -> print("searched {n} of 3")
+        }
+    }
+}
+```
+
+```text
+searched 1 of 3
+found a match
+searched 2 of 3
+searched 3 of 3
+```
+
+- `recv` waits for the next item, and gives `None` after the last one. **In a window, call `try_recv` instead:** it never waits. The window draws a new frame when something has come.
+- A channel with `bounded(16)` holds 16 items. `send` waits while it is full, so a fast job can't fill the memory.
+- A channel closes when one of its ends is gone. `send` then fails, so a job notices that nobody listens any more.
+- What is sent belongs to the other side, and the same things can't go through that can't go to another thread.
 
 ## What isn't there yet
 
-AETHER is young. Apps with a window run on Linux only, channels don't work between threads, there is no package manager, and some things in the specification are plans: effects aren't checked, and `select` doesn't run. [What is checked today](../spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](../spec/10-roadmap.md) have the details.
+AETHER is young. Apps with a window run on Linux only, there is no package manager, and some things in the specification are plans: effects aren't checked, and `select` doesn't run. [What is checked today](../spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](../spec/10-roadmap.md) have the details.

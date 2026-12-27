@@ -298,13 +298,10 @@ see_held() {
 extern "c" {
     new_bell(count: u32, flags: i32): i32 = "eventfd"
     ring(bell: i32, count: u64): i32 = "eventfd_write"
-    silence(bell: i32, edit count: u64): i32 = "eventfd_read"
     in_job(): bool = "ae_sys_in_job"
-    ring_for_jobs(bell: i32) = "ae_sys_news"
+    ring_for_news(bell: i32) = "ae_sys_news"
+    heard_news(): bool = "ae_sys_heard"
 }
-
-// What a finished job adds to the bell
-const JobNews: u64 = 1 << 32
 
 // Stops a job that wants to draw: only the thread of the window has one.
 at_window() { if trust "it only looks" { in_job() } { panic("there is no window on this thread") } }
@@ -320,10 +317,9 @@ rest(events: i32?) {
         files.push(Now.bell)
         if events is Some(file) { files.push(file) }
         posix.wait_readable(files, i32(left))
-        var count: u64 = 0
-        silence(Now.bell, edit count)
-        // The start of a frame can take a result that changes its end.
-        if count >= JobNews { Now.again = Now.again.max(2) }
+        // A job is done, or something came through a channel. The start of a
+        // frame can take a result that changes its end.
+        if heard_news() { Now.again = Now.again.max(2) }
     }
 }
 
@@ -404,7 +400,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
             None, false, Vec[i32].new(), false, Now.bell, false)
         if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
-        ring_for_jobs(Now.bell)
+        ring_for_news(Now.bell)
         Page.fields = Map[u64, editing.Editing].new()
         Page.focus = 0
         Page.tab = false

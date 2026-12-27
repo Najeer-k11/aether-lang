@@ -242,7 +242,7 @@ Gen has {
                 let all: String = if one.is_empty() { String.new() } else {
                     "{c}* x = (*p)->items.data; for (size_t i = (*p)->first; i < (*p)->items.len; i++) {{ {one}}} "
                 }
-                "if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);"
+                "if (!ae_leave_channel(*p)) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);"
             }
             StdMutex | StdRwLock -> self.drop_at("p->v", try self.inside(t))
             StdSpscRing -> {

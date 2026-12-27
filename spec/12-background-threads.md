@@ -1,6 +1,6 @@
 # 12: Background Threads
 
-**Status: decided on 2026-12-27, being built.** Steps 1 to 3 of [§7](#7-steps) are done, on Linux. On Windows, a job is done at once on the same thread until step 4.
+**Status: decided on 2026-12-27, being built.** Steps 1 to 3 of [§7](#7-steps) and the channels of step 4 are done, on Linux. On Windows, jobs are tasks of the one thread there until step 5.
 
 ## 1. The problem
 
@@ -61,9 +61,10 @@ type Job[T]
 A thread has its own tasks, its own scheduler and its own free memory. **A task never moves to another thread.** What crosses is only
 
 1. what the block of a job takes over, on the way there,
-2. its result, on the way back.
+2. its result, on the way back,
+3. what goes through a channel, in both directions.
 
-Both move: afterwards only one side has them. Nothing is copied, so a list with 100,000 names costs as much as an empty one.
+All of it moves: afterwards only one side has them. Nothing is copied, so a list with 100,000 names costs as much as an empty one.
 
 So the scheduler stays as it is, only once for each thread, and `spawn`, `scope` and `Channel` behave as they do today, in the same order. They also work inside of a job.
 
@@ -86,7 +87,8 @@ For threads, some things are refused that are fine for a task:
 | Numbers, `String`, `Vec`, `Map`, own types made of these | yes | yes | they have one owner |
 | Type parameters, `any` types | yes | **no** | nobody knows what is inside |
 | Function values | yes | **no** | the count of their owners isn't safe, and their type doesn't say what is inside |
-| `Task`, `Job`, `Sender`, `Receiver` | yes | **no**, channels later (§7) | they belong to the scheduler of a thread |
+| `Sender`, `Receiver` | yes | yes, if what they carry may cross | a lock protects what both ends share |
+| `Task`, `Job` | yes | **no** | they belong to the scheduler of a thread |
 | `ui.Image` | yes | **no** | the list of pictures belongs to the window's thread. A job returns pixels, and the window makes the image. |
 
 `ui.Image` is only a number inside, so the checker can't see this by itself. It needs a mark for such types, for the library only at first.
@@ -94,7 +96,7 @@ For threads, some things are refused that are fine for a task:
 ### Values of the whole program
 
 - **`const` and `static`** are shared. Many are computed when they are first used, with a plain flag. Two threads could do that at the same time, so it needs a lock for the first time. Later uses only look at the flag.
-- **`static` with an `Atomic` or a `Mutex`** can be reached from every function, so no rule about crossing can stop it. Today, `Atomic` is ordinary memory and `Mutex` a plain flag. **Both have to become real before the first thread starts.** A `static` or `const` with a channel, task, region or generator is refused until channels can cross. So is one with a function that has captured something, because it may change that each time it is called.
+- **`static` with an `Atomic` or a `Mutex`** can be reached from every function, so no rule about crossing can stop it. Today, `Atomic` is ordinary memory and `Mutex` a plain flag. **Both have to become real before the first thread starts.** A `static` or `const` with a task, a job, a region or a generator is refused. One with a channel or a `Mutex` is fine if what is inside may cross. So is one with a function that has captured something, because it may change that each time it is called.
 - **`static var`: each thread gets its own.** All of them in this repository, in the UI library and in the file explorer, say "used by one task" or "one process" as the reason for `trust`. This keeps those reasons true, and picture decoding would work in a job without a change. It does change [02](02-syntax.md), which says that there is exactly one in the program.
 - **Drawing in a job** would then go into a window that isn't there. It stops with "there is no window on this thread".
 
@@ -140,7 +142,14 @@ Each one is useful alone and ends with a test. Both compilers have to change tog
 1. **A runtime that is ready** (done; Windows keeps one thread for now). State for each thread, the shared source of pages, the lock for constants and `print`, real `Atomic` and `Mutex`. *Exit:* all tests pass, the benchmarks lose at most 2%, and a C test with 16 threads runs clean under ThreadSanitizer.
 2. **`std.thread`** on Linux (done): `run`, `take`, `join`, `cancel`, `stopped`, the rules of §4, and the window that wakes up. *Exit:* programs that must be refused are, and randomly changed programs with jobs run clean under ThreadSanitizer.
 3. **The file explorer uses it** for folders (done: 0 of 2294 frames missed while a folder with 100,000 files was read 36 times). *Exit:* `--measure` with 100,000 files still misses no frame, also while the folder is read again and again.
-4. **Channels between threads,** for progress and for results in parts. Then Windows.
+4. **Channels between threads** (done), for progress and for results in parts. *Exit:* the same random test as in step 2, and a window that wakes up for each part.
+5. **Windows.** Until then, jobs are tasks of the one thread there. They can use channels, but share its `static var`s.
+
+### How a channel crosses
+
+- **One lock for each channel**, which is only taken if there is more than one thread. Who waits is in a list of the channel, and is woken through the mailbox of its thread.
+- **A channel closes when one of its ends is gone.** Before, the other side waited forever. With threads, nobody could notice that: a program only knows that all of its tasks wait if no other thread is at work.
+- **The window:** if `try_recv` leaves a channel empty, the channel remembers the window, and the next item rings there once. If something is left, there is another frame, so a window may take only one item in each.
 
 `par for` on several cores comes after that. It needs the same threads, and its check that rounds don't disturb each other exists already.
 

@@ -231,7 +231,7 @@ impl Gen<'_> {
                 } else {
                     format!("{c}* x = (*p)->items.data; for (size_t i = (*p)->first; i < (*p)->items.len; i++) {{ {one}}} ")
                 };
-                format!("if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);")
+                format!("if (!ae_leave_channel(*p)) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);")
             }
             "Mutex" | "RwLock" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
@@ -747,18 +747,14 @@ impl Gen<'_> {
                 format!("ae_channel* c = ae_new_channel({room}); return ($R){{c, c}};")
             }
             ("Sender", "send") => format!(
-                "while (!$0->closed && ae_waiting($0) >= $0->room) \
-                 if (!ae_wait(&$0->senders, AE_NEVER, at)) {{ {gone}return ($R){{}}; }} \
-                 if ($0->closed) {{ {gone}{FAIL} }} *({item}*)ae_put_item($0, sizeof({item})) = $1; return ($R){{}};"
+                "ae_sent s = ae_send_item($0, &$1, sizeof({item}), at); if (s == AE_SENT) return ($R){{}}; \
+                 {gone}if (s == AE_CLOSED) {FAIL} return ($R){{}};"
             ),
             ("Sender", "close") => "ae_close_channel($0); return ($R){};".into(),
-            ("Receiver", _) => {
-                let wait = match name {
-                    "recv" => format!("while (!$0->closed && !ae_waiting($0)) if (!ae_wait(&$0->receivers, AE_NEVER, at)) {NONE} "),
-                    _ => String::new(),
-                };
-                format!("{wait}if (!ae_waiting($0)) {NONE} {}", some(&format!("*({item}*)ae_take_item($0, sizeof({item}))")))
-            }
+            ("Receiver", _) => format!(
+                "$R r_ = {{}}; if (ae_receive_item($0, &r_.u.v1.f0, sizeof({item}), {}, at)) r_.tag = 1; return r_;",
+                name == "recv"
+            ),
             ("SpscRing", "new") => "$R r_; r_.busy = (ae_lock){0}; r_.from = r_.len = 0; return r_;".into(),
             ("SpscRing", "push_or_drop") => {
                 let n = "(sizeof $0.a / sizeof *$0.a)";

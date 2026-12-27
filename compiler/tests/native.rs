@@ -227,23 +227,62 @@ fn a_job_cannot_have_an_image() {
     assert!(problem.contains("`i` contains a `Image`, which can't go to another thread"), "{problem}");
 }
 
-/// A job that is done wakes a window that rests, and can't draw itself.
-#[test]
-fn a_window_sees_finished_jobs() {
-    let Some(cc) = compiler() else { return };
-    let src = fs::read_to_string(format!("{HERE}/tests/programs/window_jobs.ae")).unwrap();
-    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("window-jobs-{}", std::process::id()));
+/// Runs a program with a window that nobody sees. `None`: there can't be one.
+fn in_a_window(name: &str) -> Option<(String, String)> {
+    let cc = compiler()?;
+    let src = fs::read_to_string(format!("{HERE}/tests/programs/{name}.ae")).unwrap();
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     if compile(cc, &native_code(&src).unwrap(), &to).is_err() {
-        return eprintln!("skipped: the libraries for windows aren't installed");
+        eprintln!("skipped: the libraries for windows aren't installed");
+        return None;
     }
     let got = Command::new("timeout").arg("20").arg(&to).env("SDL_VIDEODRIVER", "offscreen").output().unwrap();
     let _ = fs::remove_file(&to);
-    let (out, err) = (String::from_utf8_lossy(&got.stdout), String::from_utf8_lossy(&got.stderr));
+    let (out, err) = (String::from_utf8_lossy(&got.stdout).into_owned(), String::from_utf8_lossy(&got.stderr).into_owned());
     if out.starts_with("no graphics") {
-        return eprintln!("skipped: {out}");
+        eprintln!("skipped: {out}");
+        return None;
     }
+    Some((out, err))
+}
+
+/// A job that is done wakes a window that rests, and can't draw itself.
+#[test]
+fn a_window_sees_finished_jobs() {
+    let Some((out, err)) = in_a_window("window_jobs") else { return };
     assert_eq!(out, "result 7, few frames: true\n", "{err}");
     assert!(err.contains("stopped: there is no window on this thread"), "{err}");
+}
+
+/// So does something that comes through a channel, while the job goes on.
+#[test]
+fn a_window_sees_what_comes_through_a_channel() {
+    let Some((out, err)) = in_a_window("window_channel") else { return };
+    assert_eq!(out, "sum 258, few frames: true\n", "{err}");
+}
+
+/// Where there is only one thread, as on Windows for now, jobs are tasks. They
+/// have to print the same.
+#[test]
+#[cfg(target_os = "linux")]
+fn jobs_on_one_thread() {
+    let Some(cc) = compiler() else { return };
+    let limited_run = |cc: &str, code: &aetherc::native::Compiled, to: &Path| {
+        compile(cc, code, to).unwrap();
+        let got = limited(10, to, "", Path::new("."));
+        (String::from_utf8_lossy(&got.stdout).into_owned(), got.status.code())
+    };
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("one-thread-{}", std::process::id()));
+    for (name, src) in cases("jobs") {
+        if name.ends_with("on Linux") {
+            continue;
+        }
+        let mut code = native_code(&src).unwrap();
+        let usual = limited_run(cc, &code, &to);
+        code.code.insert_str(0, "#define AE_ONE_THREAD\n");
+        assert_eq!(limited_run(cc, &code, &to), usual, "{name}");
+    }
+    let _ = fs::remove_file(&to);
 }
 
 /// Changes programs with jobs at random. Those that are still accepted must

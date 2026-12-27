@@ -2,9 +2,11 @@
 
 ## Not released yet
 
-- `thread.run { ... }` does work on another thread, so that a window stays smooth meanwhile. The compiler refuses what several threads could change at the same time. Linux only for now: on Windows, the work is done at once on the same thread.
+- `thread.run { ... }` does work on another thread, so that a window stays smooth meanwhile. The compiler refuses what several threads could change at the same time. Linux only for now: on Windows, jobs share the thread of the program.
+- Channels work between threads, so a job can report progress and send results in parts. A window draws a frame when something has come.
+- **Can break programs:** a channel closes when one of its ends is gone. Then `send` fails and `recv` gives `None`, where they waited forever before.
 - The file explorer reads folders on another thread instead of in another process, and `--measure` also scrolls while a folder is read again and again.
-- **Can break programs:** each thread has its own `static var`s. A `const` or `static` can't hold a channel, a task, a region or a generator any more, nor a function that has captured variables.
+- **Can break programs:** each thread has its own `static var`s. A `const` or `static` can't hold a task, a region or a generator any more, nor a function that has captured variables.
 - `ui.glass` draws a pane of glass: what is behind it shines through, blurred, and its rim bends the light like a lens. The sidebar of the file explorer is made of it.
 
 ## 0.1.0 (2026-12-26)

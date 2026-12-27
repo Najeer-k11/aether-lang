@@ -125,6 +125,7 @@ scope {
 - Bounded MPMC channels are the default, because unbounded queues hide overload (`Channel.unbounded` exists, and a lint flags it).
 - `select { m = rx.recv() -> ..., _ = timer.tick() -> ... }` waits for the first ready operation and cancels the others. It is a language form because its arms bind names and run inside the current task frame.
 - `send` takes its message by `move`, so ownership transfers. Values of region provenance can't be sent; wrap the region in `Isolated` first.
+- A channel closes when one of its ends is gone, so nobody waits for a side that isn't there. [Its ends can be on two threads](12-background-threads.md#how-a-channel-crosses).
 
 ## 4. Runtimes
 

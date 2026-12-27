@@ -214,17 +214,12 @@ Gen has {
             ("Channel", _) ->
                 "ae_channel* c = ae_new_channel({if name == "bounded" { "$0" } else { "SIZE_MAX" }}); return ($R){{c, c}};"
             ("Sender", "send") -> flat("""
-                while (!$0->closed && ae_waiting($0) >= $0->room)
-                if (!ae_wait(&$0->senders, AE_NEVER, at)) {{ {gone}return ($R){{}}; }}
-                if ($0->closed) {{ {gone}{Failure} }} *({item}*)ae_put_item($0, sizeof({item})) = $1; return ($R){{}};
+                ae_sent s = ae_send_item($0, &$1, sizeof({item}), at); if (s == AE_SENT) return ($R){{}};
+                {gone}if (s == AE_CLOSED) {Failure} return ($R){{}};
                 """)
             ("Sender", "close") -> say("ae_close_channel($0); return ($R){{}};")
-            ("Receiver", _) -> {
-                let wait: String = if name != "recv" { String.new() } else {
-                    "while (!$0->closed && !ae_waiting($0)) if (!ae_wait(&$0->receivers, AE_NEVER, at)) {Nothing} "
-                }
-                "{wait}if (!ae_waiting($0)) {Nothing} {there(say("*({item}*)ae_take_item($0, sizeof({item}))"))}"
-            }
+            ("Receiver", _) ->
+                "$R r_ = {{}}; if (ae_receive_item($0, &r_.u.v1.f0, sizeof({item}), {name == "recv"}, at)) r_.tag = 1; return r_;"
             ("SpscRing", "new") -> say("$R r_; r_.busy = (ae_lock){{0}}; r_.from = r_.len = 0; return r_;")
             ("SpscRing", "push_or_drop") -> {
                 let n = "(sizeof $0.a / sizeof *$0.a)"
