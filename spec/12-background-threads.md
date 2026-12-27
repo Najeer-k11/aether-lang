@@ -1,6 +1,6 @@
 # 12: Background Threads
 
-**Status: decided on 2026-12-27, being built.** Steps 1 and 2 of [§7](#7-steps) are done, on Linux. On Windows, a job is done at once on the same thread until step 4.
+**Status: decided on 2026-12-27, being built.** Steps 1 to 3 of [§7](#7-steps) are done, on Linux. On Windows, a job is done at once on the same thread until step 4.
 
 ## 1. The problem
 
@@ -139,7 +139,7 @@ Each one is useful alone and ends with a test. Both compilers have to change tog
 
 1. **A runtime that is ready** (done; Windows keeps one thread for now). State for each thread, the shared source of pages, the lock for constants and `print`, real `Atomic` and `Mutex`. *Exit:* all tests pass, the benchmarks lose at most 2%, and a C test with 16 threads runs clean under ThreadSanitizer.
 2. **`std.thread`** on Linux (done): `run`, `take`, `join`, `cancel`, `stopped`, the rules of §4, and the window that wakes up. *Exit:* programs that must be refused are, and randomly changed programs with jobs run clean under ThreadSanitizer.
-3. **The file explorer uses it** for folders. *Exit:* `--measure` with 100,000 files still misses no frame, also while the folder is read again and again.
+3. **The file explorer uses it** for folders (done: 0 of 2294 frames missed while a folder with 100,000 files was read 36 times). *Exit:* `--measure` with 100,000 files still misses no frame, also while the folder is read again and again.
 4. **Channels between threads,** for progress and for results in parts. Then Windows.
 
 `par for` on several cores comes after that. It needs the same threads, and its check that rounds don't disturb each other exists already.

@@ -1,12 +1,12 @@
 // The window: where one is, and everything that can be done there.
 import core.mem
-import std.{env, ui}
+import std.{env, thread, ui}
 import std.ui.{Rect, Point, Color, Font, KeyPress}
 import files.{art, disk, folder, helper, motion, thumbs, viewer, words}
 import files.art.Sign
-import files.disk.{Listing, Order, Watch}
+import files.disk.{Contents, Listing, Order, Refused, Watch}
 import files.folder.{Folder, Nobody}
-import files.helper.{Helper, Program}
+import files.helper.Program
 import files.meter.Meter
 import files.motion.{Spring, Lights}
 import files.thumbs.Thumbs
@@ -17,10 +17,7 @@ type Why = Fresh | Before | After | Again
 Why can Eq, Copy, Debug
 
 // `at` and `name` are what to show there: how far to scroll, and what to select.
-type Ask { path: String, why: Why, at: f64, name: String, tried: bool = false } can Copy
-
-// A folder that a helper has read, on its way to the window
-type Arriving { ask: Ask, bytes: Vec[u8], size: usize, count: usize, watched: i32 }
+type Ask { path: String, why: Why, at: f64, name: String } can Copy
 
 type Visit { path: String, at: f64, name: String } can Copy
 
@@ -39,9 +36,10 @@ type Place { name: String, path: String, sign: Sign }
 export type App {
     export now: Folder, export ready: bool
     old: Folder, leaving: bool, turn: Spring, side: f32 // the folder that is leaving, and to which side
-    reader: Helper?, wish: Ask?, asked: Ask?, asked_at: f64, arriving: Arriving?
+    // What is wanted, and what is being read for that
+    wish: Ask?, reader: thread.Job[Contents ! Refused]?, asked: Ask?, asked_at: f64
     past: Vec[Visit], future: Vec[Visit]
-    watch: Watch, stale: bool, read_at: f64
+    watch: Watch?, ended: Vec[thread.Job[()]], stale: bool, read_at: f64, export reads: usize
     order: Order, backwards: bool, hidden: bool
     export grid: bool
     export viewer: Viewer?
@@ -75,12 +73,10 @@ App has {
         places.push(Place(String.from("Computer"), String.from("/"), Drive))
         let trash: String = "{home}/.local/share/Trash/files"
         if disk.is_folder(trash) { places.push(Place(String.from("Trash"), copy trash, Bin)) }
-        let watch = Watch.new()
-        let reader = helper.start(watch: watch.file)
         var app = App(
             Folder.new(start, nothing()), false, Folder.new("", nothing()), false, Spring.new(1.0), 1.0,
-            move reader, None, None, 0.0, None, Vec[Visit].new(), Vec[Visit].new(),
-            move watch, false, 0.0, ByName, false, false, false, None, Thumbs.new(), Lights.new(),
+            None, None, None, 0.0, Vec[Visit].new(), Vec[Visit].new(),
+            None, Vec[thread.Job[()]].new(), false, 0.0, 0, ByName, false, false, false, None, Thumbs.new(), Lights.new(),
             move places, Spring.new(-1.0), Spring.new(0.0), None, None, String.new(), false, Spring.new(0.0),
             (Vec[String].new(), false), Vec[Running].new(), String.new(), -10.0, Spring.new(0.0),
             0.0, false, -10.0, Nobody, 0, Rect(0, 0, 0, 0), String.new(), Meter.new()
@@ -113,99 +109,89 @@ App has {
     }
     export go_back(edit self) { if self.past.last() is Some(v) { self.wish = Some(Ask(copy v.path, Before, v.at, copy v.name)) } }
     export go_ahead(edit self) { if self.future.last() is Some(v) { self.wish = Some(Ask(copy v.path, After, v.at, copy v.name)) } }
+    // Reads the folder again, if nothing is being read now.
+    export read_again(edit self) { if self.reader is None { self.refresh() } }
     refresh(edit self) { if self.wish is None { self.wish = Some(Ask(copy self.now.path, Again, 0.0, String.new())) } }
 
     // Everything between asking for a folder and showing it
     read_folders(edit self) {
         let now = ui.seconds()
-        if self.watch.has_changed() { self.stale = true }
-        ui.watch(self.watch.file)
+        if self.watch is Some(w) {
+            if w.has_changed() { self.stale = true }
+            ui.watch(w.file)
+        }
+        var i = self.ended.len
+        while i > 0 {
+            i -= 1
+            if self.ended[i].take() is Some(_) { self.ended.remove(i) }
+        }
         // Many changes at once are shown together.
-        if self.stale and self.wish is None and self.asked is None and self.arriving is None {
+        if self.stale and self.wish is None and self.reader is None {
             if now - self.read_at > 0.25 { self.stale = false; self.refresh() } else { ui.redraw_after(0.26 - (now - self.read_at)) }
         }
 
-        var answer: helper.Answer? = None
-        if self.reader is Some(edit r) and self.asked is Some(_) {
-            answer = r.answer()
-            if answer is None { ui.watch(r.from) }
-        }
-        if answer is Some(a) {
-            let asked = self.asked.take()
-            if move asked is Some(ask) {
-                if a.problem < 0 {
-                    // The helper is gone. Another one tries it once more.
-                    self.reader = helper.start(watch: self.watch.file)
-                    if ask.tried { self.say("{disk.parts(ask.path).1} can't be read") } else if self.wish is None {
-                        var next = copy ask
-                        next.tried = true
-                        self.wish = Some(move next)
-                    }
-                } else if a.problem > 0 {
-                    // A folder that is gone: the next one above it
-                    if ask.why == Again and a.problem == 2 { self.go_up() } else { self.say("{disk.parts(ask.path).1}: {disk.words_of(a.problem)}") }
-                } else if self.wish is None or ask.why != Again { self.arriving = Some(Arriving(move ask, Vec[u8].with_capacity(a.size), a.size, a.numbers[0], i32(a.numbers[1]) - 1)) }
-            }
-        }
+        self.arrive()
 
-        // A huge folder needs several frames only to be copied.
-        var there = false
-        if self.arriving is Some(edit a) and self.reader is Some(r) {
-            let more = (a.size - a.bytes.len).min(400_000)
-            let from = a.bytes.len
-            if more > 0 { r.take(edit a.bytes, from, more) }
-            there = a.bytes.len >= a.size
-            ui.animate()
-        }
-        if there and self.arriving.take() is Some(a) { self.arrive(move a) }
-
-        if self.wish is Some(_) and self.arriving is None {
-            if self.asked is Some(_) {
+        if self.wish is Some(_) {
+            if self.reader is Some(_) {
                 // A slow disk: somebody who wants something else doesn't wait.
-                if now - self.asked_at < 0.4 { ui.redraw_after(0.4) } else {
-                    self.asked = None
-                    self.reader = helper.start(watch: self.watch.file)
-                }
+                if now - self.asked_at < 0.4 { ui.redraw_after(0.4) } else { self.reader = None }
             }
-            if self.asked is None {
-                let wish = self.wish.take()
-                if move wish is Some(w) and self.reader is Some(edit r) {
-                    r.read_folder(w.path, self.order, self.backwards, self.hidden, if w.why == Again { None } else { Some(self.watch.number) })
-                    ui.watch(r.from)
-                    self.asked = Some(move w)
-                    self.asked_at = now
-                }
+            if self.reader is None and self.wish.take() is Some(w) {
+                let (path, order, backwards, hidden, watched) = (copy w.path, self.order, self.backwards, self.hidden, w.why != Again)
+                self.reader = Some(thread.run(alone: true) { disk.read(path, order, backwards, hidden, watched) })
+                self.asked = Some(move w)
+                self.asked_at = now
             }
         }
     }
 
-    arrive(edit self, move a: Arriving) {
+    // Takes over a folder, if it is there by now.
+    arrive(edit self) {
+        let Some(edit job) = self.reader else { return }
+        let Some(result) = job.take() else { return }
+        self.reader = None
+        let Some(ask) = self.asked.take() else { return }
+        let found = result catch {
+            Refused(number) -> {
+                // A folder that is gone: the next one above it
+                if ask.why == Again and number == 2 { self.go_up() } else { self.say("{disk.parts(ask.path).1}: {disk.words_of(number)}") }
+                return
+            }
+        }
+        // It will be read again anyway, or something else is wanted by now.
+        if self.wish is Some(_) and ask.why == Again { return }
+        self.show(move ask, move found)
+    }
+
+    show(edit self, move ask: Ask, move found: Contents) {
         self.read_at = ui.seconds()
-        let list = Listing.new(move a.bytes, a.count)
-        if a.ask.why == Again {
-            if a.ask.path == self.now.path {
+        self.reads += 1
+        if ask.why == Again {
+            if ask.path == self.now.path {
                 // The numbers of the files change, so nobody may hold one.
                 if self.viewer is None {
-                    self.now.replace(move list, self.area, self.grid)
-                    if not a.ask.name.is_empty() { self.now.choose_name(a.ask.name, self.area, self.grid) }
+                    self.now.replace(move found.list, self.area, self.grid)
+                    if not ask.name.is_empty() { self.now.choose_name(ask.name, self.area, self.grid) }
                 } else { self.stale = true }
             }
             return
         }
-        self.watch.number = a.watched
+        if self.watch.take() is Some(old) { self.ended.push(thread.run { let last = move old }) }
+        self.watch = move found.watch
         let was = self.visit()
         let first = not self.ready
-        when a.ask.why {
-            Fresh -> { if not first and a.ask.path != self.now.path { self.past.push(move was); self.future.clear() } }
+        when ask.why {
+            Fresh -> { if not first and ask.path != self.now.path { self.past.push(move was); self.future.clear() } }
             Before -> { self.past.pop(); self.future.push(move was) }
             After -> { self.future.pop(); self.past.push(move was) }
             Again -> {}
         }
         // Inwards from the right, outwards from the left
-        self.side = if a.ask.why == Before or self.now.path.starts_with(a.ask.path.as_str()) { -1.0 } else { 1.0 }
-        var new = Folder.new(a.ask.path, move list)
-        if a.ask.at > 0.0 { new.scroll = ui.Scroll.new(a.ask.at.min((new.height(self.area, self.grid) - f64(self.area.h)).max(0.0))) }
-        if not a.ask.name.is_empty() { new.choose_name(a.ask.name, self.area, self.grid) }
+        self.side = if ask.why == Before or self.now.path.starts_with(ask.path.as_str()) { -1.0 } else { 1.0 }
+        var new = Folder.new(ask.path, move found.list)
+        if ask.at > 0.0 { new.scroll = ui.Scroll.new(ask.at.min((new.height(self.area, self.grid) - f64(self.area.h)).max(0.0))) }
+        if not ask.name.is_empty() { new.choose_name(ask.name, self.area, self.grid) }
         mem.swap(edit self.now, edit new)
         self.old = move new
         self.leaving = not first
@@ -937,4 +923,4 @@ named(c: Command): (str, str) = when c {
     Refresh -> ("Read again", "F5")
 }
 
-nothing(): Listing = Listing.new(Vec[u8].new(), 0)
+nothing(): Listing = Listing.empty()

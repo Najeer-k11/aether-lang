@@ -2471,7 +2471,10 @@ impl<'a, 'p> Builder<'a, 'p> {
         if own == 1
             && let TyKind::Adt(_, targs) = self.cx.i.kind(params.first().map_or(Ty::ERROR, |p| p.declared))
         {
+            // The result of a job is always a value of its own.
+            let job = params.first().is_some_and(|p| self.cx.i.is_std(p.declared, "Job").is_some());
             let inherits = of_view
+                && !job
                 && sig.self_convention != Some(Convention::Read)
                 && targs.iter().any(|t| matches!(self.cx.i.kind(*t), TyKind::Param(p) if mentions(self, ret, p)));
             s.view |= inherits;

@@ -1,0 +1,33 @@
+// Reads folders on other threads, as the file explorer does; see tests/files.rs
+import std.{env, thread, time}
+import files.disk
+
+show(found: disk.Contents) {
+    for i in 0..<found.list.count { print("{found.list.name(i)} {found.list.is_folder(i)}") }
+}
+
+main() {
+    let folder = String.from(env.args().nth(1) else ".")
+    let missing: String = "{folder}/missing"
+    let gone = thread.run { disk.read(missing, ByName, false, false, true) }
+    gone.join() catch { Refused(n) -> { print("{n}: {disk.words_of(n)}"); disk.read(folder, ByName, false, false, false) else return } }
+
+    let here = copy folder
+    let job = thread.run(alone: true) { disk.read(here, ByName, false, false, true) }
+    let found = job.join() catch { Refused(n) -> { print("refused {n}"); return } }
+    show(found)
+    if found.watch is Some(w) {
+        print("changed: {w.has_changed()}")
+        disk.make_folder(disk.join(folder, "file 3"))
+        print("changed: {w.has_changed()}")
+        print("changed: {w.has_changed()}")
+    }
+
+    // Many are left behind, and the last one still gives everything.
+    var last: thread.Job[disk.Contents ! disk.Refused]? = None
+    for _ in 0..<200 {
+        let here = copy folder
+        last = Some(thread.run(alone: true) { disk.read(here, ByName, true, false, true) })
+    }
+    if move last is Some(job) { show(job.join() else return) }
+}

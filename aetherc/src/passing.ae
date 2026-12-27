@@ -326,7 +326,9 @@ Builder has {
         // on an optional view: whatever comes out of the value.
         if has_self and self.p.kind(receiver) is Adt(_, targs) {
             var inherits = false
-            if of_view and info.self_convention != Some(Read) {
+            // The result of a job is always a value of its own.
+            let job = self.p.is_known(receiver, JobType).is_some()
+            if of_view and not job and info.self_convention != Some(Read) {
                 for t in self.p.types_in(targs) { if self.p.kind(t) is Param(p) and self.mentions(ret, p) { inherits = true } }
             }
             if inherits { is_view = true }

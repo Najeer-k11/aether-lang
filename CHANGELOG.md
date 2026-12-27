@@ -3,6 +3,7 @@
 ## Not released yet
 
 - `thread.run { ... }` does work on another thread, so that a window stays smooth meanwhile. The compiler refuses what several threads could change at the same time. Linux only for now: on Windows, the work is done at once on the same thread.
+- The file explorer reads folders on another thread instead of in another process, and `--measure` also scrolls while a folder is read again and again.
 - **Can break programs:** each thread has its own `static var`s. A `const` or `static` can't hold a channel, a task, a region or a generator any more, nor a function that has captured variables.
 - `ui.glass` draws a pane of glass: what is behind it shines through, blurred, and its rim bends the light like a lens. The sidebar of the file explorer is made of it.
 

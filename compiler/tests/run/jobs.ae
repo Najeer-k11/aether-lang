@@ -58,6 +58,34 @@ main() {
     print("{found:?} {job.take():?}")
 }
 //> Some("late") None
+//// a job in a field gives its result away
+import std.{thread, time}
+type Bad = | Bad(i32) can Debug
+type Box { items: Vec[i32] }
+type App { job: thread.Job[Box ! Bad]?, last: Box }
+make(n: i32): Box ! Bad { if n == 0 { fail Bad(7) }
+    Box(Vec[i32].from([n, n])) }
+App has {
+    step(edit self): bool {
+        let Some(edit job) = self.job else { return false }
+        let Some(result) = job.take() else { return true }
+        self.job = None
+        let found = result catch { Bad(n) -> { print("bad {n}"); return false } }
+        self.last = move found
+        false
+    }
+}
+main() {
+    var app = App(None, Box(Vec[i32].new()))
+    for n in [3, 0] {
+        app.job = Some(thread.run { make(n) })
+        while app.step() { time.sleep(1.ms) }
+        print("{app.last.items:?}")
+    }
+}
+//> [3, 3]
+//> bad 7
+//> [3, 3]
 //// jobs in jobs, and tasks in jobs
 import std.{thread, time}
 main() {

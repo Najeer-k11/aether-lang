@@ -36,6 +36,51 @@ fn app_compiles() {
     assert!(code.is_some(), "{}", messages.join("\n"));
 }
 
+/// Folders are read on other threads. If gcc has the tool that looks for races,
+/// there must be none.
+#[test]
+#[cfg(target_os = "linux")]
+fn folders() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut modules = modules();
+    modules.retain(|(name, _)| name == "files.disk");
+    modules.push(("files.main".into(), fs::read_to_string(format!("{HERE}/tests/programs/folders.ae")).unwrap()));
+    let sources = with_library(&modules);
+    let files: Vec<String> = sources.iter().map(|(module, _)| module.clone()).collect();
+    let (analysis, code) = aetherc::native(&sources, &files);
+    let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();
+    let code = code.unwrap_or_else(|| panic!("{}", messages.join("\n")));
+    let place = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("folders-{}", std::process::id()));
+    let mut built = 0;
+    for (name, more) in [("plain", &["-O2"][..]), ("watched", &["-O1", "-g", "-fsanitize=thread"])] {
+        let folder = place.join(name);
+        fs::create_dir_all(folder.join("inside")).unwrap();
+        for file in ["file 10", "file 2", ".hidden"] {
+            fs::write(folder.join(file), "x").unwrap();
+        }
+        let program = place.join(format!("{name}-program"));
+        let mut command = Command::new("gcc");
+        command.args(aetherc::native::FLAGS).args(more).arg("-o").arg(&program).args(["-x", "c", "-", "-lm"]);
+        let Ok(mut child) = command.stdin(Stdio::piped()).stderr(Stdio::null()).spawn() else { continue };
+        child.stdin.take().unwrap().write_all(code.code.as_bytes()).unwrap();
+        if !child.wait().unwrap().success() {
+            continue;
+        }
+        built += 1;
+        let got = Command::new(&program).arg(&folder).output().unwrap();
+        let errors = String::from_utf8_lossy(&got.stderr);
+        assert!(got.status.success() && errors.is_empty(), "{}\n{errors}", got.status);
+        let wanted = "2: No such file or directory\ninside true\nfile 2 false\nfile 10 false\n\
+            changed: false\nchanged: true\nchanged: false\ninside true\nfile 3 true\nfile 10 false\nfile 2 false\n";
+        assert_eq!(String::from_utf8_lossy(&got.stdout), wanted);
+    }
+    fs::remove_dir_all(&place).unwrap();
+    if built == 0 {
+        eprintln!("skipped: there is no gcc");
+    }
+}
+
 #[test]
 fn names() {
     let mut modules = modules();

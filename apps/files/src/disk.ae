@@ -1,6 +1,7 @@
 // What the system knows about files, and what it can do with them. Reading a
-// folder happens in a second process, because a disk may take its time.
+// folder happens on another thread, because a disk may take its time.
 import core.ptr
+import std.thread
 
 @repr(C)
 type Facts {
@@ -22,14 +23,14 @@ extern "c" {
     local_time(edit seconds: i64, edit parts: [i32]): *u8 = "localtime_r"
     start_watching(how: i32): i32 = "inotify_init1"
     watch_name(file: i32, name: str, what: u32): i32 = "inotify_add_watch"
-    stop_watching(file: i32, number: i32): i32 = "inotify_rm_watch"
+    close_file(file: i32): i32 = "close"
     read_bytes(file: i32, edit to: [u8], size: usize): i64 = "read"
     set_variable(name: str, value: str, again: i32): i32 = "setenv"
 }
 
 const Here: i32 = -100
 
-problem(): i32 { trust "every task has its own number there" { problem_place().read() } }
+problem(): i32 { trust "every thread has its own number there" { problem_place().read() } }
 
 // What went wrong, in words
 export words_of(number: i32): String { trust "the text is copied at once" { ptr.text(problem_text(number)) } }
@@ -126,9 +127,9 @@ export rename(from: str, to: str): i32 {
 
 // ---- A list of what is in a folder
 //
-// It is one block of bytes, so that one process can hand it to another: 32
-// bytes for each entry, and then all names. Nothing is done for an entry until
-// somebody looks at it, so a folder with 100,000 files opens as fast as one
+// It is one block of bytes: 32 for each entry, and then all names. So the
+// window can take it over and free it at once, and nothing is done for an entry
+// until somebody looks at it. A folder with 100,000 files opens as fast as one
 // with ten.
 
 export type Order = ByName | BySize | ByTime
@@ -140,13 +141,26 @@ type Entry { name: String, low: String, folder: bool, size: i64, time: i64 }
 
 put(edit to: Vec[u8], number: u64, bytes: u32) { for i in 0..<bytes { to.push(u8((number >> (i * 8)) & 255)) } }
 
-// Reads a folder. The second value says what went wrong, or is 0.
-export read_folder(path: str, order: Order, backwards: bool, hidden: bool): (Vec[u8], usize, i32) {
+// The number of what went wrong
+export type Refused = | Refused(i32) can Debug
+
+// What is in a folder, and what sees its changes if that was asked for
+export type Contents { export list: Listing, export watch: Watch? }
+
+// Reads a folder. This can take long, so it is for another thread.
+export read(path: str, order: Order, backwards: bool, hidden: bool, watched: bool): Contents ! Refused {
+    // First this, so that no change is missed while it is read
+    let watch = if watched { Some(Watch.new(path)) } else { None }
+    Contents(try read_folder(path, order, backwards, hidden), move watch)
+}
+
+export read_folder(path: str, order: Order, backwards: bool, hidden: bool): Listing ! Refused {
     var found = Vec[Entry].new()
     trust "every entry is only used until the next one" {
         let d = open_folder(path)
-        if d.is_null() { return (Vec[u8].new(), 0, problem()) }
-        while true {
+        if d.is_null() { fail Refused(problem()) }
+        // Nobody waits any more if the job should stop.
+        while not thread.stopped() {
             let e = next_entry(d)
             if e.is_null() { break }
             let name = ptr.text(e.offset(19))
@@ -180,13 +194,13 @@ export read_folder(path: str, order: Order, backwards: bool, hidden: bool): (Vec
         bytes.extend_from(e.name.bytes())
         bytes.extend_from(e.low.bytes())
     }
-    (move bytes, found.len, 0)
+    Listing(move bytes, found.len)
 }
 
 export type Listing { bytes: Vec[u8], export count: usize }
 
 Listing has {
-    export new(move bytes: Vec[u8], count: usize): Listing = Listing(move bytes, count)
+    export empty(): Listing = Listing(Vec[u8].new(), 0)
 
     number(self, at: usize, bytes: usize): u64 {
         var sum: u64 = 0
@@ -234,20 +248,25 @@ export time_text(time: i64): String {
 
 // ---- Seeing changes that others make
 //
-// The window has the file that says what has changed. But a helper tells the
-// system which folder to watch: for that, Linux goes through all files that it
-// knows in there, and with 100,000 of them this takes longer than a frame.
+// To watch a folder, Linux goes through all files that it knows in there, and
+// with 100,000 of them this takes longer than a frame. To stop can take long
+// too. So both are for another thread.
 
-export type Watch { export file: i32, export number: i32 }
+export type Watch { export file: i32 }
 
 // New, gone, renamed and written files, and when the folder itself is gone
 const Changes: u32 = 0x3C8 | 0x400
 
-export watch(file: i32, folder: str): i32 { trust "the result is checked" { watch_name(file, folder, Changes) } }
-export forget(file: i32, number: i32) { trust "a wrong number does nothing" { stop_watching(file, number) } }
+Watch can Drop { drop(move self) { trust "nothing else uses it" { if self.file >= 0 { close_file(self.file) } } } }
 
 Watch has {
-    export new(): Watch = Watch(trust "the result is checked later" { start_watching(0x80800) }, -1)
+    new(folder: str): Watch {
+        trust "the results are checked" {
+            let file = start_watching(0x80800)
+            if file >= 0 { watch_name(file, folder, Changes) }
+            Watch(file)
+        }
+    }
 
     // Whether something in the folder has changed since the last call
     export has_changed(self): bool {
@@ -261,9 +280,8 @@ Watch has {
             let number = (at: usize) => u32(buffer[at]) | u32(buffer[at + 1]) << 8 | u32(buffer[at + 2]) << 16 | u32(buffer[at + 3]) << 24
             var at = 0usize
             while at + 16 <= usize(n) {
-                if i64(number(at)) == i64(self.number) and number(at + 4) & Changes != 0 { changed = true }
-                // Too much happened at once to say what.
-                if number(at + 4) & 0x4000 != 0 { changed = true }
+                // 0x4000: too much happened at once to say what.
+                if number(at + 4) & (Changes | 0x4000) != 0 { changed = true }
                 at += 16 + usize(number(at + 12))
             }
         }
