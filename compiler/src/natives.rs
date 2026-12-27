@@ -1508,6 +1508,35 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
             if !t.done.get() { t.cancelled.set(true); }
             Ok(Value::Unit)
         },
+        // There is only one thread here, so a job is a task.
+        ("std.thread", "run") => |m, _, a| {
+            let job = m.spawn(&a[1], None)?;
+            if let Value::Object(o) = &job && let Object::Task(t) = &**o { t.job.set(true); t.thread.set(t.id); }
+            Ok(job)
+        },
+        // A task that is cancelled stops by itself.
+        ("std.thread", "stopped") => |_, _, _| Ok(Value::Bool(false)),
+        ("Job", "take") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            let v = t.value.borrow_mut().take();
+            Ok(Value::option(v))
+        },
+        ("Job", "join") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            if !t.done.get() { return Err(Stop::Block(Wait::Tasks(vec![t.clone()]), a)); }
+            match t.value.borrow_mut().take() {
+                Some(v) => Ok(v),
+                None => trap("this job was cancelled or its result was taken, so there is nothing to join"),
+            }
+        },
+        ("Job", "cancel") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            if !t.done.get() { t.cancelled.set(true); }
+            Ok(Value::Unit)
+        },
         ("std.task", "join_all") => |m, _, a| {
             let mut tasks = Vec::new();
             for v in m.elements(&a[0])? {

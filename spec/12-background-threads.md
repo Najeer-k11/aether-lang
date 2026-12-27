@@ -1,6 +1,6 @@
 # 12: Background Threads
 
-**Status: decided on 2026-12-27, being built.** Step 1 of [§7](#7-steps) is done, on Linux. There is no way to start a thread from AETHER yet.
+**Status: decided on 2026-12-27, being built.** Steps 1 and 2 of [§7](#7-steps) are done, on Linux. On Windows, a job is done at once on the same thread until step 4.
 
 ## 1. The problem
 
@@ -40,7 +40,7 @@ App has {
 There is no new keyword and no callback. The window draws a new frame by itself when a job has finished, so the app needs neither `ui.watch` nor `ui.animate`. The compiler of today accepts this code, with a stand-in for `std.thread`.
 
 ```text
-run[T](alone: bool = false, work: escaping () -> T): Job[T]
+run[T](alone: bool = false, move work: escaping () -> T): Job[T]
 stopped(): bool                    // inside of a job: whether nobody wants its result any more
 
 type Job[T]
@@ -84,6 +84,7 @@ For threads, some things are refused that are fine for a task:
 | Type | Task | Job | Why |
 |---|---|---|---|
 | Numbers, `String`, `Vec`, `Map`, own types made of these | yes | yes | they have one owner |
+| Type parameters, `any` types | yes | **no** | nobody knows what is inside |
 | Function values | yes | **no** | the count of their owners isn't safe, and their type doesn't say what is inside |
 | `Task`, `Job`, `Sender`, `Receiver` | yes | **no**, channels later (§7) | they belong to the scheduler of a thread |
 | `ui.Image` | yes | **no** | the list of pictures belongs to the window's thread. A job returns pixels, and the window makes the image. |
@@ -93,7 +94,7 @@ For threads, some things are refused that are fine for a task:
 ### Values of the whole program
 
 - **`const` and `static`** are shared. Many are computed when they are first used, with a plain flag. Two threads could do that at the same time, so it needs a lock for the first time. Later uses only look at the flag.
-- **`static` with an `Atomic` or a `Mutex`** can be reached from every function, so no rule about crossing can stop it. Today, `Atomic` is ordinary memory and `Mutex` a plain flag. **Both have to become real before the first thread starts.** A `static` with a channel is accepted today, and has to be refused until channels can cross.
+- **`static` with an `Atomic` or a `Mutex`** can be reached from every function, so no rule about crossing can stop it. Today, `Atomic` is ordinary memory and `Mutex` a plain flag. **Both have to become real before the first thread starts.** A `static` or `const` with a channel, task, region or generator is refused until channels can cross. So is one with a function that has captured something, because it may change that each time it is called.
 - **`static var`: each thread gets its own.** All of them in this repository, in the UI library and in the file explorer, say "used by one task" or "one process" as the reason for `trust`. This keeps those reasons true, and picture decoding would work in a job without a change. It does change [02](02-syntax.md), which says that there is exactly one in the program.
 - **Drawing in a job** would then go into a window that isn't there. It stops with "there is no window on this thread".
 
@@ -122,7 +123,9 @@ For threads, some things are refused that are fine for a task:
 
 That is 0 to 2%. The finished runtime was measured with the compiler and seven benchmarks, each with both C compilers, by the median. Fourteen of the 16 changed by between -6% and +1%. Two miss the limit of 2%: `trees` with gcc (+4.8%), which does little else than take and free blocks, and the compiler with clang (+3.5%). On Windows, some versions of gcc reach thread-local data through a function call, which would be slower. That has to be measured before Windows gets it.
 
-**The interpreter** runs a job as a task on its one thread. The results are the same, but it doesn't get faster.
+**The interpreter** runs a job as a task on its one thread, with `static var`s of its own. The results are the same, but it doesn't get faster.
+
+**Tasks that a job starts** outside of a `scope` end with the job, because its thread goes on to the next one.
 
 ## 6. What the apps gain
 
@@ -135,7 +138,7 @@ That is 0 to 2%. The finished runtime was measured with the compiler and seven b
 Each one is useful alone and ends with a test. Both compilers have to change together, because they must write the same C code.
 
 1. **A runtime that is ready** (done; Windows keeps one thread for now). State for each thread, the shared source of pages, the lock for constants and `print`, real `Atomic` and `Mutex`. *Exit:* all tests pass, the benchmarks lose at most 2%, and a C test with 16 threads runs clean under ThreadSanitizer.
-2. **`std.thread`** on Linux: `run`, `take`, `join`, `cancel`, `stopped`, the rules of §4, and the window that wakes up. *Exit:* programs that must be refused are, and randomly changed programs with jobs run clean under ThreadSanitizer.
+2. **`std.thread`** on Linux (done): `run`, `take`, `join`, `cancel`, `stopped`, the rules of §4, and the window that wakes up. *Exit:* programs that must be refused are, and randomly changed programs with jobs run clean under ThreadSanitizer.
 3. **The file explorer uses it** for folders. *Exit:* `--measure` with 100,000 files still misses no frame, also while the folder is read again and again.
 4. **Channels between threads,** for progress and for results in parts. Then Windows.
 

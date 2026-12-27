@@ -155,7 +155,7 @@ fn reachable(body: &Body) -> Vec<bool> {
 /// Library functions that wait, and so can be stopped
 fn library_waits(owner: &str, name: &str) -> bool {
     match owner {
-        "Task" => name == "join",
+        "Task" | "Job" => name == "join",
         "Sender" => name == "send",
         "Receiver" => name == "recv",
         "Mutex" => name == "with",
@@ -223,7 +223,7 @@ impl Gen<'_> {
                 let (owner, name) = self.library_name(f);
                 if library_waits(&owner, &name) {
                     self.waits.insert(f);
-                    self.stops |= name == "with_timeout" && self.p.module(self.p.func(f).env.module).interface;
+                    self.stops |= (name == "with_timeout" || owner == "std.thread") && self.p.module(self.p.func(f).env.module).interface;
                 }
             }
         }
@@ -1815,7 +1815,7 @@ impl Gen<'_> {
     }
 
     /// What the scheduler has to know about tasks with this result
-    fn task_kind(&mut self, of: Ty) -> String {
+    pub(super) fn task_kind(&mut self, of: Ty) -> String {
         let name = format!("task_{}", of.0);
         if self.wrapped.insert(name.clone()) {
             let c = self.c(of);

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::build::{Builder, Cx};
+use crate::build::{Builder, Cx, Rule};
 use crate::facts::*;
 use crate::mir::{Body, Stmt, *};
 use crate::program::*;
@@ -106,12 +106,17 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
         }
     }
     // Values outside functions: constants and defaults
-    let check_value = |p: &mut Program, env: Env, value: &Expr| {
+    let check_value = |p: &mut Program, env: Env, value: &Expr, shared: Option<(&ConstDecl, Option<Ty>)>| {
         let (true, Some(facts)) = (modules.contains(&env.module), facts.get(&env.module)) else { return Body::default() };
         let module = env.module;
         let mut cx = Cx::new(p, env, facts.clone(), &summaries);
         let body = Builder::new(&mut cx).initializer(value);
         analyze(&mut cx, &body);
+        if let Some((decl, Some(ty))) = shared
+            && !decl.mutable
+        {
+            check_shared(&mut cx, decl, ty, &body);
+        }
         let found = cx.errors;
         found.into_iter().for_each(|d| p.report(module, d));
         body
@@ -121,7 +126,7 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
     for c in 0..p.consts.len() {
         let (decl, env) = (p.consts[c].decl.clone(), p.consts[c].env.clone());
         if let Some(value) = &decl.value {
-            let body = check_value(p, env, value);
+            let body = check_value(p, env, value, Some((&decl, p.consts[c].ty)));
             code.consts.insert(ConstId(c as u32), body);
         }
     }
@@ -130,7 +135,7 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
         if let TypeDef::Record(fields) = &decl.def {
             for (i, f) in fields.iter().enumerate() {
                 if let Some(v) = &f.default {
-                    let body = check_value(p, env.clone(), v);
+                    let body = check_value(p, env.clone(), v, None);
                     code.fields.insert((TypeId(t), i as u32), body);
                 }
             }
@@ -140,7 +145,7 @@ pub fn check(p: &mut Program, modules: &[ModId], mut code: Option<&mut Code>) {
         let (decl, env) = (p.func(f).decl.clone(), p.func(f).env.clone());
         for (i, q) in decl.params.iter().filter(|q| q.ty.is_some()).enumerate() {
             if let Some(v) = &q.default {
-                let body = check_value(p, env.clone(), v);
+                let body = check_value(p, env.clone(), v, None);
                 code.params.insert((f, i as u32), body);
             }
         }
@@ -1158,4 +1163,30 @@ impl Checker<'_, '_> {
             }
         }
     }
+}
+
+/// All threads look at the same `const` and `static`.
+fn check_shared(cx: &mut Cx, decl: &ConstDecl, ty: Ty, body: &Body) {
+    let (name, span) = (&decl.name.text, decl.name.span);
+    if let Some(t) = cx.stays_here(ty, Rule::Shares, &mut Vec::new()) {
+        let shown = cx.i.show(t);
+        let message = format!("`{name}` contains a `{shown}`, which belongs to one thread, but all threads share `{name}`");
+        cx.error(span, message, Some("keep it in a variable, and pass it to where it is used"), Vec::new());
+    }
+    if cx.stays_here(ty, Rule::HasFunction, &mut Vec::new()).is_some() && may_change(cx, body) {
+        let message = format!("a function in `{name}` may change what it has captured, but all threads share `{name}`");
+        cx.error(span, message, Some("write the function in place, without variables from around it"), Vec::new());
+    }
+}
+
+/// Whether a function that comes from this code may have captured something
+fn may_change(cx: &mut Cx, body: &Body) -> bool {
+    body.blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
+        StmtKind::Assign(_, Rvalue::Make { op: Op::Closure(code), .. }) => !code.captures.is_empty(),
+        StmtKind::Assign(_, Rvalue::Call { info, .. }) => {
+            let user = !matches!(info.callee, Callee::Fn(f) if cx.i.p.func(f).decl.body.is_none());
+            user && cx.stays_here(info.result, Rule::HasFunction, &mut Vec::new()).is_some()
+        }
+        _ => false,
+    })
 }

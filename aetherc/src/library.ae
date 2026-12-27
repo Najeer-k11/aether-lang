@@ -21,9 +21,10 @@ export windows(): bool = not suffix().is_empty()
 between(b: u8, windows: bool): bool = b == b'/' or (windows and b == b'\\')
 
 // The parts that have only an interface, because the compiler knows them
-export const Interfaces: [str; 19] = [
+export const Interfaces: [str; 20] = [
     "core.prelude", "core.mem", "core.ptr", "core.sync", "core.arch", "core.simd", "alloc.collections", "alloc.string",
-    "alloc.region", "std.io", "std.fs", "std.net", "std.time", "std.rt", "std.task", "std.sync", "std.env", "std.log", "std.os.posix"
+    "alloc.region", "std.io", "std.fs", "std.net", "std.time", "std.rt", "std.task", "std.thread", "std.sync", "std.env", "std.log",
+    "std.os.posix"
 ]
 
 // The parts that are written in AETHER. They are compiled together with the

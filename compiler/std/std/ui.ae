@@ -299,7 +299,15 @@ extern "c" {
     new_bell(count: u32, flags: i32): i32 = "eventfd"
     ring(bell: i32, count: u64): i32 = "eventfd_write"
     silence(bell: i32, edit count: u64): i32 = "eventfd_read"
+    in_job(): bool = "ae_sys_in_job"
+    ring_for_jobs(bell: i32) = "ae_sys_news"
 }
+
+// What a finished job adds to the bell
+const JobNews: u64 = 1 << 32
+
+// Stops a job that wants to draw: only the thread of the window has one.
+at_window() { if trust "it only looks" { in_job() } { panic("there is no window on this thread") } }
 
 // Waits until something happens. Other tasks go on meanwhile.
 rest(events: i32?) {
@@ -314,6 +322,8 @@ rest(events: i32?) {
         posix.wait_readable(files, i32(left))
         var count: u64 = 0
         silence(Now.bell, edit count)
+        // The start of a frame can take a result that changes its end.
+        if count >= JobNews { Now.again = Now.again.max(2) }
     }
 }
 
@@ -383,6 +393,7 @@ run_frame(body: () -> ()) {
 }
 
 start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
+    at_window()
     trust "one window, used by one task" {
         if Now.active { fail WindowError(String.from("there can only be one window at a time")) }
         let Some(screen) = gpu.open(title, width, height) else {
@@ -393,6 +404,7 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
             None, false, Vec[i32].new(), false, Now.bell, false)
         if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
+        ring_for_jobs(Now.bell)
         Page.fields = Map[u64, editing.Editing].new()
         Page.focus = 0
         Page.tab = false
@@ -477,10 +489,14 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
 }
 
 // Asks for another frame after this one: call it while something moves.
-export animate() { trust "one window, used by one task" { Now.again = Now.again.max(1) } }
+export animate() {
+    at_window()
+    trust "one window, used by one task" { Now.again = Now.again.max(1) }
+}
 
 // Draws a new frame, for example because a task has finished.
 export redraw() {
+    at_window()
     trust "one window, used by one task" {
         Now.again = Now.again.max(2)
         if Now.bell >= 0 { ring(Now.bell, 1) }
@@ -488,25 +504,41 @@ export redraw() {
 }
 
 // Draws a new frame after some time, if nothing else happens before.
-export redraw_after(seconds: f64) { trust "one window, used by one task" { Now.wake = Now.wake.min(Now.time + seconds) } }
+export redraw_after(seconds: f64) {
+    at_window()
+    trust "one window, used by one task" { Now.wake = Now.wake.min(Now.time + seconds) }
+}
 
 // Draws a new frame when an open file, such as a connection to another
 // program, has something to read. Call it in every frame.
-export watch(file: i32) { trust "one window, used by one task" { Now.files.push(file) } }
+export watch(file: i32) {
+    at_window()
+    trust "one window, used by one task" { Now.files.push(file) }
+}
 
 // Closes the window after this frame.
-export close() { trust "one window, used by one task" { Now.closing = true } }
+export close() {
+    at_window()
+    trust "one window, used by one task" { Now.closing = true }
+}
 
 // The window doesn't close by itself any more when somebody asks for it. The
 // app sees `input().closing` instead, and calls `close` when it is ready, for
 // example after saving.
-export ask_before_closing() { trust "one window, used by one task" { Now.asks = true } }
+export ask_before_closing() {
+    at_window()
+    trust "one window, used by one task" { Now.asks = true }
+}
 
-export set_title(name: str) { trust "one window, used by one task" { Now.title = Some(String.from(name)) } }
+export set_title(name: str) {
+    at_window()
+    trust "one window, used by one task" { Now.title = Some(String.from(name)) }
+}
 
 // Lets `input().typed` have what is typed, for apps that show it in their own
 // way, and says where the cursor is. Call it in every frame.
 export type_at(cursor: Rect) {
+    at_window()
     trust "one window, used by one task" {
         Now.types = true
         Page.cursor = cursor
@@ -514,23 +546,51 @@ export type_at(cursor: Rect) {
 }
 
 // Makes the mouse look as it does over text, in this frame.
-export text_mouse() { trust "one window, used by one task" { Now.looks = 1 } }
-export link_mouse() { trust "one window, used by one task" { Now.looks = 11 } }
+export text_mouse() {
+    at_window()
+    trust "one window, used by one task" { Now.looks = 1 }
+}
+export link_mouse() {
+    at_window()
+    trust "one window, used by one task" { Now.looks = 11 }
+}
 
 // Whether the keys go to this window
-export in_front(): bool { trust "one window, used by one task" { Now.in_front } }
+export in_front(): bool {
+    at_window()
+    trust "one window, used by one task" { Now.in_front }
+}
 
-export size(): Point { trust "one window, used by one task" { Now.size } }
-export input(): Input { trust "one window, used by one task" { copy Now.input } }
-export mouse(): Point { trust "one window, used by one task" { Now.input.mouse } }
+export size(): Point {
+    at_window()
+    trust "one window, used by one task" { Now.size }
+}
+export input(): Input {
+    at_window()
+    trust "one window, used by one task" { copy Now.input }
+}
+export mouse(): Point {
+    at_window()
+    trust "one window, used by one task" { Now.input.mouse }
+}
 // Seconds since an earlier point in time, for animations
-export seconds(): f64 { trust "one window, used by one task" { Now.time } }
+export seconds(): f64 {
+    at_window()
+    trust "one window, used by one task" { Now.time }
+}
 // Seconds since the last frame, about 0.1 at most
-export delta(): f32 { trust "one window, used by one task" { Now.delta } }
+export delta(): f32 {
+    at_window()
+    trust "one window, used by one task" { Now.delta }
+}
 // The name of the graphics card that draws
-export card(): String { trust "one window, used by one task" { copy Now.card } }
+export card(): String {
+    at_window()
+    trust "one window, used by one task" { copy Now.card }
+}
 
 export key_pressed(key: Key): bool {
+    at_window()
     trust "one window, used by one task" { if Now.input.key is Some(press) { press.key == key } else { false } }
 }
 
@@ -548,6 +608,7 @@ push(shape: gpu.Shape, low: Point, high: Point, more: f32) {
 }
 
 add(place: [f32; 4], color: Color, edge: Color, radius: f32, border: f32, blur: f32, kind: f32) {
+    at_window()
     trust "one window, used by one task" {
         let shape = gpu.Shape(
             place[0], place[1], place[2], place[3],
@@ -563,7 +624,10 @@ add(place: [f32; 4], color: Color, edge: Color, radius: f32, border: f32, blur: 
     }
 }
 
-export background(color: Color) { trust "one window, used by one task" { Now.background = color } }
+export background(color: Color) {
+    at_window()
+    trust "one window, used by one task" { Now.background = color }
+}
 
 export fill(r: Rect, color: Color, radius: f32 = 0.0) { add([r.x, r.y, r.w, r.h], color, color, radius, 0.0, 0.0, 0.0) }
 
@@ -604,6 +668,7 @@ export line(from: Point, to: Point, color: Color, width: f32 = 1.0) {
 // Nothing that `body` draws can be seen outside of `area`. Inside of another
 // `clip`, only what both areas have in common is left.
 export clip(area: Rect, body: () -> ()) {
+    at_window()
     trust "one window, used by one task" {
         let old = Now.clip
         let (left, top) = (area.x.max(old[0]), area.y.max(old[1]))
@@ -618,6 +683,7 @@ export clip(area: Rect, body: () -> ()) {
 
 // Whether the mouse is over a place, and not over a part that `clip` hides
 export hovered(place: Rect): bool {
+    at_window()
     trust "one window, used by one task" {
         let m = Now.input.mouse
         let seen = (c: [f32; 4]) => m.x >= c[0] and m.y >= c[1] and m.x < c[2] and m.y < c[3]
@@ -768,6 +834,7 @@ Image has {
     // `pixels` has red, green, blue and alpha of each point, row by row, and
     // the colors are multiplied by alpha.
     export new(width: u32, height: u32, pixels: [u8]): Image {
+        at_window()
         assert(width > 0 and height > 0 and pixels.len == usize(width) * usize(height) * 4)
         Image(gpu.keep_picture(width, height, pixels), width, height)
     }
@@ -776,6 +843,7 @@ Image has {
 // Draws a picture, or only a part of it: `part` counts from 0 to 1. It is made
 // as large as `place`.
 export draw_image(image: Image, place: Rect, part: Rect = Rect(0.0, 0.0, 1.0, 1.0), alpha: f32 = 1.0, radius: f32 = 0.0) {
+    at_window()
     trust "one window, used by one task" {
         let shape = gpu.Shape(
             place.x, place.y, place.w, place.h, [1.0, 1.0, 1.0, alpha], [part.x, part.y, part.w, part.h],
@@ -786,10 +854,16 @@ export draw_image(image: Image, place: Rect, part: Rect = Rect(0.0, 0.0, 1.0, 1.
 }
 
 // The size of a pixel, in the units of the app
-export pixel(): f32 { trust "one window, used by one task" { 1.0 / Now.scale } }
+export pixel(): f32 {
+    at_window()
+    trust "one window, used by one task" { 1.0 / Now.scale }
+}
 
 // The nearest place where a pixel starts. Moving things stay sharp there.
-export whole_pixels(at: f32): f32 { trust "one window, used by one task" { (at * Now.scale).round() / Now.scale } }
+export whole_pixels(at: f32): f32 {
+    at_window()
+    trust "one window, used by one task" { (at * Now.scale).round() / Now.scale }
+}
 
 // Shows a part of something that may be higher than `area`. The wheel and the
 // touchpad move it. `body` gets where to start drawing, and returns how high
@@ -800,6 +874,7 @@ export whole_pixels(at: f32): f32 { trust "one window, used by one task" { (at *
 //         4000
 //     }
 export scroll(edit s: Scroll, area: Rect, body: (f32) -> f32) {
+    at_window()
     let at = f32(s.at)
     let after = if s.height < 0.0 { f32.MAX } else { (s.height - area.h).max(0.0) - at }
     let moved = s.advance(area, at, after)
@@ -831,6 +906,7 @@ style_of(font: Font): glyphs.Style {
 // Draws text whose upper left corner is at `at`. With a width, long lines are
 // wrapped. Uses other fonts of the system for characters that this one lacks.
 export draw_text(content: str, at: Point, color: Color = Black, font: Font = Font(), width: f32 = 0.0) {
+    at_window()
     trust "one window, used by one task" {
         let scale = Now.scale
         if at.y >= Now.clip[3] or Now.clip[2] <= Now.clip[0] { return }
@@ -848,6 +924,7 @@ export draw_text(content: str, at: Point, color: Color = Black, font: Font = Fon
 // The size of one character on a grid, as in a terminal, with a font whose
 // letters all have the same width. It is a whole number of pixels.
 export grid_size(font: Font): Point {
+    at_window()
     trust "one window, used by one task" {
         let (w, h, _) = glyphs.grid_size(style_of(font))
         Point(w / Now.scale, h / Now.scale)
@@ -858,6 +935,7 @@ export grid_size(font: Font): Point {
 // character. Much faster than `draw_text`, but only for characters that stand
 // on their own.
 export draw_char(char: u32, place: Rect, color: Color, font: Font, wide: bool = false) {
+    at_window()
     trust "one window, used by one task" {
         let scale = Now.scale
         if glyphs.single(char, style_of(font), i32((place.w * scale).round()), wide) is Some((s, x, y)) and s.w > 0 {
@@ -875,6 +953,7 @@ export draw_char(char: u32, place: Rect, color: Color, font: Font, wide: bool = 
 // one sign, if the font has that. Returns false, and draws nothing, if not.
 // `place` is the first cell.
 export draw_signs(signs: str, place: Rect, color: Color, font: Font): bool {
+    at_window()
     trust "one window, used by one task" {
         let scale = Now.scale
         let (left, top) = ((place.x * scale).round(), (place.y * scale).round())
@@ -895,6 +974,7 @@ export use_mono(name: str) { glyphs.use_mono(name) }
 
 // The size that text will have: the widest line, and the height of all lines
 export measure(content: str, font: Font = Font(), width: f32 = 0.0): Point {
+    at_window()
     trust "one window, used by one task" {
         let (w, h) = glyphs.measure(content, style_of(font), width * Now.scale)
         Point(w / Now.scale, h / Now.scale)
@@ -982,6 +1062,7 @@ export row(
 
 // Text wraps if there isn't enough room for it.
 export text(content: str, color: Color = Black, font: Font = Font(), width: Size = Fit) {
+    at_window()
     trust "one window, used by one task" {
         let words = Page.tree.words.len
         Page.tree.words.push(String.from(content))
@@ -992,6 +1073,7 @@ export text(content: str, color: Color = Black, font: Font = Font(), width: Size
 // Takes all the room that is left in a row or column, and so moves what comes
 // after it to the end.
 export spacer() {
+    at_window()
     trust "one window, used by one task" {
         let row = Page.tree.nodes[Page.tree.parent()].part == Row
         Page.tree.add(layout.Node(Space, width: if row { Fill } else { Fit }, height: if row { Fit } else { Fill }))
@@ -1005,6 +1087,7 @@ last_place(id: u64): Rect? {
 
 // Draws something of its own. `body` gets the area, and can't draw outside of it.
 export paint(width: Size = Fill, height: Size = Fill, body: (Rect) -> ()) {
+    at_window()
     trust "one window, used by one task" {
         let id = next_id("")
         let from = Page.painted.len
@@ -1451,6 +1534,7 @@ Picture has {
 // Runs one frame for each input and returns the last one. For the app, 1/60 of
 // a second passes with each frame.
 export picture(width: i32, height: i32, inputs: [Input], scale: f32 = 1.0, body: () -> ()): Picture ! WindowError {
+    at_window()
     var screen = try start(None, 0, 0)
     trust "one window, used by one task" {
         Now.size = Point(f32(width), f32(height))

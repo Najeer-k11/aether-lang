@@ -1,0 +1,16 @@
+type Job[T]
+
+// Does some work on another thread. The block owns what it uses.
+//   alone: gives the work a thread of its own instead of a place in the line,
+//          for work that mostly waits, or that takes very long
+run[T](alone: bool = false, move work: escaping () -> T): Job[T]
+
+// Whether the job that this is called in should end early
+stopped(): bool
+
+// If nobody has the job any more, it is cancelled.
+[T] Job[T] has {
+    take(edit self): T? // the result, once it is there; never waits
+    join(move self): T uses suspend
+    cancel(self)
+}

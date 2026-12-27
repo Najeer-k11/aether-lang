@@ -528,6 +528,7 @@ static inline void ae_take_lock(ae_lock* l) { (void)l; }
 static inline bool ae_try_lock(ae_lock* l) { (void)l; return true; }
 static inline void ae_give_lock(ae_lock* l) { (void)l; }
 #define ae_others 0
+#define ae_busy_others 0
 #else
 #define AE_LOCAL _Thread_local
 typedef pthread_mutex_t ae_lock; // all zeros: nobody has it
@@ -536,6 +537,10 @@ static inline bool ae_try_lock(ae_lock* l) { return !pthread_mutex_trylock(l); }
 static inline void ae_give_lock(ae_lock* l) { pthread_mutex_unlock(l); }
 static int ae_other_threads; // how many there are besides the first one
 #define ae_others __atomic_load_n(&ae_other_threads, __ATOMIC_ACQUIRE)
+// Jobs that aren't done, and threads that aren't there for jobs. When there
+// are none, no other thread can wake a task of this one.
+static int ae_busy;
+#define ae_busy_others __atomic_load_n(&ae_busy, __ATOMIC_ACQUIRE)
 #endif
 
 // A constant or `static` is computed when it is first used, by one thread. It
@@ -2030,6 +2035,7 @@ typedef struct {
     ae_lock lock;
     ae_task* mail; // tasks that others want to wake
     int bell;      // rings when there is mail and the thread sleeps
+    int news;      // rings when a job of this thread is done, or -1; belongs to the lock of the jobs
     bool sleeps;
 } ae_thread;
 
@@ -2085,7 +2091,8 @@ struct ae_task {
     ae_fn f;
     int64_t id;
     ae_stack* stack;
-    ae_task* next; // in its scope
+    ae_task* next;   // in its scope, or in `ae_loose`
+    ae_task* before; // in `ae_loose`
     ae_queue finished;
     ae_scope* scopes; // from the innermost one on
     ae_limit* limits;
@@ -2100,7 +2107,9 @@ struct ae_task {
     _Alignas(16) char result[];
 };
 
-static ae_thread ae_first_thread = {.bell = -1};
+static ae_thread ae_first_thread = {.bell = -1, .news = -1};
+// The job that this thread works on. Its flag is atomic.
+static AE_LOCAL const bool* ae_job_cancelled;
 static AE_LOCAL ae_thread* ae_here;
 static AE_LOCAL ae_task ae_first_task;
 static AE_LOCAL ae_task* ae_current;
@@ -2214,8 +2223,12 @@ static void ae_poll(int milliseconds) {
             continue;
         }
 #endif
-        ae_wake(events[i].data.ptr);
+        if (events[i].data.ptr) ae_wake(events[i].data.ptr);
     }
+}
+
+static inline bool ae_job_is_cancelled(void) {
+    return AE_UNLIKELY(ae_job_cancelled != 0) && __atomic_load_n(ae_job_cancelled, __ATOMIC_RELAXED);
 }
 
 static inline bool ae_has_mail(void) { return __atomic_load_n(&ae_here->mail, __ATOMIC_RELAXED) != 0; }
@@ -2224,6 +2237,7 @@ static inline bool ae_has_mail(void) { return __atomic_load_n(&ae_here->mail, __
 // must not be in there any more: call this before one is freed.
 static void ae_read_mail(void) {
     ae_take_lock(&ae_here->lock);
+    if (ae_job_is_cancelled()) ae_first_task.cancelled = true;
     for (ae_task* t = ae_here->mail; t; t = t->mail) {
         t->mailed = false;
         ae_wake(t);
@@ -2300,7 +2314,7 @@ static ae_task* ae_choose(void) {
         ae_position = -1;
         int64_t left = ae_timers.len ? ae_timers.items[0]->wake - ae_now() : AE_NEVER;
         if (left <= 0) continue;
-        bool others = ae_others;
+        bool others = ae_busy_others;
         // The last of the others may have left some mail.
         if (others ? !ae_fall_asleep() : ae_has_mail()) continue;
         if (ae_socket_waits || others) {
@@ -2400,6 +2414,7 @@ static void ae_stop_children(ae_scope* until, const char* at) {
 // calls up to the one that set the limit have to return.
 static bool ae_must_stop(const char* at) {
     ae_task* t = ae_current;
+    if (t == &ae_first_task && ae_job_is_cancelled()) t->cancelled = true;
     if (t->shield || !(t->cancelled || t->limits)) return false;
     ae_limit* outermost = 0;
     if (!t->cancelled) {
@@ -2464,6 +2479,9 @@ static void ae_release(ae_task* t, const char* at, bool quiet) {
     ae_free(t);
 }
 
+// Tasks outside of a `scope` that the job of this thread has started
+static AE_LOCAL ae_task* ae_loose;
+
 static void ae_task_main(void) {
     ae_arrive();
     ae_task* t = ae_current;
@@ -2472,6 +2490,11 @@ static void ae_task_main(void) {
     t->shield++;
     ae_drop_fn(&t->f);
     t->done = true;
+    if (AE_UNLIKELY(ae_loose != 0) && (t == ae_loose || t->before)) {
+        if (t->before) t->before->next = t->next;
+        else ae_loose = t->next;
+        if (t->next) t->next->before = t->before;
+    }
     bool failed = ae_failed(t);
     for (ae_waiter* w = t->finished.first; w; w = w->after) {
         if (failed && w->failed) *w->failed = true;
@@ -2502,8 +2525,23 @@ static ae_task* ae_spawn(const ae_task_kind* kind, ae_fn f, ae_scope* scope, con
         else scope->first = t;
         scope->last = t;
     }
+    if (!scope && ae_job_cancelled) {
+        t->next = ae_loose;
+        if (ae_loose) ae_loose->before = t;
+        ae_loose = t;
+    }
     ae_wake(t);
     return t;
+}
+
+// The tasks that a job has started end with it.
+static void ae_end_loose(void) {
+    for (ae_task* t = ae_loose; t; t = t->next) ae_cancel(t);
+    for (ae_task* t; (t = ae_loose);) {
+        t->count++;
+        while (!t->done) ae_wait(&t->finished, AE_NEVER, t->at);
+        ae_release(t, t->at, false);
+    }
 }
 
 static void ae_open_scope(ae_scope* s) {
@@ -2697,7 +2735,8 @@ static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
     bool good = ae_wait(0, AE_NEVER, at);
     ae_socket_waits--;
     // Someone else may have woken this task, so the socket could still do it.
-    e.events = EPOLLONESHOT;
+    // A hang-up is always reported, perhaps when this task isn't there any more.
+    e = (struct epoll_event){.events = EPOLLONESHOT};
     epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e);
     return good;
 }
@@ -2889,6 +2928,13 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
 #ifdef AE_WATCHED
 static ae_stack ae_watched_start;
 static void (*ae_watched_program)(void);
+// It begins on one stack and ends on another, so the tool must not count its
+// calls: one too few on the first stack made it write outside of its memory.
+#ifdef __clang__
+__attribute__((disable_sanitizer_instrumentation))
+#else
+__attribute__((no_sanitize_thread))
+#endif
 static void ae_run_watched(void) {
     ae_watched_program();
     AE_GO_TO(&ae_watched_start);
@@ -2943,12 +2989,22 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     AE_GO_TO(&ae_first_stack);
     swapcontext(&ae_main_context, start);
     ae_flush();
+    if (ae_busy_others) {
+        // Nobody waits for jobs. C libraries must not clean up while they work.
+        fflush(stdout);
+        _exit(ae_status);
+    }
     return ae_status;
 }
 
 // ---- Other threads --------------------------------------------------------
 
-typedef struct { ae_thread thread; void (*run)(void*); void* with; } ae_start_of_thread;
+typedef struct { ae_thread thread; void (*run)(void*); void* with; bool counts; } ae_start_of_thread;
+
+// What this thread has in each `static var`, from the last one on
+typedef struct ae_own_value { struct ae_own_value* next; void* value; void (*drop)(void*); } ae_own_value;
+static AE_LOCAL ae_own_value* ae_own_values;
+
 
 // Each thread has a bell from when there are several.
 static bool ae_need_bell(void) {
@@ -2957,6 +3013,14 @@ static bool ae_need_bell(void) {
     ae_here->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     struct epoll_event e = {.events = EPOLLIN, .data.ptr = ae_here};
     return ae_here->bell >= 0 && !epoll_ctl(ae_events, EPOLL_CTL_ADD, ae_here->bell, &e);
+}
+
+// If the first thread waits, it may be the only one left.
+static void ae_less_busy(void) {
+    if (__atomic_sub_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL)) return;
+    ae_take_lock(&ae_first_thread.lock);
+    ae_ring(&ae_first_thread);
+    ae_give_lock(&ae_first_thread.lock);
 }
 
 static void* ae_thread_main(void* p) {
@@ -2982,6 +3046,11 @@ static void* ae_thread_main(void* p) {
 
     s->run(s->with);
 
+    for (ae_own_value* v; (v = ae_own_values);) {
+        ae_own_values = v->next;
+        v->drop(v->value);
+        ae_free(v);
+    }
     ae_arrive();
     if (ae_has_mail()) ae_read_mail();
     for (ae_stack* s; (s = ae_spare_stacks);) {
@@ -2999,26 +3068,25 @@ static void* ae_thread_main(void* p) {
     sigaltstack(&none, 0);
     free(other.ss_sp);
     ae_leave_memory();
+    bool counts = s->counts;
     free(s);
-    // If the first one waits, it may be the only one left.
+    if (counts) ae_less_busy();
     __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
-    ae_take_lock(&ae_first_thread.lock);
-    ae_ring(&ae_first_thread);
-    ae_give_lock(&ae_first_thread.lock);
     return 0;
 }
 
 // Runs a function on a thread of its own. Returns false if there can't be one
-// more.
-__attribute__((unused)) static bool ae_start_thread(void (*run)(void*), void* with) {
+// more. `counts`: whether it is busy as long as it is there.
+static bool ae_start_thread(void (*run)(void*), void* with, bool counts) {
     ae_start_of_thread* s = calloc(1, sizeof *s);
     if (!s || !ae_need_bell()) {
         free(s);
         return false;
     }
-    *s = (ae_start_of_thread){{.bell = -1}, run, with};
+    *s = (ae_start_of_thread){{.bell = -1, .news = -1}, run, with, counts};
     ae_free(ae_alloc(1)); // so that the range for small blocks is there
     __atomic_add_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+    if (counts) __atomic_add_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
@@ -3028,8 +3096,215 @@ __attribute__((unused)) static bool ae_start_thread(void (*run)(void*), void* wi
     pthread_attr_destroy(&a);
     if (good) return true;
     __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+    if (counts) __atomic_sub_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
     free(s);
     return false;
+}
+#endif
+
+// A `static var` of a thread has got its value.
+static void ae_keep_own(void* value, void (*drop)(void*)) {
+#ifndef _WIN32
+    if (ae_here == &ae_first_thread) return; // the end of the program frees it
+    ae_own_value* v = ae_alloc(sizeof *v);
+    *v = (ae_own_value){ae_own_values, value, drop};
+    ae_own_values = v;
+#endif
+}
+
+// ---- Jobs -----------------------------------------------------------------
+
+// `thread.run`. The thread that starts a job and the one that works on it
+// share this. The last one to let go of it frees it.
+typedef struct ae_job {
+    struct ae_job* next;  // in line
+    ae_thread* home;      // where it was started, or null if nobody wants the result any more
+    ae_task* joiner;      // who waits for it there
+    ae_task* runs_on;     // while someone works on it
+    int holders;
+    bool done, cancelled; // atomic, but only changed with the lock
+    ae_task task;         // never runs as a task: it has the block and the result
+} ae_job;
+
+static void ae_free_job(ae_job* j) {
+    if (j->task.has && j->task.kind->drop) j->task.kind->drop(j->task.result);
+    ae_free(j);
+}
+
+// The current thread does the work.
+static void ae_do_job(ae_job* j) {
+    ae_task* t = ae_current;
+    j->task.kind->run(&j->task);
+    ae_unwinding = false;
+    t->shield++;
+    ae_end_loose();
+    ae_drop_fn(&j->task.f);
+    t->shield--;
+}
+
+static bool ae_job_is_done(ae_job* j) { return __atomic_load_n(&j->done, __ATOMIC_ACQUIRE); }
+
+static bool ae_take_result(ae_job* j, void* to) {
+    if (!ae_job_is_done(j) || !j->task.has) return false;
+    memcpy(to, j->task.result, j->task.kind->size);
+    j->task.has = false;
+    return true;
+}
+
+static ae_job* ae_new_job(const ae_task_kind* kind, ae_fn f, const char* at) {
+    ae_job* j = ae_zeroed(sizeof *j + kind->size);
+    j->task.kind = kind;
+    j->task.at = at;
+    j->task.f = f; // it was moved here, so only one thread counts its owners
+    j->home = ae_here;
+    j->holders = 2;
+    return j;
+}
+
+#ifdef _WIN32
+// There is only one thread yet, so a job is done at once.
+static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
+    (void)alone;
+    ae_job* j = ae_new_job(kind, f, at);
+    ae_do_job(j);
+    j->done = true;
+    return j;
+}
+static void ae_cancel_job(ae_job* j) { (void)j; }
+static void ae_leave_job(ae_job* j) { ae_free_job(j); }
+static bool ae_join_job(ae_job* j, const char* at) { (void)j; (void)at; return true; }
+__attribute__((used)) static bool ae_sys_in_job(void) { return false; }
+__attribute__((used)) static void ae_sys_news(int bell) { (void)bell; }
+#else
+static struct {
+    ae_lock lock; // for all of this, and for what all jobs have
+    pthread_cond_t more;
+    ae_job *first, *last; // in line
+    int queued, threads, idle;
+} ae_jobs;
+
+// What a job adds to the bell of the window, so that it knows why it rang
+#define AE_JOB_NEWS ((eventfd_t)1 << 32)
+
+// Only with the lock
+static void ae_stop_job(ae_job* j) {
+    if (j->cancelled || j->done) return;
+    __atomic_store_n(&j->cancelled, true, __ATOMIC_RELAXED);
+    if (j->runs_on) ae_wake_there(j->runs_on);
+}
+
+static void ae_work_on(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    bool wanted = !j->cancelled;
+    if (wanted) j->runs_on = ae_current;
+    ae_give_lock(&ae_jobs.lock);
+    if (wanted) {
+        ae_job_cancelled = &j->cancelled;
+        ae_do_job(j);
+    } else {
+        ae_drop_fn(&j->task.f);
+    }
+    ae_take_lock(&ae_jobs.lock);
+    ae_job_cancelled = 0;
+    ae_current->cancelled = false;
+    j->runs_on = 0;
+    __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
+    if (j->joiner) ae_wake_there(j->joiner);
+    if (j->home && j->home->news >= 0) eventfd_write(j->home->news, AE_JOB_NEWS);
+    bool last = !--j->holders;
+    ae_give_lock(&ae_jobs.lock);
+    if (last) ae_free_job(j);
+    ae_less_busy();
+}
+
+static void ae_work_alone(void* j) { ae_work_on(j); }
+
+static void ae_work_in_line(void* nothing) {
+    (void)nothing;
+    while (true) {
+        ae_take_lock(&ae_jobs.lock);
+        while (!ae_jobs.first) {
+            ae_jobs.idle++;
+            pthread_cond_wait(&ae_jobs.more, &ae_jobs.lock);
+            ae_jobs.idle--;
+        }
+        ae_job* j = ae_jobs.first;
+        ae_jobs.first = j->next;
+        if (!j->next) ae_jobs.last = 0;
+        ae_jobs.queued--;
+        ae_give_lock(&ae_jobs.lock);
+        ae_work_on(j);
+    }
+}
+
+// One core is left for the window, but a job that waits must not stop all.
+static int ae_most_threads(void) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    return cores > 3 ? (int)cores - 1 : 2;
+}
+
+static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
+    ae_job* j = ae_new_job(kind, f, at);
+    __atomic_add_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
+    if (alone) {
+        if (!ae_start_thread(ae_work_alone, j, false)) ae_trap(at, "the system can't start one more thread");
+        return j;
+    }
+    ae_take_lock(&ae_jobs.lock);
+    if (ae_jobs.last) ae_jobs.last->next = j;
+    else ae_jobs.first = j;
+    ae_jobs.last = j;
+    ae_jobs.queued++;
+    bool more = ae_jobs.queued > ae_jobs.idle && ae_jobs.threads < ae_most_threads();
+    if (more) ae_jobs.threads++;
+    pthread_cond_signal(&ae_jobs.more);
+    ae_give_lock(&ae_jobs.lock);
+    if (more && !ae_start_thread(ae_work_in_line, 0, false)) {
+        ae_take_lock(&ae_jobs.lock);
+        bool none = !--ae_jobs.threads;
+        ae_give_lock(&ae_jobs.lock);
+        if (none) ae_trap(at, "the system can't start a thread");
+    }
+    return j;
+}
+
+static void ae_cancel_job(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    ae_stop_job(j);
+    ae_give_lock(&ae_jobs.lock);
+}
+
+// Nobody has the `Job` any more.
+static void ae_leave_job(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    ae_stop_job(j);
+    j->home = 0;
+    bool last = !--j->holders;
+    ae_give_lock(&ae_jobs.lock);
+    if (last) ae_free_job(j);
+}
+
+// Returns false if the task that waits has to stop.
+static bool ae_join_job(ae_job* j, const char* at) {
+    ae_take_lock(&ae_jobs.lock);
+    if (!j->done) j->joiner = ae_current;
+    ae_give_lock(&ae_jobs.lock);
+    bool good = true;
+    while (good && !ae_job_is_done(j)) good = ae_wait(0, AE_NEVER, at);
+    // With the lock, so that nobody is about to wake this task any more
+    ae_take_lock(&ae_jobs.lock);
+    j->joiner = 0;
+    ae_give_lock(&ae_jobs.lock);
+    return good;
+}
+
+__attribute__((used)) static bool ae_sys_in_job(void) { return ae_job_cancelled != 0; }
+
+// The window wants to know when jobs of its thread are done.
+__attribute__((used)) static void ae_sys_news(int bell) {
+    ae_take_lock(&ae_jobs.lock);
+    ae_here->news = bell;
+    ae_give_lock(&ae_jobs.lock);
 }
 #endif
 

@@ -23,7 +23,7 @@ static void one(void* n) {
 static void on_all(void (*f)(int)) {
     work = f;
     __atomic_store_n(&running, THREADS, __ATOMIC_RELEASE);
-    for (intptr_t i = 0; i < THREADS; i++) check(ae_start_thread(one, (void*)i));
+    for (intptr_t i = 0; i < THREADS; i++) check(ae_start_thread(one, (void*)i, true));
     while (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) check(ae_sleep(1000000, "test"));
 }
 

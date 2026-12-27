@@ -227,7 +227,10 @@ pub struct Interp {
     span: Span,
     nested: usize,
     fuel: u32,
-    statics: HashMap<(ConstId, TypeArgs), Ptr>,
+    /// With the thread, for each `static var`
+    statics: HashMap<(ConstId, TypeArgs, usize), Ptr>,
+    /// The job that runs now, or 0. Each one counts as a thread.
+    thread: usize,
     literals: HashMap<Rc<str>, Ptr>,
     byte_literals: HashMap<Rc<[u8]>, Ptr>,
     insts: HashMap<(FnId, TypeArgs), Target>,
@@ -269,6 +272,7 @@ pub fn run(p: Program, code: Code, args: Vec<String>, options: Options) -> Outco
         nested: 0,
         fuel: SLICE,
         statics: HashMap::new(),
+        thread: 0,
         literals: HashMap::new(),
         byte_literals: HashMap::new(),
         insts: HashMap::new(),
@@ -745,6 +749,8 @@ impl Interp {
             value: RefCell::new(None),
             done: Cell::new(false),
             cancelled: Cell::new(false),
+            job: Cell::new(false),
+            thread: Cell::new(0),
             ty: Ty::UNIT,
         });
         let mut tasks = vec![Task { frames: std::mem::take(&mut self.frames), wait: None, result, stopping: None }];
@@ -778,12 +784,14 @@ impl Interp {
                 }
                 tasks[i].stopping = None;
                 self.frames = std::mem::take(&mut tasks[i].frames);
+                self.thread = tasks[i].result.thread.get();
                 if tasks[i].result.cancelled.get() {
                     while let Some(f) = self.frames.pop() {
                         self.unwind(f)?;
                     }
                     tasks[i].result.done.set(true);
-                    tasks.remove(i);
+                    let task = tasks.remove(i);
+                    Self::end_loose(&task.result, &tasks);
                     progress = true;
                     continue;
                 }
@@ -800,8 +808,10 @@ impl Interp {
                             return Ok(v);
                         }
                         *task.result.value.borrow_mut() = Some(v);
+                        tasks.append(&mut self.spawned);
+                        Self::end_loose(&task.result, &tasks);
                         if Rc::strong_count(&task.result) == 1 {
-                            let r = self.forget(&task.result, false);
+                            let r = self.forget(&task.result, task.result.job.get());
                             self.traced(r)?;
                         }
                         tasks.append(&mut self.spawned);
@@ -847,6 +857,13 @@ impl Interp {
                     return trap("every task is waiting for another one, so none can go on");
                 }
             }
+        }
+    }
+
+    /// The tasks that a job has started end with it.
+    fn end_loose(job: &TaskResult, tasks: &[Task]) {
+        for t in tasks.iter().filter(|t| job.job.get() && t.result.thread.get() == job.id) {
+            t.result.cancelled.set(true);
         }
     }
 
@@ -965,7 +982,7 @@ impl Interp {
         Ok(())
     }
 
-    fn spawn(&mut self, f: &Value, tasks: Option<Ptr>) -> Run<Value> {
+    pub fn spawn(&mut self, f: &Value, tasks: Option<Ptr>) -> Run<Value> {
         let Value::Fn(f) = self.heap.look(f)?.clone() else { return Err(Fault::Shape.into()) };
         let current = std::mem::take(&mut self.frames);
         let entered = self.enter_closure(&f, Vec::new(), Dest::Stop);
@@ -978,6 +995,8 @@ impl Interp {
             value: RefCell::new(None),
             done: Cell::new(false),
             cancelled: Cell::new(false),
+            job: Cell::new(false),
+            thread: Cell::new(self.thread),
             ty,
         });
         self.spawned.push(Task { frames, wait: None, result: result.clone(), stopping: None });
@@ -1049,6 +1068,7 @@ impl Interp {
             TyKind::Any(..) => true,
             TyKind::Adt(id, args) => {
                 self.drop_method(t).is_some()
+                    || self.infer().is_std(t, "Job").is_some() // cancels it
                     || args.iter().any(|t| self.needs_drop(*t))
                     || self.parts_of(id, &args, None).into_iter().any(|(_, t)| self.needs_drop(t))
                     || matches!(self.p.shape(id), Shape::Variants(vs)
@@ -1138,7 +1158,8 @@ impl Interp {
                         Object::Pool(p) => {
                             parts.extend(p.borrow_mut().slots.drain(..).filter_map(|s| s.1).map(|p| (p, args[0])));
                         }
-                        Object::Task(t) if t.done.get() => self.forget(t, false)?,
+                        Object::Task(t) if t.done.get() => self.forget(t, t.job.get())?,
+                        Object::Task(t) if t.job.get() => t.cancelled.set(true),
                         Object::Lock(p, t, _) => parts.push((p.clone(), *t)),
                         Object::Buffered(p, t, b, writer) => {
                             if *writer {
@@ -2374,7 +2395,8 @@ impl Interp {
     }
 
     fn constant(&mut self, c: ConstId, types: TypeArgs) -> Run<Ptr> {
-        let key = (c, types.clone());
+        let thread = if self.p.consts[c.0 as usize].decl.mutable { self.thread } else { 0 };
+        let key = (c, types.clone(), thread);
         if let Some(p) = self.statics.get(&key) {
             return Ok(p.clone());
         }

@@ -187,6 +187,7 @@ Gen has {
             StdUtf8Error -> "ae_unit"
             StdFile | StdTcpStream | StdTcpListener -> "int"
             StdTask -> "ae_task*"
+            StdJob -> "ae_job*"
             StdSender | StdReceiver -> "ae_channel*"
             StdMutex | StdRwLock -> {
                 let inner = self.c(self.first_type(args))
@@ -234,6 +235,7 @@ Gen has {
             StdRegionCell | StdAtomic -> say("ae_free(*p);")
             StdFile | StdTcpStream | StdTcpListener -> say("close(*p);")
             StdTask -> say("ae_release(*p, (*p)->at, false);")
+            StdJob -> say("ae_leave_job(*p);")
             StdSender | StdReceiver -> {
                 let of = try self.inside(t)
                 let (c, one) = (self.c(of), self.drop_at("x[i]", of))

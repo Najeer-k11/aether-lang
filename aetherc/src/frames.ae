@@ -98,7 +98,7 @@ reachable(g: Graph): Vec[bool] {
 
 // Library functions that wait, and so can be stopped
 library_waits(owner: str, name: str): bool = when owner {
-    "Task" -> name == "join"
+    "Task" | "Job" -> name == "join"
     "Sender" -> name == "send"
     "Receiver" -> name == "recv"
     "Mutex" -> name == "with"
@@ -168,7 +168,7 @@ Gen has {
             let (owner, name) = self.library_name(f)
             if library_waits(owner, name) {
                 self.waits[i] = true
-                if name == "with_timeout" and self.p.is_interface(self.p.fns[i].env.module) { self.stops = true }
+                if (name == "with_timeout" or owner == "std.thread") and self.p.is_interface(self.p.fns[i].env.module) { self.stops = true }
             }
         }
         // Who calls whom. A method of an ability waits if one of its

@@ -47,7 +47,7 @@ Gen has {
     export function_body(edit self, owner: str, name: str, call: Call, map: Subst): String ! NotWritten = when owner {
         "core.prelude" | "core.arch" | "core.mem" | "core.ptr" | "std.env" | "std.log" | "std.time" | "std.os.posix" ->
             try self.plain(owner, name, call, map)
-        "std.task" | "Task" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" | "ThreadPerCore" | "WorkStealing"
+        "std.task" | "std.thread" | "Task" | "Job" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" | "ThreadPerCore" | "WorkStealing"
             | "Local" -> try self.task(owner, name, call)
         "SocketAddr" | "TcpStream" | "TcpListener" -> try self.network(owner, name)
         "std.fs" | "File" | "BufReader" | "BufWriter" -> try self.file(owner, name, call)

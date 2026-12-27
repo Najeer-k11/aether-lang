@@ -4,7 +4,7 @@
 import core.mem
 import aetherc.{ast, build}
 import aetherc.ast.{ExprId, Span}
-import aetherc.build.Builder
+import aetherc.build.{Builder, Rule}
 import aetherc.facts.Facts
 import aetherc.mir.{Graph, Graphs, Summary}
 import aetherc.program.{Env, FnInfo, Program, say}
@@ -137,8 +137,50 @@ Builder has {
         self.prepare(env)
         let graph = self.initializer(e)
         let (graph, _) = self.analyze(move graph)
+        if place is OfConst(c) { self.check_shared(c, graph) }
         for d in self.found { self.p.report(env.module, copy d) }
         if keep { bodies.push((place, move graph)) }
+    }
+
+    // All threads look at the same `const` and `static`.
+    check_shared(edit self, c: ConstId, body: Graph) {
+        let d = self.p.const_decl(c)
+        if d.is_mutable { return }
+        let Some(ty) = self.p.consts[c.at()].ty else { return }
+        let (name, span) = (String.from(self.p.text(d.name.text)), d.name.span)
+        var seen = Vec[Ty].new()
+        if self.stays_here(ty, Shares, edit seen) is Some(t) {
+            self.error(
+                span, "`{name}` contains a `{self.p.shown(t)}`, which belongs to one thread, but all threads share `{name}`",
+                say("keep it in a variable, and pass it to where it is used")
+            )
+        }
+        seen.clear()
+        if self.stays_here(ty, HasFunction, edit seen) is Some(_) and self.may_change(body) {
+            self.error(
+                span, "a function in `{name}` may change what it has captured, but all threads share `{name}`",
+                say("write the function in place, without variables from around it")
+            )
+        }
+    }
+
+    // Whether a function that comes from this code may have captured something
+    may_change(edit self, body: Graph): bool {
+        for b in body.blocks {
+            for s in b.stmts {
+                when s.kind {
+                    Assign(_, Make(_, _, ClosureOf(n))) -> { if not self.g.closures[usize(n)].captures.is_empty() { return true } }
+                    Assign(_, Call(_, _, _, _, n)) -> {
+                        let info = self.g.infos[usize(n)]
+                        let user = when info.callee { CallsFn(f) -> self.has_body(f), _ -> true }
+                        var seen = Vec[Ty].new()
+                        if user and self.stays_here(info.result, HasFunction, edit seen) is Some(_) { return true }
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        false
     }
 
     // ---- Promises ----

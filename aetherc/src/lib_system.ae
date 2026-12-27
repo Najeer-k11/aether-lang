@@ -185,6 +185,20 @@ Gen has {
                 $R r_ = {{}}; memcpy(&r_, $0->result, sizeof r_); $0->has = false; ae_release($0, at, true); return r_;
                 """)
             ("Task", "cancel") -> say("ae_cancel($0); return ($R){{}};")
+            ("std.thread", "run") -> {
+                let kind = self.task_kind(try self.inside(call.result))
+                "return ae_run_job(&{kind}, $1, $0, at);"
+            }
+            ("std.thread", _) -> say("return ae_job_is_cancelled();")
+            ("Job", "take") -> flat("""
+                $R r_ = {{}}; if (ae_take_result($0, &r_.u.v1.f0)) r_.tag = 1; return r_;
+                """)
+            ("Job", "join") -> flat("""
+                if (!ae_join_job($0, at)) {{ ae_leave_job($0); return ($R){{}}; }}
+                $R r_ = {{}}; bool there = ae_take_result($0, &r_); ae_leave_job($0);
+                if (!there) ae_trap(at, "this job was cancelled or its result was taken, so there is nothing to join"); return r_;
+                """)
+            ("Job", "cancel") -> say("ae_cancel_job($0); return ($R){{}};")
             ("std.task", _) -> try self.join_all(first else fail NoCode)
             ("Mutex" | "RwLock", "new") -> say("$R r_ = {{}}; r_.v = $0; return r_;")
             ("Mutex" | "RwLock", _) -> {

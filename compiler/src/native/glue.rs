@@ -36,7 +36,7 @@ impl Gen<'_> {
                 #[rustfmt::skip]
                 let owner = matches!(library.as_deref(), Some("String" | "Vec" | "Map" | "Set" | "Pool" | "Own" | "Generator"
                     | "Stream" | "Format" | "Formatter" | "RegionCell" | "Atomic" | "Region" | "File" | "BufReader" | "BufWriter"
-                    | "Task" | "Sender" | "Receiver" | "TcpStream" | "TcpListener"));
+                    | "Task" | "Job" | "Sender" | "Receiver" | "TcpStream" | "TcpListener"));
                 let base = self.distinct(t);
                 let holds = matches!(library.as_deref(), Some("Mutex" | "RwLock" | "SpscRing")) && self.drops(args[0]);
                 owner

@@ -1,0 +1,138 @@
+//// many jobs
+import std.thread
+sum(to: u64): u64 {
+    var all = 0u64
+    for i in 0..<to { all += i * 3 }
+    all
+}
+main() {
+    var jobs = Vec[thread.Job[u64]].new()
+    for i in 0..<40u64 { jobs.push(thread.run { sum(i * 100) }) }
+    var all = 0u64
+    while jobs.pop() is Some(job) { all += job.join() }
+    print("{all}")
+}
+//> 307983000
+//// takes over and gives back
+import std.thread
+type Folder { names: Vec[String], count: usize } can Debug
+main() {
+    let names = Vec[String].from([String.from("b"), String.from("a"), String.from("c")])
+    let job = thread.run {
+        var names = move names
+        names.sort()
+        Folder(count: names.len, names: move names)
+    }
+    print("{job.join():?}")
+}
+//> Folder(names: ["a", "b", "c"], count: 3)
+//// errors are results
+import std.thread
+type Odd = | Odd(i32) can Debug
+half(n: i32): i32 ! Odd { if n % 2 == 1 { fail Odd(n) }
+    n / 2 }
+main() {
+    let good = thread.run { half(8) }
+    let bad = thread.run { half(7) }
+    print("{good.join() else -1}")
+    let n = bad.join() catch { Odd(n) -> 0 - n }
+    print("{n}")
+    if true { let forgotten = thread.run { half(3) } }
+    print("fine")
+}
+//> 4
+//> -7
+//> fine
+//// take gives the result once
+import std.{thread, time}
+main() {
+    var job = thread.run(alone: true) {
+        time.sleep(2.ms)
+        String.from("late")
+    }
+    var found: String? = None
+    while found.is_none() {
+        found = job.take()
+        time.sleep(1.ms)
+    }
+    print("{found:?} {job.take():?}")
+}
+//> Some("late") None
+//// jobs in jobs, and tasks in jobs
+import std.{thread, time}
+main() {
+    let outer = thread.run {
+        let inner = thread.run { 20 }
+        scope {
+            let a = spawn { time.sleep(1.ms)
+                1 }
+            let b = spawn { 2 }
+            a.join() + b.join() + inner.join()
+        }
+    }
+    print("{outer.join()}")
+}
+//> 23
+//// each thread has its own
+import std.thread
+static var Count: i32 = 0
+next(): i32 { trust "each thread has its own" { Count += 1
+    Count } }
+main() {
+    next()
+    print("{next()}")
+    let job = thread.run(alone: true) { next() * 0 }
+    print("{job.join()} {next()}")
+}
+//> 2
+//> 0 3
+//// left behind, on Linux
+import std.{thread, time}
+type Loud { name: String }
+Loud can Drop { drop(move self) { print("gone: {self.name}") } }
+main() {
+    if true {
+        let loud = Loud(String.from("read"))
+        let job = thread.run { time.sleep(10.s)
+            print("{loud.name} must not get here") }
+        time.sleep(5.ms)
+        print("leaving")
+    }
+    time.sleep(50.ms)
+    let loud = Loud(String.from("moved"))
+    let job = thread.run { let mine = move loud
+        time.sleep(10.s)
+        print("{mine.name} must not get here") }
+    time.sleep(5.ms)
+    job.cancel()
+    time.sleep(50.ms)
+    print("end")
+}
+//> leaving
+//> gone: read
+//> gone: moved
+//> end
+//// the program doesn't wait, on Linux
+import std.{thread, time}
+main() {
+    let job = thread.run { time.sleep(30.s) }
+    print("end")
+}
+//> end
+//// joining what was cancelled, on Linux
+import std.{thread, time}
+main() {
+    let job = thread.run { time.sleep(10.s) }
+    job.cancel()
+    job.join()
+}
+//! this job was cancelled or its result was taken, so there is nothing to join
+//// a mistake stops everything
+import std.thread
+main() {
+    let xs = Vec[i32].from([1, 2])
+    let job = thread.run { let i = xs.len + 3
+        xs[i] }
+    print("{job.join()}")
+}
+//! index 5 is out of bounds: the length is 2

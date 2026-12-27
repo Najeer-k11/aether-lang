@@ -2,7 +2,7 @@
 // must know about them.
 import aetherc.{ast, mir}
 import aetherc.ast.{Arg, Convention, ExprId, LambdaParam, List, Span}
-import aetherc.build.{Builder, Frame, KnownFn}
+import aetherc.build.{Builder, Frame, KnownFn, Rule}
 import aetherc.control.Matched
 import aetherc.facts.{CallFact, ParamFact}
 import aetherc.mir.{
@@ -164,6 +164,35 @@ Builder has {
         self.make(ty, [Copied(whole(closure))], None, SpawnOf(closure, tasks), span)
     }
 
+    // The block of `thread.run`. It owns all that it uses, and runs only once.
+    job(edit self, e: ExprId, body: ExprId): Local {
+        let (ty, span) = (self.ty(e), self.span(e))
+        let Function(_, result) = self.p.kind(ty) else { return self.constant(ty, span) }
+        let fails = if self.p.kind(result) is Fallible(_, errors) { errors } else { NeverTy }
+        self.open_frame(0, result, fails, span, Heap, true)
+        let v = self.value_as(body, result, Own)
+        self.set_return(v, self.span(body))
+        let closure = self.close_closure(ty, span, true)
+        if self.known(closure) is Some(k) and k.summary.is_view {
+            self.error(
+                self.span(body), say("the result of a job must be a value of its own, but this belongs to someone else"),
+                say("return a `copy`")
+            )
+        }
+        self.emit(MustOwn(closure, InJob), span)
+        var seen = Vec[Ty].new()
+        if self.stays_here(result, Crosses, edit seen) is Some(t) {
+            self.error(span, "the result contains a `{self.p.shown(t)}`, which can't go to another thread")
+        }
+        closure
+    }
+
+    is_run(self, f: FnId): bool {
+        let info = self.p.fns[f.at()]
+        let m = info.env.module
+        self.p.is_interface(m) and self.p.text(info.name) == "run" and self.p.text(self.p.modules[m.at()].path) == "std.thread"
+    }
+
     flow_to(edit self, from: [Local], origin: Origin?, to: Local, span: Span) {
         let from = ast.append(edit self.g.locals, from)
         self.emit(FlowTo(from, origin, to), span)
@@ -185,15 +214,22 @@ Builder has {
             taken.push(Capture(outer, inner, Share))
             if d.kind == Tasks or d.name == Some(self.tasks_name) { continue }
             let last = taken.len - 1
-            if is_task {
+            let trivial = self.trivial(d.ty) and d.seen.is_none()
+            let borrowed = if d.kind is Borrowed(_) { true } else { false }
+            if is_task and escapes {
+                var seen = Vec[Ty].new()
+                // It can't use what is borrowed anyway, which `InJob` reports.
+                if borrowed and not trivial {} else if self.stays_here(d.ty, Crosses, edit seen) is Some(t) {
+                    let name = if d.name is Some(n) { String.from(self.text(n)) } else { String.new() }
+                    self.error(span, "`{name}` contains a `{self.p.shown(t)}`, which can't go to another thread")
+                }
+            } else if is_task {
                 var seen = Vec[Ty].new()
                 if self.not_sendable(d.ty, edit seen) is Some(t) {
                     let name = if d.name is Some(n) { String.from(self.text(n)) } else { String.new() }
                     self.error(span, "`{name}` contains a `{self.p.shown(t)}`, which can't be used by another task")
                 }
             }
-            let trivial = self.trivial(d.ty) and d.seen.is_none()
-            let borrowed = if d.kind is Borrowed(_) { true } else { false }
             let owned = d.seen.is_none() and not borrowed
             let copied = trivial and (not d.is_mutable or escapes)
             if d.seen.is_some() or copied { taken[last].how = TakeCopy } else if escapes and owned {
@@ -427,10 +463,19 @@ Builder has {
             function = Some(v)
             closure = self.known(v)
         }
+        let runs = if fact.callee is CallsFn(f) { self.is_run(f) } else { false }
         for (k, a) in args.enumerate() {
             let Some(i) = slots[k] else {
                 self.read(a.value)
                 continue
+            }
+            if runs and self.p.kind(params[usize(i)].ty) is Function(_, _) {
+                if self.expr(a.value).kind is Lambda(_, body) {
+                    waiting[usize(i)] = Some(Ready(self.job(a.value, body)))
+                    continue
+                }
+                let help = say("write `thread.run {{ ... }}`, and call the function there")
+                self.error(self.span(a.value), say("the work of a job has to be a block"), move help)
             }
             waiting[usize(i)] = Some(self.argument(a.value, a.convention, params[usize(i)], self.gives_storage(known, i), true))
         }

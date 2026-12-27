@@ -180,6 +180,7 @@ impl Gen<'_> {
             "Utf8Error" => "ae_unit".into(),
             "File" | "TcpStream" | "TcpListener" => "int".into(),
             "Task" => "ae_task*".into(),
+            "Job" => "ae_job*".into(),
             "Sender" | "Receiver" => "ae_channel*".into(),
             "Mutex" | "RwLock" => {
                 let inner = self.c(args[0]);
@@ -221,6 +222,7 @@ impl Gen<'_> {
             "RegionCell" | "Atomic" => "ae_free(*p);".into(),
             "File" | "TcpStream" | "TcpListener" => "close(*p);".into(),
             "Task" => "ae_release(*p, (*p)->at, false);".into(),
+            "Job" => "ae_leave_job(*p);".into(),
             "Sender" | "Receiver" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
                 let (c, one) = (self.c(args[0]), self.drop_at("x[i]", args[0]));
@@ -700,6 +702,17 @@ impl Gen<'_> {
                  $R r_ = {}; memcpy(&r_, $0->result, sizeof r_); $0->has = false; ae_release($0, at, true); return r_;"
                 .into(),
             ("Task", "cancel") => "ae_cancel($0); return ($R){};".into(),
+            ("std.thread", "run") => {
+                let kind = self.task_kind(inner(self, call.r)?);
+                format!("return ae_run_job(&{kind}, $1, $0, at);")
+            }
+            ("std.thread", _) => "return ae_job_is_cancelled();".into(),
+            ("Job", "take") => "$R r_ = {}; if (ae_take_result($0, &r_.u.v1.f0)) r_.tag = 1; return r_;".into(),
+            ("Job", "join") => "if (!ae_join_job($0, at)) { ae_leave_job($0); return ($R){}; } \
+                 $R r_ = {}; bool there = ae_take_result($0, &r_); ae_leave_job($0); \
+                 if (!there) ae_trap(at, \"this job was cancelled or its result was taken, so there is nothing to join\"); return r_;"
+                .into(),
+            ("Job", "cancel") => "ae_cancel_job($0); return ($R){};".into(),
             ("std.task", _) => {
                 let of = inner(self, first?)?;
                 let TyKind::Fallible(ok, _) = *self.kind(of) else { return None };
@@ -854,8 +867,8 @@ impl Gen<'_> {
             "core.prelude" | "core.arch" | "core.mem" | "core.ptr" | "std.env" | "std.log" | "std.time" | "std.os.posix" => {
                 self.plain(owner, name, call, map)
             }
-            "std.task" | "Task" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" | "ThreadPerCore"
-            | "WorkStealing" | "Local" => self.task(owner, name, call),
+            "std.task" | "std.thread" | "Task" | "Job" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing"
+            | "ThreadPerCore" | "WorkStealing" | "Local" => self.task(owner, name, call),
             "SocketAddr" | "TcpStream" | "TcpListener" => self.network(owner, name, call),
             "std.fs" | "File" | "BufReader" | "BufWriter" => self.file(owner, name, call),
             "Integer" => self.integer(name, call),
