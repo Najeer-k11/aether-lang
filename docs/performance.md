@@ -44,7 +44,7 @@ Three larger programs, to see whether the changes help elsewhere. They don't cou
 
 ## Read this before quoting a number
 
-- `trees` measures the allocators: AETHER's has no locks, because all tasks share one thread. It will get slower when they don't.
+- `trees` measures the allocators: AETHER's needs no locks for most blocks, because each thread has lists of its own.
 - `server` measures the design as well. The server and the client of AETHER are tasks on one thread. In the other languages they are two threads or goroutines, which have to wake each other. With many busy clients, those can use more cores and AETHER can't.
 - `fib` is fast because `aetherc` puts copies of small recursive functions into themselves.
 - C has no hash map, so its `map` and `words` use a small one made for them, without a random seed.

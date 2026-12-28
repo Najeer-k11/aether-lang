@@ -94,6 +94,7 @@ fn programs_that_stop() {
 #[test]
 fn tasks() {
     run_all("tasks.ae");
+    run_all("jobs.ae");
 }
 
 #[test]

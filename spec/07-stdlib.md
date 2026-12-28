@@ -36,6 +36,7 @@
 | `std.task`, `std.rt` | std | `Runtime` ability, `Task`, `scope`, `Channel`, `select`, `WorkStealing`, `ThreadPerCore`, `Local` |
 | `std.thread` | std | OS threads, thread-locals, affinity, `par` support |
 | `std.sync` | std | `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, `AsyncMutex` |
+| `std.thread` | std | `run`, `Job`, `stopped`: work on other threads, see [12](12-background-threads.md) |
 | `std.time` | std | `Instant` (monotonic), `Duration`, `SystemTime`, timers |
 | `std.ser` | std | `Serialize`/`Deserialize` abilities plus `json` and `wire` (compact binary) formats |
 | `std.math` | std | elementary functions (correctly rounded where feasible), `linalg` small vectors and matrices, random (`nondet`) |

@@ -182,12 +182,13 @@ export type Test =
 Test can Trivial
 
 // Why a value has to own everything
-export type Kept = InClosure | InTask can Trivial
+export type Kept = InClosure | InTask | InJob can Trivial
 
 Kept has {
     export text(self): str = when self {
         InClosure -> "a stored closure can only use data that it owns"
         InTask -> "this task may outlive the data it uses"
+        InJob -> "this job may outlive the data it uses"
     }
 }
 

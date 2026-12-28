@@ -58,8 +58,8 @@ Gen has {
         let base = self.distinct(t)
         when self.std(t) {
             StdString | StdVec | StdMap | StdSet | StdPool | StdOwn | StdGenerator | StdStream | StdFormat | StdFormatter
-                | StdRegionCell | StdAtomic | StdRegion | StdFile | StdBufReader | StdBufWriter | StdTask | StdSender
-                | StdReceiver | StdTcpStream | StdTcpListener -> { return true }
+                | StdRegionCell | StdAtomic | StdRegion | StdFile | StdBufReader | StdBufWriter | StdTask | StdJob
+                | StdSender | StdReceiver | StdTcpStream | StdTcpListener -> { return true }
             StdMutex | StdRwLock | StdSpscRing -> { if self.drops(self.first_type(args)) { return true } }
             _ -> {}
         }

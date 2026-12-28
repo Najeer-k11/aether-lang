@@ -26,7 +26,7 @@ extern "c" {
     remove_folder(path: str): i32 = "ae_sys_remove_folder"
 }
 
-const RunFiles: [str; 5] = ["language", "traps", "tasks", "programs", "files"]
+const RunFiles: [str; 6] = ["language", "traps", "tasks", "jobs", "programs", "files"]
 const RejectedFiles: [str; 2] = ["rejected", "ownership_rejected"]
 // These have no `main`, need a window, or wait for someone on the network.
 const NotRun: [str; 7] = ["11_async_net", "13_systems", "14_http_server", "16_window", "17_shapes", "18_counter", "19_chat"]

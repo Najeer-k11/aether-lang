@@ -895,15 +895,73 @@ Builder has {
         }
     }
 
+    // The first type inside that a rule for threads is about
+    export stays_here(edit self, t: Ty, rule: Rule, edit seen: Vec[Ty]): Ty? {
+        if seen.contains(t) { return None }
+        seen.push(t)
+        when self.p.kind(t) {
+            // Nobody knows what is in these.
+            Function(_, _) | Any(_, _) | Param(_) | Proj(_, _, _) -> if rule == Shares { None } else { Some(t) }
+            RegionPtr(_) | RawPtr(_, _) -> if rule == Crosses { Some(t) } else { None }
+            Tuple(_) | ErrorSet(_) -> self.first_here(self.p.types.parts(t), rule, edit seen)
+            Array(of, _) | Slice(of) -> self.stays_here(of, rule, edit seen)
+            Fallible(of, errors) -> self.first_here([of, errors], rule, edit seen)
+            Adt(id, _) -> {
+                if rule != HasFunction and self.p.of_thread(id) { return Some(t) }
+                // What is in these goes from one thread to another.
+                if rule == Shares and self.p.hands_over(id) {
+                    var seen = Vec[Ty].new()
+                    return self.first_here(self.p.types.parts(t), Crosses, edit seen)
+                }
+                if self.first_here(self.p.types.parts(t), rule, edit seen) is Some(found) { return Some(found) }
+                if self.std_type(id).is_some() { return None }
+                let fields = self.fields_of(t)
+                self.first_here(fields, rule, edit seen)
+            }
+            _ -> None
+        }
+    }
+
+    first_here(edit self, parts: [Ty], rule: Rule, edit seen: Vec[Ty]): Ty? {
+        for t in parts { if self.stays_here(t, rule, edit seen) is Some(found) { return Some(found) } }
+        None
+    }
+
     first_not_sendable(edit self, parts: [Ty], edit seen: Vec[Ty]): Ty? {
         for t in parts { if self.not_sendable(t, edit seen) is Some(found) { return Some(found) } }
         None
     }
 }
 
+// What a type is looked at for: whether it may go to another thread, whether
+// several may look at it, or whether it holds a function
+export type Rule = Crosses | Shares | HasFunction can Eq, Trivial
+
 question(q: Question): usize = when q { IsTrivial -> 0, CanView -> 1, MentionsView -> 2, CanAllocate -> 3 }
 
 Program has {
+    // Types of the library that belong to the thread they were made on
+    of_thread(self, id: TypeId): bool {
+        let info = self.adts[id.at()]
+        let name = self.text(info.name)
+        if not self.is_interface(info.env.module) {
+            return name == "Image" and self.text(self.modules[info.env.module.at()].path) == "std.ui"
+        }
+        when name {
+            "Task" | "Job" | "Generator" | "Stream" | "Region" | "RegionCell" -> true
+            _ -> false
+        }
+    }
+
+    // Types through which threads that share a value can hand something over
+    hands_over(self, id: TypeId): bool {
+        let info = self.adts[id.at()]
+        self.is_interface(info.env.module) and when self.text(info.name) {
+            "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" -> true
+            _ -> false
+        }
+    }
+
     // Whether an expression is a name, or parts of one
     has_text(self, m: ModId, e: ExprId): bool = when self.ast(m).exprs[usize(e)].kind {
         Named(_) -> true

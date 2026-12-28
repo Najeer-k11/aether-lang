@@ -26,6 +26,7 @@ const STD: &[(&str, &str)] = &[
     ("std.time", include_str!("../std/std/time.ae")),
     ("std.rt", include_str!("../std/std/rt.ae")),
     ("std.task", include_str!("../std/std/task.ae")),
+    ("std.thread", include_str!("../std/std/thread.ae")),
     ("std.sync", include_str!("../std/std/sync.ae")),
     ("std.env", include_str!("../std/std/env.ae")),
     ("std.log", include_str!("../std/std/log.ae")),

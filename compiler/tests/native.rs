@@ -215,6 +215,133 @@ fn tasks_and_files() {
 }
 
 #[test]
+fn jobs() {
+    compare_all("jobs", cases("jobs"));
+}
+
+/// The pictures of a window belong to its thread.
+#[test]
+fn a_job_cannot_have_an_image() {
+    let src = "import std.{thread, ui}\nmain() {\n    let i = ui.Image.new(1, 1, [0u8; 4])\n    let j = thread.run { i.width }\n    j.join()\n}\n";
+    let problem = native_code(src).err().unwrap();
+    assert!(problem.contains("`i` contains a `Image`, which can't go to another thread"), "{problem}");
+}
+
+/// Runs a program with a window that nobody sees. `None`: there can't be one.
+fn in_a_window(name: &str) -> Option<(String, String)> {
+    let cc = compiler()?;
+    let src = fs::read_to_string(format!("{HERE}/tests/programs/{name}.ae")).unwrap();
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    if compile(cc, &native_code(&src).unwrap(), &to).is_err() {
+        eprintln!("skipped: the libraries for windows aren't installed");
+        return None;
+    }
+    let got = Command::new("timeout").arg("20").arg(&to).env("SDL_VIDEODRIVER", "offscreen").output().unwrap();
+    let _ = fs::remove_file(&to);
+    let (out, err) = (String::from_utf8_lossy(&got.stdout).into_owned(), String::from_utf8_lossy(&got.stderr).into_owned());
+    if out.starts_with("no graphics") {
+        eprintln!("skipped: {out}");
+        return None;
+    }
+    Some((out, err))
+}
+
+/// A job that is done wakes a window that rests, and can't draw itself.
+#[test]
+fn a_window_sees_finished_jobs() {
+    let Some((out, err)) = in_a_window("window_jobs") else { return };
+    assert_eq!(out, "result 7, few frames: true\n", "{err}");
+    assert!(err.contains("stopped: there is no window on this thread"), "{err}");
+}
+
+/// So does something that comes through a channel, while the job goes on.
+#[test]
+fn a_window_sees_what_comes_through_a_channel() {
+    let Some((out, err)) = in_a_window("window_channel") else { return };
+    assert_eq!(out, "sum 258, few frames: true\n", "{err}");
+}
+
+/// Where there is only one thread, as on Windows for now, jobs are tasks. They
+/// have to print the same.
+#[test]
+#[cfg(target_os = "linux")]
+fn jobs_on_one_thread() {
+    let Some(cc) = compiler() else { return };
+    let limited_run = |cc: &str, code: &aetherc::native::Compiled, to: &Path| {
+        compile(cc, code, to).unwrap();
+        let got = limited(10, to, "", Path::new("."));
+        (String::from_utf8_lossy(&got.stdout).into_owned(), got.status.code())
+    };
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("one-thread-{}", std::process::id()));
+    for (name, src) in cases("jobs") {
+        if name.ends_with("on Linux") {
+            continue;
+        }
+        let mut code = native_code(&src).unwrap();
+        let usual = limited_run(cc, &code, &to);
+        code.code.insert_str(0, "#define AE_ONE_THREAD\n");
+        assert_eq!(limited_run(cc, &code, &to), usual, "{name}");
+    }
+    let _ = fs::remove_file(&to);
+}
+
+/// Changes programs with jobs at random. Those that are still accepted must
+/// have no races, and the tool that looks for them has to say so. They may
+/// stop, or print something else. `JOB_ROUNDS` sets how many each worker tries.
+#[test]
+#[cfg(target_os = "linux")]
+fn changed_jobs_have_no_races() {
+    let sources: Vec<_> = cases("jobs").into_iter().map(|(_, src)| tokens(&src)).collect();
+    let (rounds, seed) = (number("JOB_ROUNDS", 25), number("FUZZ_SEED", 0));
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("changed-jobs-{}", std::process::id()));
+    fs::create_dir_all(&base).unwrap();
+    let watched = |src: &str, to: &Path| {
+        let Ok(code) = native_code(src) else { return false };
+        let mut command = Command::new("gcc");
+        command.args(aetherc::native::FLAGS).args(["-O1", "-g", "-fsanitize=thread", "-o"]).arg(to).args(["-x", "c", "-", "-lm"]);
+        let Ok(mut child) = command.stdin(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+        child.stdin.take().unwrap().write_all(code.code.as_bytes()).unwrap();
+        child.wait().unwrap().success()
+    };
+    if !watched("main() { }", &base.join("empty")) {
+        return eprintln!("skipped: gcc with ThreadSanitizer isn't installed");
+    }
+    let (wrong, ran) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for worker in 0..8u64 {
+            let (sources, base, wrong, ran, watched) = (&sources, &base, &wrong, &ran, &watched);
+            s.spawn(move || {
+                let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed * 8 + worker + 1));
+                let program = base.join(worker.to_string());
+                for round in 0..rounds {
+                    let mut t = sources[rng.below(sources.len())].clone();
+                    for _ in 0..rng.below(3) {
+                        change(&mut t, &mut rng);
+                    }
+                    let src: String = t.into_iter().map(|t| t.1).collect();
+                    if !watched(&src, &program) {
+                        continue;
+                    }
+                    let got = limited(5, &program, "", base);
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    let errors = String::from_utf8_lossy(&got.stderr).into_owned();
+                    // 0: done, 101: stopped by a mistake, 124: takes too long
+                    if errors.contains("ThreadSanitizer") || !matches!(got.status.code(), Some(0 | 101 | 124)) {
+                        wrong.lock().unwrap().push(format!("==== {seed}_{worker}_{round} {}\n{src}\n{errors}", got.status));
+                    }
+                }
+            });
+        }
+    });
+    let _ = fs::remove_dir_all(&base);
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} programs are wrong\n{}", wrong.len(), wrong.join("\n"));
+    let ran = ran.into_inner();
+    println!("{ran} of {} changed programs ran", rounds * 8);
+    assert!(ran as u64 >= rounds, "too few programs were accepted: {ran}");
+}
+
+#[test]
 fn programs() {
     compare_all("programs", cases("programs"));
 }

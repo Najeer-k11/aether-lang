@@ -2,6 +2,7 @@
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
 #ifdef _WIN32
+#define AE_ONE_THREAD // for now; tests define it on Linux, too
 #define _CRT_RAND_S
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
@@ -15,7 +16,9 @@
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -514,11 +517,62 @@ typedef struct { void* ptr; uint32_t type; } ae_any;
 typedef struct { i128 lo, hi; bool has_lo, has_hi; } ae_range;
 typedef struct { uint32_t index, generation; } ae_handle;
 
+// ---- Threads --------------------------------------------------------------
+
+// `AE_LOCAL`: each thread has its own. All other variables are only read once
+// the program has started, or are atomic, or belong to a lock.
+#ifdef _WIN32
+// There is only one thread yet.
+#define AE_LOCAL
+typedef char ae_lock;
+static inline void ae_take_lock(ae_lock* l) { (void)l; }
+static inline bool ae_try_lock(ae_lock* l) { (void)l; return true; }
+static inline void ae_give_lock(ae_lock* l) { (void)l; }
+#define ae_others 0
+#define ae_busy_others 0
+#else
+#define AE_LOCAL _Thread_local
+typedef pthread_mutex_t ae_lock; // all zeros: nobody has it
+static inline void ae_take_lock(ae_lock* l) { pthread_mutex_lock(l); }
+static inline bool ae_try_lock(ae_lock* l) { return !pthread_mutex_trylock(l); }
+static inline void ae_give_lock(ae_lock* l) { pthread_mutex_unlock(l); }
+static int ae_other_threads; // how many there are besides the first one
+#define ae_others __atomic_load_n(&ae_other_threads, __ATOMIC_ACQUIRE)
+// Jobs that aren't done, and threads that aren't there for jobs. When there
+// are none, no other thread can wake a task of this one.
+static int ae_busy;
+#define ae_busy_others __atomic_load_n(&ae_busy, __ATOMIC_ACQUIRE)
+#endif
+
+// A constant or `static` is computed when it is first used, by one thread. It
+// can need others, so the thread that has the lock may come again.
+static ae_lock ae_values;
+static AE_LOCAL int ae_values_depth;
+
+static inline bool ae_is_made(const bool* done) { return __atomic_load_n(done, __ATOMIC_ACQUIRE); }
+
+static void ae_end_make(void) {
+    if (!--ae_values_depth) ae_give_lock(&ae_values);
+}
+
+// Whether the caller has to compute it, and then to call `ae_made`
+__attribute__((cold, noinline)) static bool ae_make(const bool* done) {
+    if (!ae_values_depth++) ae_take_lock(&ae_values);
+    if (!ae_is_made(done)) return true;
+    ae_end_make();
+    return false;
+}
+
+static void ae_made(bool* done) {
+    __atomic_store_n(done, true, __ATOMIC_RELEASE);
+    ae_end_make();
+}
+
 // ---- Output and stopping --------------------------------------------------
 
-static struct { char* data; size_t len, cap; bool lines; } ae_out;
+static struct { ae_lock lock; char* data; size_t len, cap; bool lines; } ae_out;
 // `out` parameters of the next call that have no old value to clean up
-static uint64_t ae_without;
+static AE_LOCAL uint64_t ae_without;
 
 static void ae_write_all(int fd, const char* p, size_t n) {
     while (n > 0) {
@@ -530,13 +584,34 @@ static void ae_write_all(int fd, const char* p, size_t n) {
     }
 }
 
-static void ae_flush(void) {
+// Only for those who have the lock
+static void ae_flush_now(void) {
     ae_write_all(1, ae_out.data, ae_out.len);
     ae_out.len = 0;
 }
 
+static void ae_flush(void) {
+    ae_take_lock(&ae_out.lock);
+    ae_flush_now();
+    ae_give_lock(&ae_out.lock);
+}
+
+// Before the program stops halfway. Whoever has the lock may never give it
+// back, for example if it is this thread.
+static void ae_flush_last(void) {
+    for (int i = 0; i < 100; i++) {
+        if (ae_try_lock(&ae_out.lock)) {
+            ae_flush_now();
+            ae_give_lock(&ae_out.lock);
+            return;
+        }
+        struct timespec t = {0, 1000000};
+        nanosleep(&t, 0);
+    }
+}
+
 AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(const char* at, const char* message, ...) {
-    ae_flush();
+    ae_flush_last();
     fputs("stopped: ", stderr);
     va_list list;
     va_start(list, message);
@@ -552,7 +627,10 @@ AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(cons
 // Blocks of up to 512 bytes come from pages that hold only one size. All pages
 // are in one range of addresses, so freeing a block needs no size. A freed
 // block is used again for the same size. Larger blocks come from `malloc`.
-// There are no locks, because tasks take turns on one thread.
+//
+// Each thread has its own pages and its own freed blocks, so there are no
+// locks. A block may be freed by another thread than the one whose page it is
+// in. Those are collected, and given back many at a time, for everybody.
 #define AE_SMALL 512
 #define AE_PAGE ((size_t)1 << 16)
 #define AE_PAGES ((size_t)1 << 20)
@@ -568,26 +646,82 @@ AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(cons
 #endif
 #endif
 
-typedef struct { void* free; char *next, *end; } ae_blocks;
-static ae_blocks ae_sizes[AE_SMALL / 16 + 1];
+typedef struct { void* free; char *next, *end; } ae_blocks; // up to `end`, the newest page was never used
+static AE_LOCAL ae_blocks ae_sizes[AE_SMALL / 16 + 1];
+// Freed here, but from the pages of others
+static AE_LOCAL struct { void* first; size_t count; } ae_away[AE_SMALL / 16 + 1];
+static AE_LOCAL uint32_t ae_me; // the number of this thread, times 256
+// Blocks for whoever needs some, in chains of up to `AE_AWAY`. The first block
+// of each also has the place of the next chain.
+static void* ae_given[AE_SMALL / 16 + 1]; // atomic, but only changed with the lock
+static ae_lock ae_given_lock;
 static char* ae_small;
-static size_t ae_small_used;
-static uint8_t ae_page_size[AE_PAGES]; // in units of 16 bytes
+static size_t ae_small_used; // atomic
+static uint32_t ae_pages[AE_PAGES]; // the size in units of 16 bytes, and from bit 8 on whose it is
+
+#define AE_AWAY 256
+
+// Puts a chain of blocks where everybody can take it.
+static void ae_give(size_t c, void* chain) {
+    ae_take_lock(&ae_given_lock);
+    ((void**)chain)[1] = ae_given[c];
+    __atomic_store_n(&ae_given[c], chain, __ATOMIC_RELAXED);
+    ae_give_lock(&ae_given_lock);
+}
+
+static void* ae_take_given(size_t c) {
+    if (!__atomic_load_n(&ae_given[c], __ATOMIC_RELAXED)) return 0;
+    ae_take_lock(&ae_given_lock);
+    void* chain = ae_given[c];
+    if (chain) __atomic_store_n(&ae_given[c], ((void**)chain)[1], __ATOMIC_RELAXED);
+    ae_give_lock(&ae_given_lock);
+    return chain;
+}
+
+__attribute__((noinline)) static void ae_free_away(void* p, size_t c) {
+    *(void**)p = ae_away[c].first;
+    ae_away[c].first = p;
+    if (++ae_away[c].count < AE_AWAY) return;
+    ae_give(c, p);
+    ae_away[c].first = 0;
+    ae_away[c].count = 0;
+}
+
+// The place of a new page, or `SIZE_MAX`
+static size_t ae_new_page(void) {
+    size_t at = __atomic_load_n(&ae_small_used, __ATOMIC_RELAXED);
+    do if (at >= AE_PAGE * AE_PAGES) return SIZE_MAX;
+    while (!__atomic_compare_exchange_n(&ae_small_used, &at, at + AE_PAGE, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return AE_TAKE(ae_small + at, AE_PAGE) ? at : SIZE_MAX;
+}
 
 __attribute__((noinline, malloc)) static void* ae_alloc_more(size_t n) {
 #ifndef AE_ONLY_MALLOC
     if (n <= AE_SMALL) {
+        // The first thread comes here before it starts others.
         if (!ae_small) {
             char* m = mmap(0, AE_PAGE * AE_PAGES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             ae_small = m == MAP_FAILED ? (char*)1 : m;
         }
-        if (ae_small != (char*)1 && ae_small_used < AE_PAGE * AE_PAGES && AE_TAKE(ae_small + ae_small_used, AE_PAGE)) {
-            size_t c = (n + 15) / 16 + !n, size = c * 16;
-            char* page = ae_small + ae_small_used;
-            ae_page_size[ae_small_used / AE_PAGE] = (uint8_t)c;
-            ae_small_used += AE_PAGE;
-            ae_sizes[c].next = page + size;
-            ae_sizes[c].end = page + AE_PAGE / size * size;
+        size_t c = (n + 15) / 16 + !n, size = c * 16;
+        ae_blocks* b = &ae_sizes[c];
+        void* p = ae_away[c].first;
+        if (p) {
+            ae_away[c].first = 0;
+            ae_away[c].count = 0;
+        } else {
+            p = ae_take_given(c);
+        }
+        if (p) {
+            b->free = *(void**)p;
+            return p;
+        }
+        size_t at = ae_small == (char*)1 ? SIZE_MAX : ae_new_page();
+        if (at != SIZE_MAX) {
+            char* page = ae_small + at;
+            ae_pages[at / AE_PAGE] = (uint32_t)c | ae_me;
+            b->next = page + size;
+            b->end = page + AE_PAGE / size * size;
             return page;
         }
     }
@@ -621,8 +755,14 @@ static inline void* ae_alloc(size_t n) {
 static inline void ae_free(void* p) {
 #ifndef AE_ONLY_MALLOC
     size_t at = (size_t)((uintptr_t)p - (uintptr_t)ae_small);
-    if (AE_LIKELY(at < ae_small_used)) {
-        ae_blocks* b = &ae_sizes[ae_page_size[at / AE_PAGE]];
+    if (AE_LIKELY(at < __atomic_load_n(&ae_small_used, __ATOMIC_RELAXED))) {
+        // Only the size is left if the page belongs to this thread.
+        uint32_t c = ae_pages[at / AE_PAGE] ^ ae_me;
+        if (AE_UNLIKELY(c > 255)) {
+            ae_free_away(p, c & 255);
+            return;
+        }
+        ae_blocks* b = &ae_sizes[c];
         *(void**)p = b->free;
         b->free = p;
         return;
@@ -631,12 +771,34 @@ static inline void ae_free(void* p) {
     free(p);
 }
 
+// A thread ends: others can use its blocks.
+static void ae_leave_memory(void) {
+    for (size_t c = 1; c <= AE_SMALL / 16; c++) {
+        ae_blocks* b = &ae_sizes[c];
+        for (; b->next != b->end; b->next += c * 16) {
+            *(void**)b->next = b->free;
+            b->free = b->next;
+        }
+        if (ae_away[c].first) ae_give(c, ae_away[c].first);
+        ae_away[c].first = 0;
+        ae_away[c].count = 0;
+        for (void* first; (first = b->free);) {
+            void* last = first;
+            for (int i = 1; i < AE_AWAY && *(void**)last; i++) last = *(void**)last;
+            b->free = *(void**)last;
+            *(void**)last = 0;
+            ae_give(c, first);
+        }
+        *b = (ae_blocks){0};
+    }
+}
+
 // The result is 0 if there is no memory.
 static void* ae_resize(void* p, size_t n) {
 #ifndef AE_ONLY_MALLOC
     size_t at = (size_t)((uintptr_t)p - (uintptr_t)ae_small);
-    if (at < ae_small_used) {
-        size_t size = (size_t)ae_page_size[at / AE_PAGE] * 16;
+    if (at < __atomic_load_n(&ae_small_used, __ATOMIC_RELAXED)) {
+        size_t size = (size_t)(ae_pages[at / AE_PAGE] & 255) * 16;
         if (n <= size && n > size / 2) return p;
         void* to = ae_alloc(n);
         memcpy(to, p, n < size ? n : size);
@@ -657,6 +819,61 @@ static void* ae_zeroed(size_t n) {
 static void* ae_box(const void* value, size_t n) {
     void* p = ae_alloc(n);
     memcpy(p, value, n);
+    return p;
+}
+
+// ---- Atomics --------------------------------------------------------------
+
+// The value of an `Atomic` has a block of its own, so it is aligned. The order
+// that the program asks for is the least that it needs; this is always the
+// strongest one. What doesn't fit into 8 bytes shares one lock.
+static ae_lock ae_large_cells;
+
+static inline void ae_load(void* cell, void* to, size_t n) {
+#define AE_CELL(T) { T x = __atomic_load_n((T*)cell, __ATOMIC_SEQ_CST); memcpy(to, &x, sizeof x); return; }
+    switch (n) {
+        case 0: return;
+        case 1: AE_CELL(uint8_t)
+        case 2: AE_CELL(uint16_t)
+        case 4: AE_CELL(uint32_t)
+        case 8: AE_CELL(uint64_t)
+    }
+#undef AE_CELL
+    ae_take_lock(&ae_large_cells);
+    memcpy(to, cell, n);
+    ae_give_lock(&ae_large_cells);
+}
+
+// Stores `new` if the cell still has `old`. Otherwise `old` gets what it has.
+static inline bool ae_replace(void* cell, void* old, const void* new, size_t n) {
+#define AE_CELL(T) { \
+        T x, y; memcpy(&x, old, sizeof x); memcpy(&y, new, sizeof y); \
+        bool same = __atomic_compare_exchange_n((T*)cell, &x, y, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+        memcpy(old, &x, sizeof x); return same; \
+    }
+    switch (n) {
+        case 0: return true;
+        case 1: AE_CELL(uint8_t)
+        case 2: AE_CELL(uint16_t)
+        case 4: AE_CELL(uint32_t)
+        case 8: AE_CELL(uint64_t)
+    }
+#undef AE_CELL
+    ae_take_lock(&ae_large_cells);
+    bool same = !memcmp(cell, old, n);
+    memcpy(same ? cell : old, same ? new : cell, n);
+    ae_give_lock(&ae_large_cells);
+    return same;
+}
+
+static inline void ae_swap(void* cell, const void* new, void* old, size_t n) {
+    ae_load(cell, old, n);
+    while (!ae_replace(cell, old, new, n)) {}
+}
+
+static void* ae_box_cell(void* cell, size_t n) {
+    void* p = ae_alloc(n);
+    ae_load(cell, p, n);
     return p;
 }
 
@@ -705,8 +922,9 @@ static ae_vec ae_owned_text(ae_slice s) {
 }
 
 static void ae_print(ae_slice s) {
+    ae_take_lock(&ae_out.lock);
     if (ae_out.len + s.len + 1 > ae_out.cap) {
-        ae_flush();
+        ae_flush_now();
         if (s.len + 1 > ae_out.cap) {
             ae_out.cap = s.len + 1 < 1 << 16 ? 1 << 16 : s.len + 1;
             ae_free(ae_out.data);
@@ -716,7 +934,8 @@ static void ae_print(ae_slice s) {
     if (s.len) memcpy(ae_out.data + ae_out.len, s.ptr, s.len);
     ae_out.len += s.len;
     ae_out.data[ae_out.len++] = '\n';
-    if (ae_out.lines) ae_flush();
+    if (ae_out.lines) ae_flush_now();
+    ae_give_lock(&ae_out.lock);
 }
 
 static void ae_print_error(ae_slice s) {
@@ -1372,15 +1591,20 @@ typedef struct { void* code; ae_env* env; } ae_fn;
 // For functions that return views but keep nothing. It is never freed.
 static ae_env ae_only_views = {SIZE_MAX / 2, 0, true};
 
+// Constants can have function values, so several threads may count them.
+static inline size_t ae_count(size_t* count, size_t by) {
+    return ae_others ? __atomic_add_fetch(count, by, __ATOMIC_ACQ_REL) : (*count += by);
+}
+
 static inline bool ae_views(ae_fn f) { return f.env && f.env->views; }
 
 static inline ae_fn ae_keep_fn(ae_fn f) {
-    if (f.env) f.env->count++;
+    if (f.env) ae_count(&f.env->count, 1);
     return f;
 }
 
 static inline void ae_drop_fn(ae_fn* f) {
-    if (f->env && --f->env->count == 0) {
+    if (f->env && !ae_count(&f->env->count, (size_t)-1)) {
         if (f->env->drop) f->env->drop(f->env);
         ae_free(f->env);
     }
@@ -1801,11 +2025,20 @@ static bool ae_unlink(ae_slice path) {
 
 // ---- Tasks ----------------------------------------------------------------
 
-// All tasks take turns on one thread. Each has a stack of its own, and goes
-// on until it has to wait. Whoever is ready runs in the order of the
-// numbers, round after round.
+// The tasks of a thread take turns, and never move to another one. Each has a
+// stack of its own, and goes on until it has to wait. Whoever is ready runs in
+// the order of the numbers, round after round.
 
 typedef struct ae_task ae_task;
+
+// How other threads reach the tasks of this one
+typedef struct {
+    ae_lock lock;
+    ae_task* mail; // tasks that others want to wake
+    int bell;      // rings when there is mail and the thread sleeps
+    int news;      // rings when a job of this thread is done, or -1; belongs to `ae_news_lock`
+    bool sleeps;
+} ae_thread;
 
 // Someone who waits for something. The list is in the thing itself.
 typedef struct ae_waiter {
@@ -1831,7 +2064,25 @@ typedef struct {
     bool fallible;
 } ae_task_kind;
 
-typedef struct ae_stack { ucontext_t context; struct ae_stack* next; char* memory; } ae_stack;
+typedef struct ae_stack { ucontext_t context; struct ae_stack* next; char* memory; void* fiber; } ae_stack;
+
+// The tool that looks for races has to know about stacks.
+#if defined(__SANITIZE_THREAD__)
+#define AE_WATCHED
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define AE_WATCHED
+#endif
+#endif
+#ifdef AE_WATCHED
+void* __tsan_get_current_fiber(void);
+void* __tsan_create_fiber(unsigned);
+void __tsan_destroy_fiber(void*);
+void __tsan_switch_to_fiber(void*, unsigned);
+#define AE_GO_TO(s) (((s)->fiber ? 0 : ((s)->fiber = __tsan_create_fiber(0))), __tsan_switch_to_fiber((s)->fiber, 0))
+#else
+#define AE_GO_TO(s) ((void)0)
+#endif
 
 struct ae_task {
     size_t count;
@@ -1841,7 +2092,8 @@ struct ae_task {
     ae_fn f;
     int64_t id;
     ae_stack* stack;
-    ae_task* next; // in its scope
+    ae_task* next;   // in its scope, or in `ae_loose`
+    ae_task* before; // in `ae_loose`
     ae_queue finished;
     ae_scope* scopes; // from the innermost one on
     ae_limit* limits;
@@ -1849,17 +2101,25 @@ struct ae_task {
     int64_t wake;
     size_t timer; // its place in the list of timers, plus one
     int shield;   // while this isn't 0, nothing can stop it
+    ae_thread* thread;
+    ae_task* mail; // the next one in the mail of its thread
+    bool mailed;
     bool done, cancelled, queued, has;
+    bool is_job; // with AE_ONE_THREAD: nobody minds if it fails
     _Alignas(16) char result[];
 };
 
-static ae_task ae_first_task = {.count = 1};
-static ae_task* ae_current = &ae_first_task;
+static ae_thread ae_first_thread = {.bell = -1, .news = -1};
+// The job that this thread works on. Its flag is atomic.
+static AE_LOCAL const bool* ae_job_cancelled;
+static AE_LOCAL ae_thread* ae_here;
+static AE_LOCAL ae_task ae_first_task;
+static AE_LOCAL ae_task* ae_current;
 // The current task takes down its calls: every function cleans up and returns.
-static bool ae_unwinding;
-static int64_t ae_position = 0, ae_task_count = 0;
-static ae_stack *ae_spare_stacks, *ae_left_stack;
-static int ae_events = -1, ae_socket_waits = 0;
+static AE_LOCAL bool ae_unwinding;
+static AE_LOCAL int64_t ae_position = 0, ae_task_count = 0;
+static AE_LOCAL ae_stack *ae_spare_stacks, *ae_left_stack;
+static AE_LOCAL int ae_events = -1, ae_socket_waits = 0;
 
 #define AE_NEVER INT64_MAX
 #define AE_TASK_STACK ((size_t)16 << 20)
@@ -1869,7 +2129,7 @@ static int64_t ae_now(void);
 // Tasks that are ready: those that come later in this round, and the others.
 // The smallest number is at the front.
 typedef struct { ae_task** items; size_t len, cap; } ae_heap;
-static ae_heap ae_round, ae_next_round, ae_timers;
+static AE_LOCAL ae_heap ae_round, ae_next_round, ae_timers;
 
 static ae_task** ae_heap_room(ae_heap* h) {
     if (h->len == h->cap) {
@@ -1948,11 +2208,83 @@ static void ae_dequeue(ae_waiter* w) {
     w->queue = 0;
 }
 
+// The list of what this thread waits for
+static void ae_need_events(void) {
+    if (ae_events < 0) ae_events = epoll_create1(EPOLL_CLOEXEC);
+}
+
 // Sockets that became ready wake their tasks.
 static void ae_poll(int milliseconds) {
     struct epoll_event events[64];
     int n = epoll_wait(ae_events, events, 64, milliseconds);
-    for (int i = 0; i < n; i++) ae_wake(events[i].data.ptr);
+    for (int i = 0; i < n; i++) {
+#ifndef _WIN32
+        if (events[i].data.ptr == ae_here) {
+            eventfd_t count;
+            eventfd_read(ae_here->bell, &count);
+            continue;
+        }
+#endif
+        if (events[i].data.ptr) ae_wake(events[i].data.ptr);
+    }
+}
+
+static inline bool ae_job_is_cancelled(void) {
+#ifdef AE_ONE_THREAD
+    if (ae_current->is_job) return ae_current->cancelled;
+#endif
+    return AE_UNLIKELY(ae_job_cancelled != 0) && __atomic_load_n(ae_job_cancelled, __ATOMIC_RELAXED);
+}
+
+static inline bool ae_has_mail(void) { return __atomic_load_n(&ae_here->mail, __ATOMIC_RELAXED) != 0; }
+
+// Wakes the tasks that other threads want to wake. A task that has finished
+// must not be in there any more: call this before one is freed.
+static void ae_read_mail(void) {
+    ae_take_lock(&ae_here->lock);
+    if (ae_job_is_cancelled()) ae_first_task.cancelled = true;
+    for (ae_task* t = ae_here->mail; t; t = t->mail) {
+        t->mailed = false;
+        ae_wake(t);
+    }
+    __atomic_store_n(&ae_here->mail, 0, __ATOMIC_RELAXED);
+    ae_give_lock(&ae_here->lock);
+}
+
+#ifndef _WIN32
+// Only for those who have the lock of that thread
+static void ae_ring(ae_thread* there) {
+    if (there->sleeps) eventfd_write(there->bell, 1);
+    there->sleeps = false;
+}
+#endif
+
+// Wakes a task of any thread. It has to be sure that the task doesn't end
+// meanwhile.
+static void ae_wake_there(ae_task* t) {
+    ae_thread* there = t->thread;
+    if (there == ae_here) {
+        ae_wake(t);
+        return;
+    }
+#ifndef _WIN32
+    ae_take_lock(&there->lock);
+    if (!t->mailed) {
+        t->mailed = true;
+        t->mail = there->mail;
+        __atomic_store_n(&there->mail, t, __ATOMIC_RELAXED);
+    }
+    ae_ring(there);
+    ae_give_lock(&there->lock);
+#endif
+}
+
+// Whether the thread can wait for its bell. If there is mail, it can't.
+static bool ae_fall_asleep(void) {
+    ae_take_lock(&ae_here->lock);
+    bool can = ae_here->sleeps = !ae_here->mail;
+    ae_give_lock(&ae_here->lock);
+    return can;
 }
 
 static void ae_expire(void) {
@@ -1966,8 +2298,9 @@ static void ae_expire(void) {
 
 // The next task that is ready
 static ae_task* ae_choose(void) {
-    static unsigned turns;
+    static AE_LOCAL unsigned turns;
     while (true) {
+        if (AE_UNLIKELY(ae_has_mail())) ae_read_mail();
         if (ae_timers.len) ae_expire();
         if (ae_socket_waits && ++turns % 64 == 0) ae_poll(0);
         if (!ae_round.len) {
@@ -1986,7 +2319,10 @@ static ae_task* ae_choose(void) {
         ae_position = -1;
         int64_t left = ae_timers.len ? ae_timers.items[0]->wake - ae_now() : AE_NEVER;
         if (left <= 0) continue;
-        if (ae_socket_waits) {
+        bool others = ae_busy_others;
+        // The last of the others may have left some mail.
+        if (others ? !ae_fall_asleep() : ae_has_mail()) continue;
+        if (ae_socket_waits || others) {
             ae_poll(left == AE_NEVER ? -1 : left > (int64_t)1000000000000 ? 1000000 : (int)((left + 999999) / 1000000));
         } else if (left != AE_NEVER) {
             struct timespec t = {left / 1000000000, left % 1000000000};
@@ -2057,6 +2393,7 @@ static void ae_switch(void) {
     if (next == me) return;
     if (!next->stack) next->stack = ae_new_stack();
     ae_current = next;
+    AE_GO_TO(next->stack);
     swapcontext(&me->stack->context, &next->stack->context);
     ae_arrive();
 }
@@ -2082,6 +2419,7 @@ static void ae_stop_children(ae_scope* until, const char* at) {
 // calls up to the one that set the limit have to return.
 static bool ae_must_stop(const char* at) {
     ae_task* t = ae_current;
+    if (t == &ae_first_task && ae_job_is_cancelled()) t->cancelled = true;
     if (t->shield || !(t->cancelled || t->limits)) return false;
     ae_limit* outermost = 0;
     if (!t->cancelled) {
@@ -2125,7 +2463,7 @@ static bool ae_wait(ae_queue* q, int64_t until, const char* at) {
 // Lets the others go first, for loops that wait for a change.
 static void ae_yield(const char* at) {
     ae_pause();
-    if (ae_must_stop(at) || (!ae_round.len && !ae_next_round.len && !ae_timers.len && !ae_socket_waits)) return;
+    if (ae_must_stop(at) || (!ae_round.len && !ae_next_round.len && !ae_timers.len && !ae_socket_waits && !ae_has_mail())) return;
     ae_wake(ae_current);
     ae_current->waits_at = at;
     ae_switch();
@@ -2146,6 +2484,9 @@ static void ae_release(ae_task* t, const char* at, bool quiet) {
     ae_free(t);
 }
 
+// Tasks outside of a `scope` that the job of this thread has started
+static AE_LOCAL ae_task* ae_loose;
+
 static void ae_task_main(void) {
     ae_arrive();
     ae_task* t = ae_current;
@@ -2154,6 +2495,11 @@ static void ae_task_main(void) {
     t->shield++;
     ae_drop_fn(&t->f);
     t->done = true;
+    if (AE_UNLIKELY(ae_loose != 0) && (t == ae_loose || t->before)) {
+        if (t->before) t->before->next = t->next;
+        else ae_loose = t->next;
+        if (t->next) t->next->before = t->before;
+    }
     bool failed = ae_failed(t);
     for (ae_waiter* w = t->finished.first; w; w = w->after) {
         if (failed && w->failed) *w->failed = true;
@@ -2161,11 +2507,13 @@ static void ae_task_main(void) {
     }
     t->shield--;
     ae_stack* mine = t->stack;
-    ae_release(t, t->at, false);
+    if (AE_UNLIKELY(ae_has_mail())) ae_read_mail();
+    ae_release(t, t->at, t->is_job);
     ae_task* next = ae_choose();
     if (!next->stack) next->stack = ae_new_stack();
     ae_left_stack = mine;
     ae_current = next;
+    AE_GO_TO(next->stack);
     setcontext(&next->stack->context);
 }
 
@@ -2176,13 +2524,29 @@ static ae_task* ae_spawn(const ae_task_kind* kind, ae_fn f, ae_scope* scope, con
     t->at = at;
     t->f = ae_keep_fn(f);
     t->id = ++ae_task_count;
+    t->thread = ae_here;
     if (scope) {
         if (scope->last) scope->last->next = t;
         else scope->first = t;
         scope->last = t;
     }
+    if (!scope && ae_job_cancelled) {
+        t->next = ae_loose;
+        if (ae_loose) ae_loose->before = t;
+        ae_loose = t;
+    }
     ae_wake(t);
     return t;
+}
+
+// The tasks that a job has started end with it.
+static void ae_end_loose(void) {
+    for (ae_task* t = ae_loose; t; t = t->next) ae_cancel(t);
+    for (ae_task* t; (t = ae_loose);) {
+        t->count++;
+        while (!t->done) ae_wait(&t->finished, AE_NEVER, t->at);
+        ae_release(t, t->at, false);
+    }
 }
 
 static void ae_open_scope(ae_scope* s) {
@@ -2243,11 +2607,114 @@ static bool ae_wait_for(ae_task** tasks, size_t n, bool* failed, const char* at)
     return !stopped;
 }
 
+// ---- Mutexes --------------------------------------------------------------
+
+// `held` is 0 if a mutex is free, 1 if someone has it, and 2 if others may
+// wait for that. The lists of those who wait share one lock.
+static ae_lock ae_mutex_waits;
+
+// Returns false if the task has to stop.
+static bool ae_hold(uint32_t* held, ae_queue* waiting, const char* at) {
+    // Most keep it only for a moment, and sleeping takes longer than that.
+    for (int i = 0; i < (ae_others ? 200 : 1); i++) {
+        uint32_t nobody = 0;
+        if (__atomic_compare_exchange_n(held, &nobody, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+        ae_pause();
+    }
+    while (true) {
+        ae_take_lock(&ae_mutex_waits);
+        bool mine = !__atomic_exchange_n(held, 2, __ATOMIC_ACQUIRE);
+        ae_waiter w = {.task = ae_current};
+        if (!mine) ae_enqueue(waiting, &w);
+        ae_give_lock(&ae_mutex_waits);
+        if (mine) return true;
+        bool good = ae_wait(0, AE_NEVER, at);
+        ae_take_lock(&ae_mutex_waits);
+        ae_dequeue(&w);
+        ae_give_lock(&ae_mutex_waits);
+        if (!good) return false;
+    }
+}
+
+static void ae_let_loose(uint32_t* held, ae_queue* waiting) {
+    if (AE_LIKELY(__atomic_exchange_n(held, 0, __ATOMIC_RELEASE) != 2)) return;
+    ae_take_lock(&ae_mutex_waits);
+    for (ae_waiter* w = waiting->first; w; w = w->after) ae_wake_there(w->task);
+    ae_give_lock(&ae_mutex_waits);
+}
+
 // ---- Channels -------------------------------------------------------------
 
-typedef struct { size_t count, first, room; ae_vec items; bool closed; ae_queue senders, receivers; } ae_channel;
+#ifdef _WIN32
+static inline bool ae_has_window(void) { return false; }
+static void ae_ring_window(ae_thread* t) { (void)t; }
+static void ae_ring_own_window(void) {}
+#else
+// What a job or a channel adds to the bell of the window, so that it knows why
+// it rang
+#define AE_NEWS ((eventfd_t)1 << 32)
 
+// For `news` of each thread
+static ae_lock ae_news_lock;
+static AE_LOCAL bool ae_rang; // and the window hasn't heard it yet
+
+static inline bool ae_has_window(void) { return ae_here->news >= 0; }
+
+static void ae_ring_window(ae_thread* t) {
+    ae_take_lock(&ae_news_lock);
+    if (t->news >= 0) eventfd_write(t->news, AE_NEWS);
+    ae_give_lock(&ae_news_lock);
+}
+
+static void ae_ring_own_window(void) {
+    if (ae_rang) return;
+    ae_rang = true;
+    eventfd_write(ae_here->news, AE_NEWS);
+}
+#endif
+
+// Both ends share this, perhaps on two threads. The lock is for all of it.
+typedef struct {
+    ae_lock lock;
+    size_t count, first, room;
+    ae_vec items;
+    bool closed;
+    ae_queue senders, receivers;
+    ae_thread* looked; // the one with a window that found nothing in here
+} ae_channel;
+
+// Another thread can only start or end between two uses, so the lock isn't
+// needed if there is none at the beginning.
+static inline bool ae_lock_channel(ae_channel* c) {
+    bool locked = ae_others;
+    if (AE_UNLIKELY(locked)) ae_take_lock(&c->lock);
+    return locked;
+}
+static inline void ae_unlock_channel(ae_channel* c, bool locked) {
+    if (AE_UNLIKELY(locked)) ae_give_lock(&c->lock);
+}
+
+// Only with the lock, here and in the next three
 static size_t ae_waiting(ae_channel* c) { return c->items.len - c->first; }
+
+static void ae_wake_these(ae_queue* q) {
+    for (ae_waiter* w = q->first; w; w = w->after) ae_wake_there(w->task);
+}
+
+// Draws a new frame if a window has looked for something in vain.
+static void ae_tell_window(ae_channel* c) {
+    if (AE_LIKELY(!c->looked)) return;
+    ae_ring_window(c->looked);
+    c->looked = 0;
+}
+
+static void ae_shut(ae_channel* c) {
+    if (c->closed) return;
+    c->closed = true;
+    ae_wake_these(&c->senders);
+    ae_wake_these(&c->receivers);
+    ae_tell_window(c);
+}
 
 static ae_channel* ae_new_channel(size_t room) {
     ae_channel* c = ae_zeroed(sizeof *c);
@@ -2256,27 +2723,75 @@ static ae_channel* ae_new_channel(size_t room) {
     return c;
 }
 
-// The place for one more item
-static void* ae_put_item(ae_channel* c, size_t size) {
-    if (c->first > 32 && c->first * 2 > c->items.len) {
-        memmove(c->items.data, (char*)c->items.data + c->first * size, ae_waiting(c) * size);
-        c->items.len -= c->first;
-        c->first = 0;
-    }
-    ae_reserve(&c->items, 1, size);
-    ae_wake_all(&c->receivers);
-    return (char*)c->items.data + c->items.len++ * size;
-}
-
-static void* ae_take_item(ae_channel* c, size_t size) {
-    ae_wake_all(&c->senders);
-    return (char*)c->items.data + c->first++ * size;
-}
-
 static void ae_close_channel(ae_channel* c) {
-    c->closed = true;
-    ae_wake_all(&c->senders);
-    ae_wake_all(&c->receivers);
+    bool locked = ae_lock_channel(c);
+    ae_shut(c);
+    ae_unlock_channel(c, locked);
+}
+
+// One end is gone, so nobody has to wait at the other one any more. Returns
+// whether that was the last end: then the caller frees what is left.
+static bool ae_leave_channel(ae_channel* c) {
+    bool locked = ae_lock_channel(c);
+    ae_shut(c);
+    bool last = !--c->count;
+    ae_unlock_channel(c, locked);
+    return last;
+}
+
+// Waits in one of the queues, and gives the lock away meanwhile.
+static bool ae_wait_channel(ae_channel* c, ae_queue* q, bool* locked, const char* at) {
+    ae_waiter w = {.task = ae_current};
+    ae_enqueue(q, &w);
+    ae_unlock_channel(c, *locked);
+    bool good = ae_wait(0, AE_NEVER, at);
+    *locked = ae_lock_channel(c);
+    ae_dequeue(&w);
+    return good;
+}
+
+typedef enum { AE_SENT, AE_CLOSED, AE_STOPPED } ae_sent;
+
+// The channel owns the item only if it was sent.
+static inline ae_sent ae_send_item(ae_channel* c, const void* item, size_t size, const char* at) {
+    bool locked = ae_lock_channel(c);
+    while (!c->closed && ae_waiting(c) >= c->room) {
+        if (ae_wait_channel(c, &c->senders, &locked, at)) continue;
+        ae_unlock_channel(c, locked);
+        return AE_STOPPED;
+    }
+    bool open = !c->closed;
+    if (open) {
+        if (c->first > 32 && c->first * 2 > c->items.len) {
+            memmove(c->items.data, (char*)c->items.data + c->first * size, ae_waiting(c) * size);
+            c->items.len -= c->first;
+            c->first = 0;
+        }
+        ae_reserve(&c->items, 1, size);
+        memcpy((char*)c->items.data + c->items.len++ * size, item, size);
+        ae_wake_these(&c->receivers);
+        ae_tell_window(c);
+    }
+    ae_unlock_channel(c, locked);
+    return open ? AE_SENT : AE_CLOSED;
+}
+
+// Returns false if there is nothing, or if the task has to stop.
+static inline bool ae_receive_item(ae_channel* c, void* to, size_t size, bool waits, const char* at) {
+    bool locked = ae_lock_channel(c), good = true;
+    while (waits && good && !c->closed && !ae_waiting(c)) good = ae_wait_channel(c, &c->receivers, &locked, at);
+    good = good && ae_waiting(c);
+    if (good) {
+        memcpy(to, (char*)c->items.data + c->first++ * size, size);
+        ae_wake_these(&c->senders);
+    }
+    if (AE_UNLIKELY(ae_has_window())) {
+        // Whoever takes only one in a frame needs another frame.
+        if (ae_waiting(c)) ae_ring_own_window();
+        else if (!c->closed) c->looked = ae_here;
+    }
+    ae_unlock_channel(c, locked);
+    return good;
 }
 
 // ---- Network --------------------------------------------------------------
@@ -2332,7 +2847,7 @@ static bool ae_parse_address(ae_slice s, ae_address* out) {
 
 // Waits until something can be done with a socket, which never blocks.
 static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
-    if (ae_events < 0) ae_events = epoll_create1(EPOLL_CLOEXEC);
+    ae_need_events();
     struct epoll_event e = {.events = events | EPOLLONESHOT, .data.ptr = ae_current};
     if (epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e) && epoll_ctl(ae_events, EPOLL_CTL_ADD, fd, &e))
         ae_trap(at, "waiting for this socket isn't possible: %s", strerror(errno));
@@ -2340,7 +2855,8 @@ static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
     bool good = ae_wait(0, AE_NEVER, at);
     ae_socket_waits--;
     // Someone else may have woken this task, so the socket could still do it.
-    e.events = EPOLLONESHOT;
+    // A hang-up is always reported, perhaps when this task isn't there any more.
+    e = (struct epoll_event){.events = EPOLLONESHOT};
     epoll_ctl(ae_events, EPOLL_CTL_MOD, fd, &e);
     return good;
 }
@@ -2348,7 +2864,7 @@ static bool ae_wait_socket(int fd, uint32_t events, const char* at) {
 // Waits until one of these files can be read, or until the time is over.
 static bool ae_wait_files(ae_slice files, int32_t milliseconds, const char* at) {
     const int32_t* fds = files.ptr;
-    if (ae_events < 0) ae_events = epoll_create1(EPOLL_CLOEXEC);
+    ae_need_events();
     for (size_t i = 0; i < files.len; i++) {
         struct epoll_event e = {.events = EPOLLIN | EPOLLONESHOT, .data.ptr = ae_current};
         if (epoll_ctl(ae_events, EPOLL_CTL_ADD, fds[i], &e) && errno != EEXIST)
@@ -2455,7 +2971,7 @@ static int ae_accept(int fd, const char* at) {
 // ---- The start of the program ---------------------------------------------
 
 static size_t ae_stack_size = (size_t)1 << 30;
-static ae_stack ae_first_stack;
+static AE_LOCAL ae_stack ae_first_stack;
 static int ae_argc;
 static char** ae_argv;
 static struct timespec ae_started;
@@ -2476,6 +2992,15 @@ static bool ae_sleep(int64_t n, const char* at) {
     return true;
 }
 
+// What each thread needs before it can run anything
+static void ae_settle(ae_thread* t) {
+    ae_here = t;
+    ae_first_task.count = 1;
+    ae_first_task.thread = t;
+    ae_first_task.stack = &ae_first_stack;
+    ae_current = &ae_first_task;
+}
+
 #ifdef _WIN32
 static LONG CALLBACK ae_on_fault(EXCEPTION_POINTERS* info) {
     DWORD what = info->ExceptionRecord->ExceptionCode;
@@ -2483,7 +3008,7 @@ static LONG CALLBACK ae_on_fault(EXCEPTION_POINTERS* info) {
     if (!full && what != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     const char* message = full ? "stopped: the stack is full: the calls are nested too deeply\n"
                                : "internal error: this program used memory that it must not use\n";
-    ae_flush();
+    ae_flush_last();
     ae_write_all(2, message, strlen(message));
     _exit(full ? 101 : 102);
 }
@@ -2503,6 +3028,7 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     for (int i = 0; i < argc; i++) argv[i] = ae_w32_narrow(wide[i]);
     ae_argc = argc;
     ae_argv = argv;
+    ae_settle(&ae_first_thread);
     ae_make_seed();
     // Or every `\n` would become `\r\n`.
     for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
@@ -2514,21 +3040,37 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_main_context = ConvertThreadToFiber(0);
     ae_first_stack.context = CreateFiberEx(0, ae_stack_size, FIBER_FLAG_FLOAT_SWITCH, ae_w32_program, (void*)program);
     if (!ae_main_context || !ae_first_stack.context) ae_trap("start", "there is no memory for the stack");
-    ae_first_task.stack = &ae_first_stack;
     SwitchToFiber(ae_first_stack.context);
     ae_flush();
     return ae_status;
 }
 #else
+#ifdef AE_WATCHED
+static ae_stack ae_watched_start;
+static void (*ae_watched_program)(void);
+// It begins on one stack and ends on another, so the tool must not count its
+// calls: one too few on the first stack made it write outside of its memory.
+#ifdef __clang__
+__attribute__((disable_sanitizer_instrumentation))
+#else
+__attribute__((no_sanitize_thread))
+#endif
+static void ae_run_watched(void) {
+    ae_watched_program();
+    AE_GO_TO(&ae_watched_start);
+}
+#endif
+
 static void ae_on_fault(int signal, siginfo_t* info, void* context) {
     (void)context;
     char* at = info->si_addr;
     // The page below the stack is never used on purpose.
-    char* end = ae_current->stack ? ae_current->stack->memory : 0;
+    // Threads of C libraries have no task.
+    char* end = ae_current && ae_current->stack ? ae_current->stack->memory : 0;
     bool full = signal == SIGSEGV && end && at >= end - (1 << 20) && at < end + (1 << 20);
     const char* message = full ? "stopped: the stack is full: the calls are nested too deeply\n"
                                : "internal error: this program used memory that it must not use\n";
-    ae_flush();
+    ae_flush_last();
     ae_write_all(2, message, strlen(message));
     _exit(full ? 101 : 102);
 }
@@ -2536,6 +3078,7 @@ static void ae_on_fault(int signal, siginfo_t* info, void* context) {
 static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_argc = argc;
     ae_argv = argv;
+    ae_settle(&ae_first_thread);
     ae_make_seed();
     ae_out.lines = isatty(1);
     atexit(ae_flush); // a C function may end the program
@@ -2552,16 +3095,357 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     if (memory == MAP_FAILED) ae_trap("start", "there is no memory for the stack");
     mprotect(memory, 1 << 16, PROT_NONE);
     ae_first_stack.memory = memory;
-    ae_first_task.stack = &ae_first_stack;
     ucontext_t* start = &ae_first_stack.context;
     getcontext(start);
     start->uc_stack.ss_sp = memory;
     start->uc_stack.ss_size = ae_stack_size;
     start->uc_link = &ae_main_context;
     makecontext(start, program, 0);
+#ifdef AE_WATCHED
+    ae_watched_program = program;
+    ae_watched_start.fiber = __tsan_get_current_fiber();
+    makecontext(start, ae_run_watched, 0);
+#endif
+    AE_GO_TO(&ae_first_stack);
     swapcontext(&ae_main_context, start);
     ae_flush();
+    if (ae_busy_others) {
+        // Nobody waits for jobs. C libraries must not clean up while they work.
+        fflush(stdout);
+        _exit(ae_status);
+    }
     return ae_status;
+}
+
+// ---- Other threads --------------------------------------------------------
+
+typedef struct { ae_thread thread; void (*run)(void*); void* with; bool counts; } ae_start_of_thread;
+
+// What this thread has in each `static var`, from the last one on
+typedef struct ae_own_value { struct ae_own_value* next; void* value; void (*drop)(void*); } ae_own_value;
+static AE_LOCAL ae_own_value* ae_own_values;
+
+
+// Each thread has a bell from when there are several.
+static bool ae_need_bell(void) {
+    if (ae_here->bell >= 0) return true;
+    ae_need_events();
+    ae_here->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    struct epoll_event e = {.events = EPOLLIN, .data.ptr = ae_here};
+    return ae_here->bell >= 0 && !epoll_ctl(ae_events, EPOLL_CTL_ADD, ae_here->bell, &e);
+}
+
+// If the first thread waits, it may be the only one left.
+static void ae_less_busy(void) {
+    if (__atomic_sub_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL)) return;
+    ae_take_lock(&ae_first_thread.lock);
+    ae_ring(&ae_first_thread);
+    ae_give_lock(&ae_first_thread.lock);
+}
+
+static void* ae_thread_main(void* p) {
+    static uint32_t threads;
+    ae_start_of_thread* s = p;
+    // Numbers can come again after very many threads. That does no harm: they
+    // only say where a freed block should go.
+    ae_me = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED) << 8;
+    ae_settle(&s->thread);
+    pthread_attr_t a;
+    size_t size;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, (void**)&ae_first_stack.memory, &size);
+        pthread_attr_destroy(&a);
+    }
+#ifdef AE_WATCHED
+    ae_first_stack.fiber = __tsan_get_current_fiber();
+#endif
+    // For the message that the stack is full
+    stack_t other = {.ss_sp = malloc(1 << 16), .ss_size = 1 << 16};
+    if (!other.ss_sp || !ae_need_bell()) ae_trap("threads", "there is no memory for one more thread");
+    sigaltstack(&other, 0);
+
+    s->run(s->with);
+
+    for (ae_own_value* v; (v = ae_own_values);) {
+        ae_own_values = v->next;
+        v->drop(v->value);
+        ae_free(v);
+    }
+    ae_arrive();
+    if (ae_has_mail()) ae_read_mail();
+    for (ae_stack* s; (s = ae_spare_stacks);) {
+        ae_spare_stacks = s->next;
+#ifdef AE_WATCHED
+        if (s->fiber) __tsan_destroy_fiber(s->fiber);
+#endif
+        munmap(s->memory, AE_TASK_STACK);
+    }
+    ae_heap* heaps[] = {&ae_round, &ae_next_round, &ae_timers};
+    for (int i = 0; i < 3; i++) if (heaps[i]->items) ae_free(heaps[i]->items);
+    close(ae_here->bell);
+    close(ae_events);
+    stack_t none = {.ss_flags = SS_DISABLE};
+    sigaltstack(&none, 0);
+    free(other.ss_sp);
+    ae_leave_memory();
+    bool counts = s->counts;
+    free(s);
+    if (counts) ae_less_busy();
+    __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+    return 0;
+}
+
+// Runs a function on a thread of its own. Returns false if there can't be one
+// more. `counts`: whether it is busy as long as it is there.
+static bool ae_start_thread(void (*run)(void*), void* with, bool counts) {
+    ae_start_of_thread* s = calloc(1, sizeof *s);
+    if (!s || !ae_need_bell()) {
+        free(s);
+        return false;
+    }
+    *s = (ae_start_of_thread){{.bell = -1, .news = -1}, run, with, counts};
+    ae_free(ae_alloc(1)); // so that the range for small blocks is there
+    __atomic_add_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+    if (counts) __atomic_add_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, AE_TASK_STACK);
+    pthread_t id;
+    bool good = !pthread_create(&id, &a, ae_thread_main, s);
+    pthread_attr_destroy(&a);
+    if (good) return true;
+    __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+    if (counts) __atomic_sub_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
+    free(s);
+    return false;
+}
+#endif
+
+// A `static var` of a thread has got its value.
+static void ae_keep_own(void* value, void (*drop)(void*)) {
+#ifndef _WIN32
+    if (ae_here == &ae_first_thread) return; // the end of the program frees it
+    ae_own_value* v = ae_alloc(sizeof *v);
+    *v = (ae_own_value){ae_own_values, value, drop};
+    ae_own_values = v;
+#endif
+}
+
+// ---- Jobs -----------------------------------------------------------------
+
+#ifdef AE_ONE_THREAD
+// A job is a task of the same thread, so it goes on while the others wait.
+typedef ae_task ae_job;
+
+static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
+    (void)alone;
+    ae_job* j = ae_spawn(kind, f, 0, at);
+    j->is_job = true;
+    ae_drop_fn(&f); // it was moved here, and the task has its own share
+    return j;
+}
+static bool ae_take_result(ae_job* j, void* to) {
+    if (!j->done || !j->has) return false;
+    memcpy(to, j->result, j->kind->size);
+    j->has = false;
+    return true;
+}
+static void ae_cancel_job(ae_job* j) { ae_cancel(j); }
+static void ae_leave_job(ae_job* j) {
+    ae_cancel(j);
+    ae_release(j, j->at, true);
+}
+static bool ae_join_job(ae_job* j, const char* at) {
+    while (!j->done) if (!ae_wait(&j->finished, AE_NEVER, at)) return false;
+    return true;
+}
+__attribute__((used)) static bool ae_sys_in_job(void) { return false; }
+__attribute__((used)) static void ae_sys_news(int bell) { (void)bell; }
+__attribute__((used)) static bool ae_sys_heard(void) { return false; }
+#else
+// `thread.run`. The thread that starts a job and the one that works on it
+// share this. The last one to let go of it frees it.
+typedef struct ae_job {
+    struct ae_job* next;  // in line
+    ae_thread* home;      // where it was started, or null if nobody wants the result any more
+    ae_task* joiner;      // who waits for it there
+    ae_task* runs_on;     // while someone works on it
+    int holders;
+    bool done, cancelled; // atomic, but only changed with the lock
+    ae_task task;         // never runs as a task: it has the block and the result
+} ae_job;
+
+static void ae_free_job(ae_job* j) {
+    if (j->task.has && j->task.kind->drop) j->task.kind->drop(j->task.result);
+    ae_free(j);
+}
+
+// The current thread does the work.
+static void ae_do_job(ae_job* j) {
+    ae_task* t = ae_current;
+    j->task.kind->run(&j->task);
+    ae_unwinding = false;
+    t->shield++;
+    ae_end_loose();
+    ae_drop_fn(&j->task.f);
+    t->shield--;
+}
+
+static bool ae_job_is_done(ae_job* j) { return __atomic_load_n(&j->done, __ATOMIC_ACQUIRE); }
+
+static bool ae_take_result(ae_job* j, void* to) {
+    if (!ae_job_is_done(j) || !j->task.has) return false;
+    memcpy(to, j->task.result, j->task.kind->size);
+    j->task.has = false;
+    return true;
+}
+
+static ae_job* ae_new_job(const ae_task_kind* kind, ae_fn f, const char* at) {
+    ae_job* j = ae_zeroed(sizeof *j + kind->size);
+    j->task.kind = kind;
+    j->task.at = at;
+    j->task.f = f; // it was moved here, so only one thread counts its owners
+    j->home = ae_here;
+    j->holders = 2;
+    return j;
+}
+
+static struct {
+    ae_lock lock; // for all of this, and for what all jobs have
+    pthread_cond_t more;
+    ae_job *first, *last; // in line
+    int queued, threads, idle;
+} ae_jobs;
+
+// Only with the lock
+static void ae_stop_job(ae_job* j) {
+    if (j->cancelled || j->done) return;
+    __atomic_store_n(&j->cancelled, true, __ATOMIC_RELAXED);
+    if (j->runs_on) ae_wake_there(j->runs_on);
+}
+
+static void ae_work_on(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    bool wanted = !j->cancelled;
+    if (wanted) j->runs_on = ae_current;
+    ae_give_lock(&ae_jobs.lock);
+    if (wanted) {
+        ae_job_cancelled = &j->cancelled;
+        ae_do_job(j);
+    } else {
+        ae_drop_fn(&j->task.f);
+    }
+    ae_take_lock(&ae_jobs.lock);
+    ae_job_cancelled = 0;
+    ae_current->cancelled = false;
+    j->runs_on = 0;
+    __atomic_store_n(&j->done, true, __ATOMIC_RELEASE);
+    if (j->joiner) ae_wake_there(j->joiner);
+    if (j->home) ae_ring_window(j->home);
+    bool last = !--j->holders;
+    ae_give_lock(&ae_jobs.lock);
+    if (last) ae_free_job(j);
+    ae_less_busy();
+}
+
+static void ae_work_alone(void* j) { ae_work_on(j); }
+
+static void ae_work_in_line(void* nothing) {
+    (void)nothing;
+    while (true) {
+        ae_take_lock(&ae_jobs.lock);
+        while (!ae_jobs.first) {
+            ae_jobs.idle++;
+            pthread_cond_wait(&ae_jobs.more, &ae_jobs.lock);
+            ae_jobs.idle--;
+        }
+        ae_job* j = ae_jobs.first;
+        ae_jobs.first = j->next;
+        if (!j->next) ae_jobs.last = 0;
+        ae_jobs.queued--;
+        ae_give_lock(&ae_jobs.lock);
+        ae_work_on(j);
+    }
+}
+
+// One core is left for the window, but a job that waits must not stop all.
+static int ae_most_threads(void) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    return cores > 3 ? (int)cores - 1 : 2;
+}
+
+static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
+    ae_job* j = ae_new_job(kind, f, at);
+    __atomic_add_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
+    if (alone) {
+        if (!ae_start_thread(ae_work_alone, j, false)) ae_trap(at, "the system can't start one more thread");
+        return j;
+    }
+    ae_take_lock(&ae_jobs.lock);
+    if (ae_jobs.last) ae_jobs.last->next = j;
+    else ae_jobs.first = j;
+    ae_jobs.last = j;
+    ae_jobs.queued++;
+    bool more = ae_jobs.queued > ae_jobs.idle && ae_jobs.threads < ae_most_threads();
+    if (more) ae_jobs.threads++;
+    pthread_cond_signal(&ae_jobs.more);
+    ae_give_lock(&ae_jobs.lock);
+    if (more && !ae_start_thread(ae_work_in_line, 0, false)) {
+        ae_take_lock(&ae_jobs.lock);
+        bool none = !--ae_jobs.threads;
+        ae_give_lock(&ae_jobs.lock);
+        if (none) ae_trap(at, "the system can't start a thread");
+    }
+    return j;
+}
+
+static void ae_cancel_job(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    ae_stop_job(j);
+    ae_give_lock(&ae_jobs.lock);
+}
+
+// Nobody has the `Job` any more.
+static void ae_leave_job(ae_job* j) {
+    ae_take_lock(&ae_jobs.lock);
+    ae_stop_job(j);
+    j->home = 0;
+    bool last = !--j->holders;
+    ae_give_lock(&ae_jobs.lock);
+    if (last) ae_free_job(j);
+}
+
+// Returns false if the task that waits has to stop.
+static bool ae_join_job(ae_job* j, const char* at) {
+    ae_take_lock(&ae_jobs.lock);
+    if (!j->done) j->joiner = ae_current;
+    ae_give_lock(&ae_jobs.lock);
+    bool good = true;
+    while (good && !ae_job_is_done(j)) good = ae_wait(0, AE_NEVER, at);
+    // With the lock, so that nobody is about to wake this task any more
+    ae_take_lock(&ae_jobs.lock);
+    j->joiner = 0;
+    ae_give_lock(&ae_jobs.lock);
+    return good;
+}
+
+__attribute__((used)) static bool ae_sys_in_job(void) { return ae_job_cancelled != 0; }
+
+// The window wants to know when jobs of its thread are done, and when
+// something comes through a channel.
+__attribute__((used)) static void ae_sys_news(int bell) {
+    ae_take_lock(&ae_news_lock);
+    ae_here->news = bell;
+    ae_give_lock(&ae_news_lock);
+}
+
+// Whether that has happened since the last call. This also silences the bell.
+__attribute__((used)) static bool ae_sys_heard(void) {
+    eventfd_t count = 0;
+    ae_rang = false;
+    eventfd_read(ae_here->news, &count);
+    return count >= AE_NEWS;
 }
 #endif
 

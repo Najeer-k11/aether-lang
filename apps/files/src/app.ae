@@ -1,12 +1,12 @@
 // The window: where one is, and everything that can be done there.
 import core.mem
-import std.{env, ui}
+import std.{env, task, thread, ui}
 import std.ui.{Rect, Point, Color, Font, KeyPress}
 import files.{art, disk, folder, helper, motion, thumbs, viewer, words}
 import files.art.Sign
-import files.disk.{Listing, Order, Watch}
+import files.disk.{Contents, Listing, Order, Part, Refused, Watch}
 import files.folder.{Folder, Nobody}
-import files.helper.{Helper, Program}
+import files.helper.Program
 import files.meter.Meter
 import files.motion.{Spring, Lights}
 import files.thumbs.Thumbs
@@ -17,20 +17,21 @@ type Why = Fresh | Before | After | Again
 Why can Eq, Copy, Debug
 
 // `at` and `name` are what to show there: how far to scroll, and what to select.
-type Ask { path: String, why: Why, at: f64, name: String, tried: bool = false } can Copy
-
-// A folder that a helper has read, on its way to the window
-type Arriving { ask: Ask, bytes: Vec[u8], size: usize, count: usize, watched: i32 }
+type Ask { path: String, why: Why, at: f64, name: String } can Copy
 
 type Visit { path: String, at: f64, name: String } can Copy
 
-export type Command = Open | Preview | Copy | Cut | Paste | Rename | CopyPath | NewFolder | Trash | Refresh
+export type Command = Open | ShowThere | Preview | Copy | Cut | Paste | Rename | CopyPath | NewFolder | Trash | Refresh
 Command can Eq, Copy, Debug
 
 type Menu { at: Point, items: Vec[Command], opened: Spring, closing: bool }
 
-// A question with a field. Without a name, it is about a new folder.
-type Dialog { name: String, text: String, ending: String, opened: Spring, closing: bool }
+// A question with a field: the name of something in `place`. Without a name, it
+// is about a new folder.
+type Dialog { place: String, name: String, text: String, ending: String, opened: Spring, closing: bool }
+
+// A search in all folders below this one. Its job sends what it finds.
+type Below { text: String, parts: task.Receiver[Part], job: thread.Job[()], folders: usize, done: bool, more: bool, fresh: bool }
 
 type Running { program: Program, good: String, bad: String }
 
@@ -39,19 +40,21 @@ type Place { name: String, path: String, sign: Sign }
 export type App {
     export now: Folder, export ready: bool
     old: Folder, leaving: bool, turn: Spring, side: f32 // the folder that is leaving, and to which side
-    reader: Helper?, wish: Ask?, asked: Ask?, asked_at: f64, arriving: Arriving?
+    // What is wanted, and what is being read for that
+    wish: Ask?, reader: thread.Job[Contents ! Refused]?, asked: Ask?, asked_at: f64
     past: Vec[Visit], future: Vec[Visit]
-    watch: Watch, stale: bool, read_at: f64
+    watch: Watch?, ended: Vec[thread.Job[()]], stale: bool, read_at: f64, export reads: usize
     order: Order, backwards: bool, hidden: bool
     export grid: bool
     export viewer: Viewer?
     thumbs: Thumbs, lights: Lights
-    places: Vec[Place], pill: Spring, pill_shown: Spring
+    places: Vec[Place]
     menu: Menu?, dialog: Dialog?
-    find: String, finding: bool, find_wide: Spring
+    find: String, finding: bool, find_began: bool, typed_at: f64
+    below: Below?, sorter: (thread.Job[Vec[usize]], usize)?, resort: bool
     held: (Vec[String], bool)               // copied or cut
     running: Vec[Running]
-    said: String, said_at: f64, toast: Spring
+    said: String, said_at: f64
     bar_grip: f32, bar_held: bool, moved_at: f64
     pressed: usize                          // the file on which the mouse went down
     columns: usize, area: Rect
@@ -59,9 +62,11 @@ export type App {
     export meter: Meter
 }
 
-const SideWide: f32 = 220.0
-const Top: f32 = 56.0
-const Heads: f32 = 32.0
+const SideWide: f32 = 190.0
+const Top: f32 = 48.0
+const Heads: f32 = 28.0
+const Foot: f32 = 26.0
+const Small: Font = Font(size: 12.5)
 
 App has {
     export new(start: str): App {
@@ -75,14 +80,12 @@ App has {
         places.push(Place(String.from("Computer"), String.from("/"), Drive))
         let trash: String = "{home}/.local/share/Trash/files"
         if disk.is_folder(trash) { places.push(Place(String.from("Trash"), copy trash, Bin)) }
-        let watch = Watch.new()
-        let reader = helper.start(watch: watch.file)
         var app = App(
             Folder.new(start, nothing()), false, Folder.new("", nothing()), false, Spring.new(1.0), 1.0,
-            move reader, None, None, 0.0, None, Vec[Visit].new(), Vec[Visit].new(),
-            move watch, false, 0.0, ByName, false, false, false, None, Thumbs.new(), Lights.new(),
-            move places, Spring.new(-1.0), Spring.new(0.0), None, None, String.new(), false, Spring.new(0.0),
-            (Vec[String].new(), false), Vec[Running].new(), String.new(), -10.0, Spring.new(0.0),
+            None, None, None, 0.0, Vec[Visit].new(), Vec[Visit].new(),
+            None, Vec[thread.Job[()]].new(), false, 0.0, 0, ByName, false, false, false, None, Thumbs.new(), Lights.new(),
+            move places, None, None, String.new(), false, false, 0.0, None, None, false,
+            (Vec[String].new(), false), Vec[Running].new(), String.new(), -10.0,
             0.0, false, -10.0, Nobody, 0, Rect(0, 0, 0, 0), String.new(), Meter.new()
         )
         app.wish = Some(Ask(String.from(start), Fresh, 0.0, String.new()))
@@ -113,99 +116,92 @@ App has {
     }
     export go_back(edit self) { if self.past.last() is Some(v) { self.wish = Some(Ask(copy v.path, Before, v.at, copy v.name)) } }
     export go_ahead(edit self) { if self.future.last() is Some(v) { self.wish = Some(Ask(copy v.path, After, v.at, copy v.name)) } }
+    // Reads the folder again, if nothing is being read now.
+    export read_again(edit self) { if self.reader is None { self.refresh() } }
     refresh(edit self) { if self.wish is None { self.wish = Some(Ask(copy self.now.path, Again, 0.0, String.new())) } }
 
     // Everything between asking for a folder and showing it
     read_folders(edit self) {
         let now = ui.seconds()
-        if self.watch.has_changed() { self.stale = true }
-        ui.watch(self.watch.file)
+        if self.watch is Some(w) {
+            if w.has_changed() { self.stale = true }
+            ui.watch(w.file)
+        }
+        var i = self.ended.len
+        while i > 0 {
+            i -= 1
+            if self.ended[i].take() is Some(_) { self.ended.remove(i) }
+        }
         // Many changes at once are shown together.
-        if self.stale and self.wish is None and self.asked is None and self.arriving is None {
+        // During a search nothing moves; the folder is read after it.
+        if self.stale and self.wish is None and self.reader is None and not self.looking() {
             if now - self.read_at > 0.25 { self.stale = false; self.refresh() } else { ui.redraw_after(0.26 - (now - self.read_at)) }
         }
 
-        var answer: helper.Answer? = None
-        if self.reader is Some(edit r) and self.asked is Some(_) {
-            answer = r.answer()
-            if answer is None { ui.watch(r.from) }
-        }
-        if answer is Some(a) {
-            let asked = self.asked.take()
-            if move asked is Some(ask) {
-                if a.problem < 0 {
-                    // The helper is gone. Another one tries it once more.
-                    self.reader = helper.start(watch: self.watch.file)
-                    if ask.tried { self.say("{disk.parts(ask.path).1} can't be read") } else if self.wish is None {
-                        var next = copy ask
-                        next.tried = true
-                        self.wish = Some(move next)
-                    }
-                } else if a.problem > 0 {
-                    // A folder that is gone: the next one above it
-                    if ask.why == Again and a.problem == 2 { self.go_up() } else { self.say("{disk.parts(ask.path).1}: {disk.words_of(a.problem)}") }
-                } else if self.wish is None or ask.why != Again { self.arriving = Some(Arriving(move ask, Vec[u8].with_capacity(a.size), a.size, a.numbers[0], i32(a.numbers[1]) - 1)) }
-            }
-        }
+        self.arrive()
 
-        // A huge folder needs several frames only to be copied.
-        var there = false
-        if self.arriving is Some(edit a) and self.reader is Some(r) {
-            let more = (a.size - a.bytes.len).min(400_000)
-            let from = a.bytes.len
-            if more > 0 { r.take(edit a.bytes, from, more) }
-            there = a.bytes.len >= a.size
-            ui.animate()
-        }
-        if there and self.arriving.take() is Some(a) { self.arrive(move a) }
-
-        if self.wish is Some(_) and self.arriving is None {
-            if self.asked is Some(_) {
+        if self.wish is Some(_) {
+            if self.reader is Some(_) {
                 // A slow disk: somebody who wants something else doesn't wait.
-                if now - self.asked_at < 0.4 { ui.redraw_after(0.4) } else {
-                    self.asked = None
-                    self.reader = helper.start(watch: self.watch.file)
-                }
+                if now - self.asked_at < 0.4 { ui.redraw_after(0.4) } else { self.reader = None }
             }
-            if self.asked is None {
-                let wish = self.wish.take()
-                if move wish is Some(w) and self.reader is Some(edit r) {
-                    r.read_folder(w.path, self.order, self.backwards, self.hidden, if w.why == Again { None } else { Some(self.watch.number) })
-                    ui.watch(r.from)
-                    self.asked = Some(move w)
-                    self.asked_at = now
-                }
+            if self.reader is None and self.wish.take() is Some(w) {
+                let (path, order, backwards, hidden, watched) = (copy w.path, self.order, self.backwards, self.hidden, w.why != Again)
+                self.reader = Some(thread.run(alone: true) { disk.read(path, order, backwards, hidden, watched) })
+                self.asked = Some(move w)
+                self.asked_at = now
             }
         }
     }
 
-    arrive(edit self, move a: Arriving) {
+    // Takes over a folder, if it is there by now.
+    arrive(edit self) {
+        let Some(edit job) = self.reader else { return }
+        let Some(result) = job.take() else { return }
+        self.reader = None
+        let Some(ask) = self.asked.take() else { return }
+        let found = result catch {
+            Refused(number) -> {
+                // A folder that is gone: the next one above it
+                if ask.why == Again and number == 2 { self.go_up() } else { self.say("{disk.parts(ask.path).1}: {disk.words_of(number)}") }
+                return
+            }
+        }
+        // It will be read again anyway, or something else is wanted by now.
+        if self.wish is Some(_) and ask.why == Again { return }
+        self.show(move ask, move found)
+    }
+
+    show(edit self, move ask: Ask, move found: Contents) {
         self.read_at = ui.seconds()
-        let list = Listing.new(move a.bytes, a.count)
-        if a.ask.why == Again {
-            if a.ask.path == self.now.path {
+        self.reads += 1
+        // The numbers of the files change, so searching starts again.
+        self.below = None
+        if ask.why == Again {
+            if ask.path == self.now.path {
                 // The numbers of the files change, so nobody may hold one.
                 if self.viewer is None {
-                    self.now.replace(move list, self.area, self.grid)
-                    if not a.ask.name.is_empty() { self.now.choose_name(a.ask.name, self.area, self.grid) }
+                    self.now.replace(move found.list, self.area, self.grid)
+                    if not ask.name.is_empty() { self.now.choose_name(ask.name, self.area, self.grid) }
                 } else { self.stale = true }
             }
             return
         }
-        self.watch.number = a.watched
+        if self.watch.take() is Some(old) { self.ended.push(thread.run { let last = move old }) }
+        self.watch = move found.watch
         let was = self.visit()
         let first = not self.ready
-        when a.ask.why {
-            Fresh -> { if not first and a.ask.path != self.now.path { self.past.push(move was); self.future.clear() } }
+        when ask.why {
+            Fresh -> { if not first and ask.path != self.now.path { self.past.push(move was); self.future.clear() } }
             Before -> { self.past.pop(); self.future.push(move was) }
             After -> { self.future.pop(); self.past.push(move was) }
             Again -> {}
         }
         // Inwards from the right, outwards from the left
-        self.side = if a.ask.why == Before or self.now.path.starts_with(a.ask.path.as_str()) { -1.0 } else { 1.0 }
-        var new = Folder.new(a.ask.path, move list)
-        if a.ask.at > 0.0 { new.scroll = ui.Scroll.new(a.ask.at.min((new.height(self.area, self.grid) - f64(self.area.h)).max(0.0))) }
-        if not a.ask.name.is_empty() { new.choose_name(a.ask.name, self.area, self.grid) }
+        self.side = if ask.why == Before or self.now.path.starts_with(ask.path.as_str()) { -1.0 } else { 1.0 }
+        var new = Folder.new(ask.path, move found.list)
+        if ask.at > 0.0 { new.scroll = ui.Scroll.new(ask.at.min((new.height(self.area, self.grid) - f64(self.area.h)).max(0.0))) }
+        if not ask.name.is_empty() { new.choose_name(ask.name, self.area, self.grid) }
         mem.swap(edit self.now, edit new)
         self.old = move new
         self.leaving = not first
@@ -215,6 +211,60 @@ App has {
         self.stop_finding()
         self.pressed = Nobody
         ui.animate()
+    }
+
+    // ---- Searching
+
+    // Whether somebody searches for something
+    looking(self): bool = self.finding and not self.find.is_empty()
+
+    // What is in this folder is found by the window, and at once. All that is
+    // below it comes from another thread, part by part.
+    export search_for(edit self, text: str) {
+        self.finding = true
+        self.find = String.from(text)
+        self.typed_at = ui.seconds()
+        self.now.seek(text)
+        ui.animate()
+    }
+
+    look_below(edit self) {
+        if not self.looking() { self.below = None; return }
+        if not self.ready or self.now.searching { return }
+        let text = self.find.to_lowercase()
+        let known = if self.below is Some(b) { b.text == text } else { false }
+        if not known {
+            // While somebody types, each letter would start a new search.
+            let left = 0.12 - (ui.seconds() - self.typed_at)
+            if left > 0.0 { ui.redraw_after(left); return }
+            let (to, parts) = task.Channel[Part].bounded(4)
+            let (top, words, hidden) = (copy self.now.path, copy text, self.hidden)
+            let job = thread.run(alone: true) { disk.find(top, words, hidden, move to) }
+            self.below = Some(Below(move text, move parts, move job, 0, false, false, true))
+        }
+        var ended = false
+        if self.below is Some(edit b) and b.parts.try_recv() is Some(part) {
+            self.now.add_below(part.list, b.fresh)
+            b.fresh = false
+            b.folders = part.folders
+            b.done = part.done
+            b.more = part.more
+            ended = part.done
+        }
+        if ended and self.resort { self.start_sorting() }
+    }
+
+    // Puts what was found in order. With many, this takes longer than a frame.
+    start_sorting(edit self) {
+        let (list, shown, order, backwards) = (copy self.now.list, copy self.now.shown, self.order, self.backwards)
+        self.sorter = Some((thread.run { disk.sorted(list, move shown, order, backwards) }, self.now.version))
+    }
+    take_sorted(edit self) {
+        let Some(edit s) = self.sorter else { return }
+        let Some(order) = s.0.take() else { return }
+        let good = s.1 == self.now.version
+        self.sorter = None
+        if good { self.now.reorder(move order, self.area, self.grid) }
     }
 
     // ---- Commands
@@ -252,7 +302,7 @@ App has {
         // The same one again turns it around.
         self.backwards = order == self.order and not self.backwards
         self.order = order
-        self.refresh()
+        if self.looking() { self.resort = true; self.start_sorting() } else { self.refresh() }
     }
 
     run(edit self, c: Command) {
@@ -272,8 +322,9 @@ App has {
                 if not text.is_empty() { ui.set_clipboard(text); self.say("The path is on the clipboard") }
             }
             Paste -> self.paste()
-            Rename -> { if paths.len == 1 { self.ask(disk.parts(paths[0]).1) } }
-            NewFolder -> self.ask("")
+            Rename -> { if paths.len == 1 { let (place, name) = disk.parts(paths[0]); self.ask(place, name) } }
+            NewFolder -> { let here = copy self.now.path; self.ask(here, "") }
+            ShowThere -> { if paths.len == 1 { let (place, name) = disk.parts(paths[0]); self.go(place, name) } }
             Trash -> {
                 if paths.is_empty() { return }
                 var words = Vec[String].from([String.from("trash"), String.from("--")])
@@ -315,20 +366,20 @@ App has {
         if cut { self.held = (Vec[String].new(), false) }
     }
 
-    ask(edit self, name: str) {
+    ask(edit self, place: str, name: str) {
         var opened = Spring.new(0.0)
         opened.to = 1.0
         // The ending is added after the first frame, so the cursor is before it.
         let (start, ending) = disk.split_ending(name)
-        self.dialog = Some(Dialog(String.from(name), String.from(start), String.from(ending), opened, false))
+        self.dialog = Some(Dialog(String.from(place), String.from(name), String.from(start), String.from(ending), opened, false))
     }
 
-    answer(edit self, old: str, text: str) {
+    answer(edit self, place: str, old: str, text: str) {
         let text = text.trim()
         if text.is_empty() or text == old { return }
         if text.contains("/") or text == "." or text == ".." { self.say("A name can't be like that"); return }
-        let to = disk.join(self.now.path, text)
-        let result = if old.is_empty() { disk.make_folder(to) } else { disk.rename(disk.join(self.now.path, old), to) }
+        let to = disk.join(place, text)
+        let result = if old.is_empty() { disk.make_folder(to) } else { disk.rename(disk.join(place, old), to) }
         if result != 0 { self.say(if result == 17 { "There is something with this name already" } else { disk.words_of(result) }) } else { self.wish = Some(Ask(copy self.now.path, Again, 0.0, String.from(text))) }
     }
 
@@ -343,7 +394,8 @@ App has {
             let r = self.running.remove(i)
             let text = if good { r.good.as_str() } else { r.bad.as_str() }
             if not text.is_empty() { self.say(text) }
-            self.stale = true
+            // What this app has changed is shown during a search, too.
+            if self.looking() { self.refresh() } else { self.stale = true }
         }
     }
 
@@ -353,6 +405,10 @@ App has {
         self.finding = false
         self.find.clear()
         self.now.seek("")
+        self.below = None
+        self.sorter = None
+        // The folder still has the order from before the search.
+        if self.resort { self.resort = false; self.stale = true }
         ui.animate()
     }
 
@@ -360,7 +416,7 @@ App has {
         let count = self.now.shown.len
         if count == 0 { return }
         let across = if self.grid { folder.tiles(self.area) } else { 1usize }
-        let page = across * usize((self.area.h / (if self.grid { 154.0 } else { 46.0 })).floor().max(1.0))
+        let page = across * usize((self.area.h / f32(if self.grid { folder.TileHigh } else { folder.RowHigh })).floor().max(1.0))
         let at = self.now.at
         let to = if at >= count { if k.key == End { count - 1 } else { self.now.visible(self.area, self.grid).0.min(count - 1) } } else {
             when k.key {
@@ -421,12 +477,12 @@ App has {
 
     // ---- Drawing
 
-    // A round button with a sign
+    // A button with a sign
     button(edit self, number: u64, what: Sign, c: Point, on: bool, active: bool): bool {
-        let place = Rect(c.x - 17.0, c.y - 17.0, 34.0, 34.0)
+        let place = Rect(c.x - 15.0, c.y - 15.0, 30.0, 30.0)
         let over = active and on and ui.hovered(place)
         let light = self.lights.of(number, over)
-        if light > 0.0 { ui.circle(c, 17.0, ui.White.alpha(0.08 * light)) }
+        if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light), radius: 5.0) }
         art.sign(what, c, art.Quiet.mix(art.Ink, light).alpha(if on { 1.0 } else { 0.3 }))
         over and ui.input().pressed
     }
@@ -445,23 +501,23 @@ App has {
         let light = if old { 0.0 } else { self.lights.of(number, over) }
         let mark = if old { if chosen { 1.0f32 } else { 0.0f32 } } else { self.lights.of(u64(i) * 4 + 1001, chosen) }
         let push = if old { 0.0 } else { self.lights.of(number + 2, over and ui.input().held and self.pressed == n) }
-        if light > 0.0 { ui.fill(l.box, ui.White.alpha(0.05 * light * alpha), radius: 10.0) }
-        if mark > 0.0 { ui.fill(l.box, art.Chosen.alpha(mark * alpha), radius: 10.0) }
+        if light > 0.0 { ui.fill(l.box, ui.White.alpha(0.045 * light * alpha), radius: 4.0) }
+        if mark > 0.0 { ui.fill(l.box, art.Chosen.alpha(mark * alpha), radius: 4.0) }
 
         // The picture is somewhere else while the viewer has it.
         let hidden = if self.viewer is Some(v) { v.now() == n and not old } else { false }
-        let name = f.list.name(i)
+        let (way, name) = f.title(n)
         let ending = disk.split_ending(f.list.low(i)).1
         let art_place = l.art.inset(push * l.art.w * 0.035)
         var fresh: f32 = 0.0
         var drawn = false
         if hidden { fresh = 1.0 } else if not is_folder and thumbs.is_picture(ending) {
-            if self.thumbs.small(disk.join(f.path, name), f.list.time(i)) is Some(t) and t.image is Some(image) {
+            if self.thumbs.small(disk.join(f.path, f.list.name(i)), f.list.time(i)) is Some(t) and t.image is Some(image) {
                 fresh = f32((ui.seconds() - t.born) / 0.2).max(0.0).min(1.0)
                 if fresh < 1.0 { ui.animate() }
                 var shape = l
                 shape.art = art_place
-                thumbs.draw(image, viewer.place_of(shape, t.width, t.height), alpha * fresh, 6.0)
+                thumbs.draw(image, viewer.place_of(shape, t.width, t.height), alpha * fresh, 2.0 + l.grid)
                 drawn = true
             }
         }
@@ -471,26 +527,35 @@ App has {
         }
 
         // Its name, and in a list also its size and time
-        let room = if self.grid { l.box.w - 14.0 } else { (area.w - 20.0 - 58.0 - 290.0).max(60.0) }
-        let (text, _) = words.fit(name, folder.NameFont, room)
+        let room = if self.grid { l.box.w - 14.0 } else { (area.w - 40.0 - (if area.w > 440.0 { 260.0 } else { 24.0 })).max(60.0) }
+        let (text, wide) = words.fit(name, folder.NameFont, room)
         // On the way between list and tiles, names cross the pictures of others.
         let calm = ((l.grid * 2.0 - 1.0).abs() * 1.6 - 0.6).max(0.0)
         words.at_middle(text, l.name.x, l.name.y, art.Ink.alpha(alpha * calm), folder.NameFont)
+        // Where it is, if it was found in a folder below this one
+        if not way.is_empty() {
+            let soft = art.Quiet.mix(art.Ink, mark * 0.4).alpha(alpha * calm)
+            if l.grid > 0.5 {
+                let (text, wide) = words.fit(way, Font(size: 11.5), l.box.w - 14.0)
+                words.at_middle(text, l.box.x + (l.box.w - wide) / 2.0, l.name.y + 17.0, soft, Font(size: 11.5))
+            } else if room - wide > 60.0 {
+                words.at_middle(words.fit(way, Small, room - wide - 14.0).0, l.name.x + wide + 14.0, l.name.y, soft, Small)
+            }
+        }
         if l.grid < 0.35 and area.w > 440.0 {
             let quiet = art.Quiet.mix(art.Ink, mark * 0.5).alpha(alpha * (1.0 - l.grid / 0.35))
-            let (right, middle) = (area.x + area.w - 24.0, l.box.y + l.box.h / 2.0)
-            let small = Font(size: 13.0)
+            let (right, middle) = (area.x + area.w - 18.0, l.box.y + l.box.h / 2.0)
             if not is_folder {
                 let size = disk.size_text(f.list.size(i))
-                words.at_middle(size, right - 180.0 - ui.measure(size, small).x, middle, quiet, small)
+                words.at_middle(size, right - 158.0 - ui.measure(size, Small).x, middle, quiet, Small)
             }
-            words.at_middle(disk.time_text(f.list.time(i)), right - 152.0, middle, quiet, small)
+            words.at_middle(disk.time_text(f.list.time(i)), right - 132.0, middle, quiet, Small)
         }
     }
 
     draw_folder(edit self, active: bool) {
         let area = self.area
-        let t = self.turn.step(14.0)
+        let t = self.turn.step(22.0)
         if self.leaving and self.turn.is_still() {
             self.leaving = false
             self.old = Folder.new("", nothing())
@@ -499,16 +564,17 @@ App has {
             // The old folder goes first, so that names don't stand over each other.
             let leaves = (1.0 - t * 2.4).max(0.0)
             if self.leaving and leaves > 0.0 {
-                let place = area.moved(-self.side * t * 90.0, 0.0)
+                let place = area.moved(-self.side * t * 14.0, 0.0)
                 let (first, end) = self.old.visible(area, self.grid)
                 for n in first..<end { self.draw_item(true, n, place, leaves, false) }
             }
             let comes = ((t - 0.12) / 0.6).max(0.0).min(1.0)
-            let place = area.moved(self.side * (1.0 - t) * 90.0, 0.0)
+            let place = area.moved(self.side * (1.0 - t) * 14.0, 0.0)
             let (first, end) = self.now.visible(area, self.grid)
             for n in first..<end { self.draw_item(false, n, place, comes, active) }
-            if self.now.shown.is_empty() and self.ready and not self.now.searching {
-                ui.draw_label(if self.find.is_empty() { "This folder is empty" } else { "Nothing has a name like that" }, Rect(place.x, place.y, place.w, place.h * 0.8), art.Quiet.alpha(comes), Font(size: 15.0))
+            let looked = if self.below is Some(b) { b.done } else { false }
+            if self.now.shown.is_empty() and self.ready and not self.now.searching and (looked or not self.looking()) {
+                ui.draw_label(if self.looking() { "Nothing here or below has a name like that" } else { "This folder is empty" }, Rect(place.x, place.y, place.w, place.h * 0.8), art.Quiet.alpha(comes), Font(size: 14.0))
             }
         }
         self.draw_bar(active)
@@ -564,6 +630,7 @@ App has {
             var items = Vec[Command].new()
             if self.now.chosen.len > 0 {
                 if one { items.push(Open) }
+                if one and under is Some(n) and not self.now.title(n).0.is_empty() { items.push(ShowThere) }
                 if under is Some(n) and viewer.has_picture(self.now, n) { items.push(Preview) }
                 items.push(Copy)
                 items.push(Cut)
@@ -575,45 +642,37 @@ App has {
                 if not self.held.0.is_empty() { items.push(Paste) }
                 items.push(Refresh)
             }
-            let high = f32(items.len) * 34.0 + 12.0
+            let high = f32(items.len) * 28.0 + 10.0
             var opened = Spring.new(0.0)
             opened.to = 1.0
-            self.menu = Some(Menu(Point(m.x.min(ui.size().x - 226.0), m.y.min(ui.size().y - high - 8.0)), move items, opened, false))
+            self.menu = Some(Menu(Point(m.x.min(ui.size().x - 238.0), m.y.min(ui.size().y - high - 8.0)), move items, opened, false))
             ui.animate()
         }
     }
 
     draw_side(edit self, active: bool) {
-        // A pane of glass. The files go on under it, mirrored.
-        let area = Rect(8.0, 8.0, SideWide - 16.0, ui.size().y - 16.0)
-        ui.shadow(area.moved(0.0, 3.0), ui.Black.alpha(0.35), blur: 16.0, radius: 24.0)
-        ui.glass(area, art.Side.mix(ui.White, 0.08).alpha(0.34), blur: 90.0, radius: 24.0, rim: 26.0, mirror: SideWide - 8.0)
-        ui.draw_text("Files", Point(28.0, 21.0), art.Ink, Font(size: 17.0, weight: 700))
+        let high = ui.size().y
+        ui.fill(Rect(0.0, 0.0, SideWide, high), art.Side)
+        ui.fill(Rect(SideWide - 1.0, 0.0, 1.0, high), art.Edge)
         // The longest place that contains this folder
         var here = Nobody
         for (n, p) in self.places.enumerate() {
             let inside: String = if p.path == "/" { copy p.path } else { "{p.path}/" }
             if self.now.path == p.path or self.now.path.starts_with(inside.as_str()) { if here == Nobody or p.path.len > self.places[here].path.len { here = n } }
         }
-        if here != Nobody {
-            if self.pill.at < 0.0 { self.pill.jump(f32(here)) }
-            self.pill.to = f32(here)
-        }
-        let pill = self.pill.step(17.0)
-        // A drop: it gets longer while it moves, and then round again.
-        let longer = (self.pill.speed.abs() * 1.1).min(16.0)
-        let drop = Rect(16.0, ui.whole_pixels(Top + pill * 40.0) - longer / 2.0, SideWide - 32.0, 38.0 + longer).inset(longer * 0.12)
-        ui.fill(drop, ui.White.alpha(0.13), radius: 19.0)
-        ui.outline(drop, ui.White.alpha(0.16), radius: 19.0)
         var target = Nobody
+        var y: f32 = 9.0
         for n in 0..<self.places.len {
-            let place = Rect(16.0, Top + f32(n) * 40.0, SideWide - 32.0, 38.0)
+            // The computer and the trash are apart from the own folders.
+            if self.places[n].path == "/" { art.across(16.0, y + 7.0, SideWide - 33.0); y += 15.0 }
+            let place = Rect(8.0, y, SideWide - 17.0, 30.0)
+            y += 31.0
             let over = active and ui.hovered(place)
             let light = self.lights.of(u64(100 + n), over)
-            if light > 0.0 and n != here { ui.fill(place, ui.White.alpha(0.07 * light), radius: 19.0) }
-            let near = (1.0 - (pill - f32(n)).abs()).max(0.0)
-            art.sign(self.places[n].sign, Point(place.x + 21.0, place.y + 19.0), art.Accent.mix(art.Ink, near))
-            words.at_middle(self.places[n].name, place.x + 42.0, place.y + 19.0, art.Ink.alpha(0.8 + 0.2 * near), Font(size: 14.0, weight: 500))
+            let on = self.lights.of(u64(150 + n), n == here)
+            ui.fill(place, ui.White.alpha((0.045 * light).max(0.09 * on)), radius: 4.0)
+            art.sign(self.places[n].sign, Point(place.x + 18.0, place.y + 15.0), art.Quiet.mix(art.Accent, on))
+            words.at_middle(self.places[n].name, place.x + 38.0, place.y + 15.0, art.Quiet.mix(art.Ink, on.max(0.55 + 0.45 * light)), Font(size: 13.5))
             if over and ui.input().pressed { target = n }
         }
         if target != Nobody {
@@ -626,19 +685,27 @@ App has {
         let whole = ui.size()
         let middle = Top / 2.0
         let left = SideWide
-        if self.button(1, Back, Point(left + 26.0, middle), not self.past.is_empty(), active) { self.go_back() }
-        if self.button(2, Ahead, Point(left + 62.0, middle), not self.future.is_empty(), active) { self.go_ahead() }
-        if self.button(3, Up, Point(left + 98.0, middle), self.now.path != "/", active) { self.go_up() }
+        if self.button(1, Back, Point(left + 23.0, middle), not self.past.is_empty(), active) { self.go_back() }
+        if self.button(2, Ahead, Point(left + 54.0, middle), not self.future.is_empty(), active) { self.go_ahead() }
+        if self.button(3, Up, Point(left + 85.0, middle), self.now.path != "/", active) { self.go_up() }
 
-        // On the right: the view, and the field for searching, which opens
-        let right = whole.x - 26.0
+        // On the right: the view, and the field for searching
+        let right = whole.x - 24.0
         if self.button(4, if self.grid { Lines } else { Tiles }, Point(right, middle), true, active) { self.set_grid(not self.grid) }
-        self.find_wide.to = if self.finding { 1.0 } else { 0.0 }
-        let open = self.find_wide.step(18.0)
-        let wide = 34.0 + (240.0 - 34.0) * open
-        let box = Rect(right - 24.0 - wide, middle - 17.0, wide, 34.0)
-        if open > 0.0 { ui.fill(box, art.Raised.alpha(open), radius: 17.0) }
-        if self.button(5, Search, Point(box.x + 17.0, middle), true, active) { if self.finding { self.stop_finding() } else { self.finding = true } }
+        let wide = ((whole.x - left) * 0.3).min(240.0).max(110.0)
+        let box = Rect(ui.whole_pixels(right - 24.0 - wide), middle - 15.0, wide, 30.0)
+        let began = self.finding and not self.find_began
+        self.find_began = self.finding
+        let focus = self.lights.of(5, self.finding)
+        ui.fill(box, art.Side, radius: 5.0)
+        ui.outline(box, art.Edge.mix(art.Accent, focus), radius: 5.0)
+        art.sign(Search, Point(box.x + 16.0, middle), art.Quiet.mix(art.Ink, focus))
+        var ends = false
+        if self.finding { ends = self.button(6, Cross, Point(box.x + box.w - 15.0, middle), true, active) }
+        if active and not self.finding and ui.hovered(box) {
+            ui.text_mouse()
+            if ui.input().pressed { self.finding = true; ui.animate() }
+        }
 
         // The way to this folder. If there is no room, its start is left out.
         var names = Vec[(String, usize)].new()
@@ -651,9 +718,12 @@ App has {
             let from = if names.is_empty() { 0usize } else { names[names.len - 1].1 }
             names.push((String.from(self.now.path[from + 1..<self.now.path.len]), self.now.path.len))
         } else { names.push((String.from("Computer"), 1)) }
-        let start = left + 126.0
-        let room = (box.x - 16.0 - start).max(0.0)
-        let font = Font(size: 15.0, weight: 600)
+        let path_box = Rect(left + 108.0, middle - 15.0, (box.x - 8.0 - left - 108.0).max(0.0), 30.0)
+        ui.fill(path_box, art.Side, radius: 5.0)
+        ui.outline(path_box, art.Edge, radius: 5.0)
+        let start = path_box.x + 12.0
+        let room = (path_box.w - 24.0).max(0.0)
+        let font = Font(size: 13.5)
         var widths = Vec[f32].new()
         var all: f32 = 0.0
         for (name, _) in names {
@@ -668,13 +738,13 @@ App has {
         }
         var x = start
         var target = 0usize
-        ui.clip(Rect(start - 8.0, 0.0, room + 8.0, Top)) {
+        ui.clip(path_box) {
             for n in first..<names.len {
                 let last = n + 1 == names.len
-                let place = Rect(x - 7.0, middle - 14.0, widths[n] + 14.0, 28.0)
+                let place = Rect(x - 6.0, middle - 11.0, widths[n] + 12.0, 22.0)
                 let over = active and not last and ui.hovered(place)
                 let light = self.lights.of(u64(200 + n), over)
-                if light > 0.0 { ui.fill(place, ui.White.alpha(0.07 * light), radius: 8.0) }
+                if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light), radius: 3.0) }
                 words.at_middle(words.fit(names[n].0, font, 220.0).0, x, middle, if last { art.Ink } else { art.Quiet.mix(art.Ink, light) }, font)
                 if over and ui.input().pressed { target = names[n].1 }
                 x += widths[n]
@@ -689,42 +759,41 @@ App has {
 
         // The field itself. It is drawn over everything, so it has to go when
         // something else is in front.
-        if self.finding {
-            let place = Rect(box.x + 34.0, box.y, box.w - 44.0, box.h)
-            if active and open <= 0.6 {
-                // Until it is wide enough, what is typed is taken here, so that
-                // nobody has to wait for it.
-                ui.type_at(Rect(place.x, place.y + 7.0, 1.0, 20.0))
-                if not ui.input().typed.is_empty() {
-                    self.find.push_str(ui.input().typed)
-                    self.now.seek(self.find)
-                }
-                ui.clip(box) { words.at_middle(self.find, place.x, middle, art.Ink, Font(size: 14.0)) }
-            } else if active {
-                var text = copy self.find
-                at(place) { ui.field(edit text, hint: "Search here", focused: true, color: ui.Clear, ink: art.Ink, pad_x: 0.0, pad_y: 7.0, font: Font(size: 14.0)) }
-                if text != self.find {
-                    self.find = move text
-                    self.now.seek(self.find)
-                }
-            } else { words.at_middle(self.find, place.x, middle, art.Ink, Font(size: 14.0)) }
-        }
+        let place = Rect(box.x + 32.0, box.y, box.w - 62.0, box.h)
+        let font = Font(size: 13.5)
+        if not self.finding { words.at_middle(words.fit("Search", font, place.w + 20.0).0, place.x, middle, art.Quiet, font) } else if began and active {
+            // The field takes the keys from the next frame on.
+            ui.type_at(Rect(place.x, place.y + 6.0, 1.0, 18.0))
+            if not ui.input().typed.is_empty() {
+                let text: String = "{self.find}{ui.input().typed}"
+                self.search_for(text)
+            }
+            ui.clip(place) { words.at_middle(self.find, place.x, middle, art.Ink, font) }
+            ui.animate()
+        } else if active {
+            var text = copy self.find
+            at(place) { ui.field(edit text, hint: "Search", focused: true, color: ui.Clear, ink: art.Ink, pad_x: 0.0, pad_y: 6.0, font: font) }
+            if text != self.find { self.search_for(text) }
+        } else { ui.clip(place) { words.at_middle(self.find, place.x, middle, art.Ink, font) } }
+        if ends { self.stop_finding() }
 
         // What the files are sorted by
-        let y = Top + Heads / 2.0 - 2.0
-        let edge = whole.x - 24.0
-        let small = Font(size: 12.5, weight: 600)
-        let columns = [("Name", Order.ByName, left + 20.0), ("Size", Order.BySize, edge - 180.0 - 28.0), ("Changed", Order.ByTime, edge - 152.0)]
+        let y = Top + Heads / 2.0
+        let edge = whole.x - 18.0
+        let small = Small
+        art.across(left, Top, whole.x - left)
+        art.across(left, Top + Heads - 1.0, whole.x - left)
+        let columns = [("Name", Order.ByName, left + 46.0), ("Size", Order.BySize, edge - 158.0 - ui.measure("Size", small).x), ("Changed", Order.ByTime, edge - 132.0)]
         var chosen: Order? = None
         for (n, c) in columns.enumerate() {
             if n > 0 and whole.x - left <= 440.0 { continue }
             let size = ui.measure(c.0, small)
-            let place = Rect(c.2 - 8.0, y - 12.0, size.x + 28.0, 24.0)
+            let place = Rect(c.2 - 6.0, y - 10.0, size.x + 24.0, 20.0)
             let over = active and ui.hovered(place)
             let light = self.lights.of(u64(300 + n), over)
             let on = self.lights.of(u64(310 + n), self.order == c.1)
-            if light > 0.0 { ui.fill(place, ui.White.alpha(0.06 * light), radius: 7.0) }
-            words.at_middle(c.0, c.2, y, art.Quiet.mix(art.Accent, on), small)
+            if light > 0.0 { ui.fill(place, ui.White.alpha(0.07 * light), radius: 3.0) }
+            words.at_middle(c.0, c.2, y, art.Quiet.mix(art.Ink, on), small)
             if on > 0.0 {
                 let p = Point(c.2 + size.x + 10.0, y)
                 let turned = self.lights.of(u64(320 + n), self.backwards)
@@ -735,10 +804,30 @@ App has {
             if over and ui.input().pressed { chosen = Some(c.1) }
         }
         if chosen is Some(o) { self.sort(o) }
+    }
+
+    // The line at the lower end: what just happened, or how much there is
+    draw_foot(edit self) {
+        let whole = ui.size()
+        let y = whole.y - Foot
+        art.across(SideWide, y, whole.x - SideWide)
+        let left = 4.0 - (ui.seconds() - self.said_at)
+        if left > 0.0 { ui.redraw_after(left + 0.01) }
+        let (text, color) = if left > 0.0 { (copy self.said, art.Ink) } else { (self.counts(), art.Quiet) }
+        let (text, _) = words.fit(text, Small, (whole.x - SideWide - 32.0).max(20.0))
+        words.at_middle(text, SideWide + 16.0, y + Foot / 2.0 + 0.5, color, Small)
+    }
+
+    counts(self): String {
+        if not self.ready { return String.new() }
         let count = self.now.shown.len
         let picked = self.now.chosen.len
-        let text: String = if picked > 1 { "{picked} of {grouped(count)} selected" } else if count == 1 { String.from("1 item") } else { "{grouped(count)} items" }
-        if self.ready and whole.x - left > 560.0 { words.at_middle(text, left + 100.0, y, art.Quiet.alpha(0.8), Font(size: 12.5)) }
+        if picked > 1 { return "{grouped(picked)} of {grouped(count)} selected" }
+        if not self.looking() { return counted(count, "item") }
+        let Some(b) = self.below else { return String.from("Searching…") }
+        if not b.done { return "Searching… {grouped(count)} found, {counted(b.folders, "folder")} so far" }
+        if b.more { return "{grouped(count)} found. There are more: type more of the name" }
+        "{grouped(count)} found in {counted(b.folders, "folder")}"
     }
 
     draw_menu(edit self) {
@@ -747,22 +836,23 @@ App has {
         if self.menu is Some(edit m) {
             let t = m.opened.step(if m.closing { 30.0 } else { 24.0 })
             gone = m.closing and t < 0.02
-            let whole = Rect(m.at.x, m.at.y, 218.0, f32(m.items.len) * 34.0 + 12.0)
-            let box = Rect(whole.x, whole.y, whole.w * (0.85 + 0.15 * t), whole.h * (0.5 + 0.5 * t))
-            ui.shadow(box.moved(0.0, 4.0), ui.Black.alpha(0.45 * t), blur: 18.0, radius: 12.0)
-            ui.fill(box, art.Raised.alpha(t), radius: 12.0)
+            let whole = Rect(m.at.x, m.at.y, 230.0, f32(m.items.len) * 28.0 + 10.0)
+            let box = Rect(whole.x, whole.y, whole.w, whole.h * (0.8 + 0.2 * t))
+            ui.shadow(box.moved(0.0, 3.0), ui.Black.alpha(0.4 * t), blur: 12.0, radius: 6.0)
+            ui.fill(box, art.Raised.alpha(t), radius: 6.0)
+            ui.outline(box, art.Edge.mix(ui.White, 0.06).alpha(t), radius: 6.0)
             var picked = false
             ui.clip(box) {
                 for (n, c) in m.items.enumerate() {
-                    let place = Rect(whole.x + 6.0, whole.y + 6.0 + f32(n) * 34.0, whole.w - 12.0, 34.0)
+                    let place = Rect(whole.x + 5.0, whole.y + 5.0 + f32(n) * 28.0, whole.w - 10.0, 28.0)
                     let over = not m.closing and ui.hovered(place)
                     let light = self.lights.of(u64(400 + n), over)
-                    if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light * t), radius: 8.0) }
+                    if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light * t), radius: 3.0) }
                     let (name, key) = named(c)
                     let ink = if c == Trash { art.Alarm } else { art.Ink }
-                    words.at_middle(name, place.x + 12.0, place.y + 17.0, ink.alpha(t), Font(size: 14.0))
+                    words.at_middle(name, place.x + 12.0, place.y + 14.0, ink.alpha(t), Font(size: 13.5))
                     let small = Font(size: 12.0)
-                    words.at_middle(key, place.x + place.w - 12.0 - ui.measure(key, small).x, place.y + 17.0, art.Quiet.alpha(t), small)
+                    words.at_middle(key, place.x + place.w - 12.0 - ui.measure(key, small).x, place.y + 14.0, art.Quiet.alpha(t), small)
                     if over and ui.input().released { command = Some(c); picked = true }
                 }
             }
@@ -778,26 +868,28 @@ App has {
     }
 
     draw_dialog(edit self) {
-        var answer: (String, String)? = None
+        var answer: (String, String, String)? = None
         var gone = false
         if self.dialog is Some(edit d) {
             let t = d.opened.step(if d.closing { 28.0 } else { 20.0 })
             gone = d.closing and t < 0.02
             let whole = ui.size()
-            ui.fill(Rect(0.0, 0.0, whole.x, whole.y), ui.Black.alpha(0.45 * t))
-            let box = Rect(ui.whole_pixels((whole.x - 380.0) / 2.0), ui.whole_pixels(whole.y * 0.3 + (1.0 - t) * 26.0), 380.0, 158.0)
-            ui.shadow(box.moved(0.0, 6.0), ui.Black.alpha(0.5 * t), blur: 30.0, radius: 16.0)
-            ui.fill(box, art.Raised.alpha(t), radius: 16.0)
-            ui.draw_text(if d.name.is_empty() { "New folder" } else { "Rename" }, Point(box.x + 22.0, box.y + 18.0), art.Ink.alpha(t), Font(size: 16.0, weight: 700))
+            ui.fill(Rect(0.0, 0.0, whole.x, whole.y), ui.Black.alpha(0.4 * t))
+            let box = Rect(ui.whole_pixels((whole.x - 380.0) / 2.0), ui.whole_pixels(whole.y * 0.3 + (1.0 - t) * 8.0), 380.0, 158.0)
+            ui.shadow(box.moved(0.0, 4.0), ui.Black.alpha(0.45 * t), blur: 20.0, radius: 8.0)
+            ui.fill(box, art.Raised.alpha(t), radius: 8.0)
+            ui.outline(box, art.Edge.mix(ui.White, 0.06).alpha(t), radius: 8.0)
+            ui.draw_text(if d.name.is_empty() { "New folder" } else { "Rename" }, Point(box.x + 22.0, box.y + 18.0), art.Ink.alpha(t), Font(size: 15.0, weight: 600))
             var done = ui.key_pressed(Escape)
             let field = Rect(box.x + 20.0, box.y + 52.0, box.w - 40.0, 38.0)
-            ui.fill(field, art.Paper.alpha(t), radius: 9.0)
+            ui.fill(field, art.Side.alpha(t), radius: 5.0)
+            ui.outline(field, art.Accent.alpha(t), radius: 5.0)
             if not d.closing {
                 var entered = false
                 at(field) { entered = ui.field(edit d.text, hint: "Name", name: "name", focused: true, color: ui.Clear, ink: art.Ink.alpha(t), pad_y: 9.0, font: Font(size: 14.5)) }
                 d.text.push_str(d.ending)
                 d.ending.clear()
-                if entered { answer = Some((copy d.name, copy d.text)); done = true }
+                if entered { answer = Some((copy d.place, copy d.name, copy d.text)); done = true }
             } else { words.at_middle(d.text, field.x + 12.0, field.y + 19.0, art.Ink.alpha(t), Font(size: 14.5)) }
             var x = box.x + box.w - 20.0
             for (n, name) in ["OK", "Cancel"].enumerate() {
@@ -807,10 +899,10 @@ App has {
                 let place = Rect(x, box.y + 106.0, w, 34.0)
                 let over = not d.closing and ui.hovered(place)
                 let light = self.lights.of(u64(500 + n), over)
-                if n == 0 { ui.fill(place, art.Chosen.mix(art.Accent, 0.25 + 0.2 * light).alpha(t), radius: 9.0) } else if light > 0.0 { ui.fill(place, ui.White.alpha(0.07 * light * t), radius: 9.0) }
-                ui.draw_label(name, place, art.Ink.alpha(t), font)
+                if n == 0 { ui.fill(place, art.Accent.mix(ui.White, 0.2 * light).alpha(t), radius: 5.0) } else if light > 0.0 { ui.fill(place, ui.White.alpha(0.08 * light * t), radius: 5.0) }
+                ui.draw_label(name, place, (if n == 0 { art.Side } else { art.Ink }).alpha(t), font)
                 if over and ui.input().pressed {
-                    if n == 0 { answer = Some((copy d.name, copy d.text)) }
+                    if n == 0 { answer = Some((copy d.place, copy d.name, copy d.text)) }
                     done = true
                 }
                 x -= 8.0
@@ -822,28 +914,14 @@ App has {
             }
         }
         if gone { self.dialog = None }
-        if answer is Some((old, new)) { self.answer(old, new) }
-    }
-
-    draw_toast(edit self) {
-        let left = 2.6 - (ui.seconds() - self.said_at)
-        self.toast.to = if left > 0.0 { 1.0 } else { 0.0 }
-        if left > 0.0 { ui.redraw_after(left + 0.01) }
-        let t = self.toast.step(17.0)
-        if t < 0.01 { return }
-        let font = Font(size: 14.0, weight: 500)
-        let (text, wide) = words.fit(self.said, font, ui.size().x - 100.0)
-        let box = Rect(ui.whole_pixels((ui.size().x + SideWide - wide - 40.0) / 2.0), ui.whole_pixels(ui.size().y - 62.0 * t), wide + 40.0, 40.0)
-        ui.shadow(box.moved(0.0, 3.0), ui.Black.alpha(0.4 * t), blur: 16.0, radius: 20.0)
-        ui.fill(box, art.Raised.mix(ui.White, 0.06).alpha(t), radius: 20.0)
-        words.at_middle(text, box.x + 20.0, box.y + 20.0, art.Ink.alpha(t), font)
+        if answer is Some((place, old, new)) { self.answer(place, old, new) }
     }
 
     export frame(edit self) {
         ui.background(art.Paper)
         self.lights.start_frame()
         let whole = ui.size()
-        let area = Rect(SideWide, Top + Heads, (whole.x - SideWide).max(1.0), (whole.y - Top - Heads).max(1.0))
+        let area = Rect(SideWide, Top + Heads, (whole.x - SideWide).max(1.0), (whole.y - Top - Heads - Foot).max(1.0))
         // When another number of files fits next to each other, they glide.
         if self.grid and self.ready and self.columns != 0 and folder.tiles(area) != self.columns {
             let old = self.area
@@ -865,6 +943,8 @@ App has {
         self.read_folders()
         self.look_after_programs()
         self.now.search(area, self.grid, 0.0012)
+        self.look_below()
+        self.take_sorted()
         self.now.step()
 
         // What is in front gets the mouse and the keys.
@@ -872,9 +952,9 @@ App has {
         if active { self.use_mouse() }
         self.now.roll(area, self.grid, active and not i.ctrl)
         self.draw_folder(active)
-        // Before the top, so that its words don't shine through the glass
         self.draw_side(active)
         self.draw_top(active)
+        self.draw_foot()
         self.draw_menu()
 
         var outside = false
@@ -892,7 +972,6 @@ App has {
         if gone { self.viewer = None; ui.animate() }
         if outside { let path = disk.join(self.now.path, self.cursor_name()); self.open_outside(path) }
         self.draw_dialog()
-        self.draw_toast()
         self.thumbs.look_after()
 
         let title: String = "{if self.now.path == "/" { "Computer" } else { disk.parts(self.now.path).1 }} – AETHER Files"
@@ -914,6 +993,8 @@ at(place: Rect, body: () -> ()) {
     }
 }
 
+counted(n: usize, what: str): String = "{grouped(n)} {what}{if n == 1 { "" } else { "s" }}"
+
 grouped(n: usize): String {
     let text: String = "{n}"
     var made = String.new()
@@ -926,6 +1007,7 @@ grouped(n: usize): String {
 
 named(c: Command): (str, str) = when c {
     Open -> ("Open", "Enter")
+    ShowThere -> ("Show in its folder", "")
     Preview -> ("Preview", "Space")
     Copy -> ("Copy", "Ctrl+C")
     Cut -> ("Cut", "Ctrl+X")
@@ -937,4 +1019,4 @@ named(c: Command): (str, str) = when c {
     Refresh -> ("Read again", "F5")
 }
 
-nothing(): Listing = Listing.new(Vec[u8].new(), 0)
+nothing(): Listing = Listing.empty()

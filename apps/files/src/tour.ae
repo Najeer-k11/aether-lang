@@ -1,6 +1,7 @@
 // `--measure`: the app uses itself for some seconds, and then says how smooth
 // that was. It does what is hardest: scrolling fast, changing the view, going
-// in and out of folders, and showing pictures.
+// in and out of folders, showing pictures, scrolling while the folder is
+// read again and again, and searching in all folders below.
 import std.ui
 import files.app.App
 import files.viewer
@@ -8,15 +9,17 @@ import files.folder.Nobody
 
 type Part { name: String, frames: usize, missed: usize, longest: f32, work: f32, most: f32 }
 
-export type Tour { parts: Vec[Part], step: usize, since: f64, rate: f32, times: Vec[f32], inside: String }
+export type Tour { parts: Vec[Part], step: usize, since: f64, rate: f32, times: Vec[f32], inside: String, reads: usize }
 
-const Steps: [(str, f64); 10] = [
+const Steps: [(str, f64); 12] = [
     ("", 1.2), ("scrolling the list", 3.0), ("list to tiles", 0.7), ("scrolling the tiles", 3.0), ("tiles to list", 0.7),
-    ("out of the folder", 0.8), ("back into it", 0.8), ("opening a picture", 1.2), ("five pictures on", 2.0), ("closing it", 0.7)
+    ("out of the folder", 0.8), ("back into it", 0.8), ("opening a picture", 1.2), ("five pictures on", 2.0), ("closing it", 0.7),
+    ("reading it meanwhile", 3.0),
+    ("searching below", 3.0)
 ]
 
 Tour has {
-    export new(): Tour = Tour(Vec[Part].new(), 0, -1.0, 0.0, Vec[f32].new(), String.new())
+    export new(): Tour = Tour(Vec[Part].new(), 0, -1.0, 0.0, Vec[f32].new(), String.new(), 0)
 
     // Before a frame: does what belongs to it.
     export act(edit self, edit app: App) {
@@ -45,6 +48,15 @@ Tour has {
             }
             8 -> { if app.viewer is Some(edit v) { let n = usize((now - self.since) / 0.35); if n < 5 and n + 1 > self.inside.len { self.inside.push('x'); v.go(1.0) } } }
             9 -> { if app.viewer is Some(edit v) and not v.closing { v.close() } }
+            10 -> {
+                app.now.scroll.move_by(ui.delta() * 5000.0)
+                app.read_again()
+                self.reads = app.reads
+            }
+            11 -> {
+                if first { app.search_for("e") }
+                app.now.scroll.move_by(ui.delta() * 5000.0)
+            }
             else -> {}
         }
     }
@@ -82,7 +94,7 @@ Tour has {
             missed += p.missed
         }
         print("")
-        print("{missed} of {frames + missed} frames missed")
+        print("{missed} of {frames + missed} frames missed; the folder was read {self.reads} times")
     }
 }
 

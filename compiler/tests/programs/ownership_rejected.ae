@@ -643,3 +643,125 @@ result_stays() { scope { let t = spawn { ^"a" } // ✗
 // error 15: a `var` needs a value of its own, but this belongs to someone else [write `copy d.pages`, or use `let` to only look at it]
 // error 16: `pages` is reached through a view that is only for reading [change the data through its owner, or pass it on with `edit`]
 // error 17: the result contains a `^str`, which can't leave its task
+
+//// job_fn
+import std.{task, thread}
+main() { let n = 3
+ let f = (x: i32) => x + n
+ let j = thread.run { f(1) }
+ print("{j.join()}") }
+// error 4: `f` contains a `(i32) -> i32`, which can't go to another thread
+
+//// job_chan
+import std.{task, thread}
+main() { let (tx, rx) = task.Channel[(i32) -> i32].bounded(1)
+ let j = thread.run { tx.close() }
+ j.join() }
+// error 3: `tx` contains a `(i32) -> i32`, which can't go to another thread
+
+//// job_borrowed
+import std.{task, thread}
+len(s: String): usize { let j = thread.run { s.len }
+ j.join() }
+main() { print("{len(String.from("a"))}") }
+// error 2: this job may outlive the data it uses
+
+//// job_view
+import std.{task, thread}
+main() { let s = String.from("abc")
+ let part = s[0..<1]
+ let j = thread.run { part.len }
+ print("{j.join()} {s}") }
+// error 4: this job may outlive the data it uses
+
+//// job_moved
+import std.{task, thread}
+main() { let s = String.from("abc")
+ let j = thread.run { s.len }
+ print("{j.join()} {s}") }
+// error 4: `s` was moved and can't be used any more [write `copy` where it is moved to keep it]
+
+//// job_edits
+import std.{task, thread}
+main() { var v = Vec[i32].new()
+ let j = thread.run { v.push(1) }
+ v.push(2)
+ j.join() }
+// error 4: `v` was moved and can't be used any more [write `copy` where it is moved to keep it]
+
+//// job_generic
+import std.{task, thread}
+f[T](move x: T): usize { let j = thread.run { let y = move x
+ 1usize }
+ j.join() }
+main() { print("{f(3)}") }
+// error 2: `x` contains a `T`, which can't go to another thread
+
+//// job_result
+import std.{task, thread}
+main() { let j = thread.run { task.Channel[thread.Job[i32]].bounded(1) }
+ let c = j.join() }
+// error 2: the result contains a `Job[i32]`, which can't go to another thread
+
+//// job_resultfn
+import std.{task, thread}
+main() { let j = thread.run { let n = 1
+ (x: i32) => x + n }
+ let c = j.join() }
+// error 2: the result contains a `(i32) -> i32`, which can't go to another thread
+
+//// job_notblock
+import std.{task, thread}
+work(): i32 = 3
+main() { let j = thread.run(work: work)
+ print("{j.join()}") }
+// error 3: the work of a job has to be a block [write `thread.run { ... }`, and call the function there]
+
+//// job_stat
+import std.{task, thread}
+static C: (task.Sender[thread.Job[i32]], task.Receiver[thread.Job[i32]]) = task.Channel[thread.Job[i32]].bounded(1)
+main() { C.0.close() }
+// error 2: `C` contains a `Job[i32]`, which belongs to one thread, but all threads share `C` [keep it in a variable, and pass it to where it is used]
+
+//// job_statfn
+import std.thread
+counter(): escaping () -> i32 {
+    var n = 0i32
+    () => { n += 1
+        n }
+}
+static F: escaping () -> i32 = counter()
+main() {
+    let j = thread.run { F() + F() }
+    print("{F()} {j.join()}")
+}
+// error 7: a function in `F` may change what it has captured, but all threads share `F` [write the function in place, without variables from around it]
+
+//// job_job
+import std.{task, thread}
+main() { let a = thread.run { 1 }
+ let b = thread.run { a.join() }
+ print("{b.join()}") }
+// error 3: `a` contains a `Job[i64]`, which can't go to another thread
+
+//// job_unhandled
+import std.{task, thread}
+main() { let j = thread.run { let s = String.from("x")
+ s.as_str() }
+ print("{j.join()}") }
+// error 3: this returns a view of `s`, which ends with the function [return a value of its own, for example with `copy`]
+
+//// job_selfy
+import std.{task, thread}
+type App { n: Vec[i32], j: thread.Job[usize]? }
+App has { go(edit self) { self.j = Some(thread.run { self.n.len }) } }
+main() { var a = App(Vec[i32].new(), None)
+ a.go() }
+// error 3: this job may outlive the data it uses
+
+//// job_region
+import std.{task, thread}
+main() { region r { let p = ^3
+ let j = thread.run { *p }
+ print("{j.join()}") } }
+// error 3: `p` contains a `^i64`, which can't go to another thread

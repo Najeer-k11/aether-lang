@@ -1,0 +1,23 @@
+import std.{thread, time, ui}
+type App { job: thread.Job[i32]?, frames: i32 }
+App has {
+    frame(edit self) {
+        self.frames += 1
+        if self.frames == 5 {
+            self.job = Some(thread.run { time.sleep(300.ms)
+                7 })
+        }
+        if self.job is Some(edit job) and job.take() is Some(n) {
+            // Without the job, nothing would have drawn this frame.
+            print("result {n}, few frames: {self.frames < 20}")
+            ui.close()
+        }
+        if self.frames < 5 { ui.redraw() }
+    }
+}
+main() {
+    var app = App(None, 0)
+    ui.window("jobs", 200, 100) { app.frame() } catch { e -> print("no graphics: {e:?}") }
+    let j = thread.run { ui.redraw() }
+    j.join()
+}

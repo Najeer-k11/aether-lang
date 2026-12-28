@@ -167,6 +167,8 @@ pub struct Channel {
     pub items: RefCell<VecDeque<Value>>,
     pub capacity: usize,
     pub closed: Cell<bool>,
+    /// How many of its two ends are still there
+    pub ends: Cell<u8>,
 }
 
 pub struct TaskResult {
@@ -174,6 +176,10 @@ pub struct TaskResult {
     pub value: RefCell<Option<Value>>,
     pub done: Cell<bool>,
     pub cancelled: Cell<bool>,
+    /// Whether `thread.run` started it. Then nobody has to care about errors.
+    pub job: Cell<bool>,
+    /// The job that it belongs to, or 0
+    pub thread: Cell<usize>,
     /// The type of the value
     pub ty: Ty,
 }

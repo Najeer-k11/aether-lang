@@ -581,7 +581,7 @@ fn read_more(m: &mut Interp, inner: &Ptr, ty: Ty) -> Run<Result<Vec<u8>, Value>>
 
 fn new_channel(m: &mut Interp, capacity: usize) -> Rc<Channel> {
     let _ = m;
-    Rc::new(Channel { items: RefCell::default(), capacity, closed: Cell::new(false) })
+    Rc::new(Channel { items: RefCell::default(), capacity, closed: Cell::new(false), ends: Cell::new(2) })
 }
 
 fn split_text(m: &mut Interp, v: &Value, f: impl Fn(&str) -> Vec<&str>) -> Run<Value> {
@@ -1474,7 +1474,9 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
         ("SpscRing", "new") => |m, n, _| {
             let capacity = m.std_args(n.result, "SpscRing").map(|a| a[1]);
             let capacity = capacity.and_then(|t| if let TyKind::ConstInt(n) = m.kind(t) { Some(*n as usize) } else { None });
-            Ok(object(Object::Receiver(new_channel(m, capacity.unwrap_or(1)))))
+            let c = new_channel(m, capacity.unwrap_or(1));
+            c.ends.set(1);
+            Ok(object(Object::Receiver(c)))
         },
         ("SpscRing", "push_or_drop") => |m, n, a| {
             let o = m.object(&a[0])?;
@@ -1503,6 +1505,35 @@ pub fn find(owner: &str, name: &str) -> Option<NativeFn> {
             match t.value.borrow_mut().take() { Some(v) => Ok(v), None => trap("this task was cancelled, so it has no result") }
         },
         ("Task", "cancel") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            if !t.done.get() { t.cancelled.set(true); }
+            Ok(Value::Unit)
+        },
+        // There is only one thread here, so a job is a task.
+        ("std.thread", "run") => |m, _, a| {
+            let job = m.spawn(&a[1], None)?;
+            if let Value::Object(o) = &job && let Object::Task(t) = &**o { t.job.set(true); t.thread.set(t.id); }
+            Ok(job)
+        },
+        // A task that is cancelled stops by itself.
+        ("std.thread", "stopped") => |_, _, _| Ok(Value::Bool(false)),
+        ("Job", "take") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            let v = t.value.borrow_mut().take();
+            Ok(Value::option(v))
+        },
+        ("Job", "join") => |m, _, a| {
+            let o = m.object(&a[0])?;
+            let Object::Task(t) = &*o else { return shape() };
+            if !t.done.get() { return Err(Stop::Block(Wait::Tasks(vec![t.clone()]), a)); }
+            match t.value.borrow_mut().take() {
+                Some(v) => Ok(v),
+                None => trap("this job was cancelled or its result was taken, so there is nothing to join"),
+            }
+        },
+        ("Job", "cancel") => |m, _, a| {
             let o = m.object(&a[0])?;
             let Object::Task(t) = &*o else { return shape() };
             if !t.done.get() { t.cancelled.set(true); }

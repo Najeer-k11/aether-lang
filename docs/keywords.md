@@ -323,7 +323,7 @@ long: elephant
 | `simd for` | asks for several numbers in one step of the processor |
 | `select` | waits for the first of several things. **Not available yet:** the checker knows it, but such programs don't run. |
 
-Today all tasks take turns on one thread, so `par for` gives the right result but isn't faster.
+All tasks of a thread take turns, so `par for` gives the right result but isn't faster. For work on another thread, there is [`thread.run`](language.md#work-on-another-thread), which is a function.
 
 ```aether
 import std.task.Channel

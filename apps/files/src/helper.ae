@@ -1,11 +1,14 @@
-// Other processes: helpers, which are this program again and do what takes
-// long, and other programs. The window never waits for any of them.
+// Other processes: helpers, which are this program again and read pictures, and
+// other programs. The window never waits for any of them.
+//
+// Pictures aren't read on other threads, because C libraries do that, and
+// anybody can make a broken file. If a helper crashes, the window goes on.
 //
 // A helper gets one order after the other through a pipe, and writes what it
 // has made into a file that only exists in memory. A short answer through
 // another pipe says that it is there.
 import core.ptr
-import files.{decode, disk}
+import files.decode
 
 extern "c" {
     make_pipe(edit ends: [i32], how: i32): i32 = "pipe2"
@@ -42,24 +45,22 @@ type Waiting { file: i32, wanted: i16, happened: i16 }
 export ignore_broken_pipes() { trust "1 means that nothing happens" { on_signal(13, 1) } }
 
 // Starts a program. Returns its number, or 0. `files` are its input, its
-// output, and its files 3 and 4; without them, it has none and is on its own.
-start_program(program: str, words: [String], files: (i32, i32, i32, i32)?): i32 {
+// output, and its file 3; without them, it has none and is on its own.
+start_program(program: str, words: [String], files: (i32, i32, i32)?): i32 {
     trust "every list is as long as the C function expects, and lives until it returns" {
         var actions = [0u64; 32]
         var rules = [0u64; 64]
         start_actions(edit actions)
         start_rules(edit rules)
-        if files is Some((input, output, other, last)) {
-            // The numbers 0 to 4 may be in use for something else until they are set.
+        if files is Some((input, output, other)) {
+            // The numbers 0 to 3 may be in use for something else until they are set.
             then_copy(edit actions, input, 100)
             then_copy(edit actions, output, 101)
             then_copy(edit actions, other, 102)
-            then_copy(edit actions, last, 103)
             then_copy(edit actions, 100, 0)
             then_copy(edit actions, 101, 1)
             then_copy(edit actions, 102, 3)
-            then_copy(edit actions, 103, 4)
-            then_close(edit actions, 5)
+            then_close(edit actions, 4)
         } else {
             for n in 0..<3 { then_open(edit actions, n, "/dev/null", 2, 0) }
             then_close(edit actions, 3)
@@ -122,14 +123,13 @@ Helper can Drop {
 
 const AnswerSize: usize = 48
 
-// `watch` is the file through which it says which folder to watch.
-export start(watch: i32 = -1): Helper? {
+export start(): Helper? {
     trust "both lists have two places" {
         var (orders, answers) = ([0i32; 2], [0i32; 2])
         if make_pipe(edit orders, 0x80000) != 0 or make_pipe(edit answers, 0x80000) != 0 { return None }
         let file = memory_file("aether-files", 1)
         if file < 0 { return None }
-        let child = start_program("/proc/self/exe", [String.from("--helper")], Some((orders[0], answers[1], file, if watch >= 0 { watch } else { file })))
+        let child = start_program("/proc/self/exe", [String.from("--helper")], Some((orders[0], answers[1], file)))
         close_file(orders[0])
         close_file(answers[1])
         if child == 0 { return None }
@@ -148,15 +148,7 @@ Helper has {
     }
 
     // Names can't contain a zero, so it stands between the parts.
-    //
-    // With `watched`, the folder is watched from now on, and no longer the one
-    // that has this number.
-    export read_folder(edit self, path: str, order: disk.Order, backwards: bool, hidden: bool, watched: i32?) {
-        let sort = when order { ByName -> 0, BySize -> 1, ByTime -> 2 }
-        let how = (if backwards { 1 } else { 0 }) + (if hidden { 2 } else { 0 }) + (if watched.is_some() { 4 } else { 0 })
-        self.send("f\0{sort}\0{how}\0{watched else -1}\0{path}")
-    }
-    export read_picture(edit self, path: str, across: usize, down: usize) { self.send("p\0{across}\0{down}\00\0{path}") }
+    export read_picture(edit self, path: str, across: usize, down: usize) { self.send("{across}\0{down}\0{path}") }
 
     // Its answer, if there is one. A helper that has ended also has something
     // to read, but nothing comes.
@@ -236,20 +228,8 @@ export serve() {
         let text = String.from_utf8_lossy(order)
         var parts = Vec[String].new()
         for p in text.split('\0') { parts.push(String.from(p)) }
-        if parts.len != 5 { return }
-        if parts[0] == "f" {
-            let sort: disk.Order = when parts[1].as_str() { "1" -> BySize, "2" -> ByTime, else -> ByName }
-            let how = parse[u32](parts[2]) else 0
-            // First this, so that no change is missed while it is read
-            let watched = if how & 4 != 0 { disk.watch(4, parts[4]) } else { -1 }
-            let (bytes, count, problem) = disk.read_folder(parts[4], sort, how & 1 != 0, how & 2 != 0)
-            let wrote = write_all(bytes)
-            let old = parse[i32](parts[3]) else -1
-            if problem != 0 { if watched >= 0 and watched != old { disk.forget(4, watched) } } else if old >= 0 and watched >= 0 and watched != old { disk.forget(4, old) }
-            say(if wrote { problem } else { 5 }, bytes.len, [count, usize((watched + 1).max(0)), 0, 0])
-        } else {
-            let made = decode.read(parts[4], parse[usize](parts[1]) else 1, parse[usize](parts[2]) else 1)
-            if made is Some(m) and write_all(m.pixels) { say(0, m.pixels.len, [m.across, m.down, m.width, m.height]) } else { say(22, 0, [0; 4]) }
-        }
+        if parts.len != 3 { return }
+        let made = decode.read(parts[2], parse[usize](parts[0]) else 1, parse[usize](parts[1]) else 1)
+        if made is Some(m) and write_all(m.pixels) { say(0, m.pixels.len, [m.across, m.down, m.width, m.height]) } else { say(22, 0, [0; 4]) }
     }
 }

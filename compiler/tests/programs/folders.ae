@@ -1,0 +1,61 @@
+// Reads folders on other threads, as the file explorer does; see tests/files.rs
+import std.{env, task, thread, time}
+import files.disk
+
+show(found: disk.Contents) {
+    for i in 0..<found.list.count { print("{found.list.name(i)} {found.list.is_folder(i)}") }
+}
+
+main() {
+    let folder = String.from(env.args().nth(1) else ".")
+    let missing: String = "{folder}/missing"
+    let gone = thread.run { disk.read(missing, ByName, false, false, true) }
+    gone.join() catch { Refused(n) -> { print("{n}: {disk.words_of(n)}"); disk.read(folder, ByName, false, false, false) else return } }
+
+    let here = copy folder
+    let job = thread.run(alone: true) { disk.read(here, ByName, false, false, true) }
+    let found = job.join() catch { Refused(n) -> { print("refused {n}"); return } }
+    show(found)
+    if found.watch is Some(w) {
+        print("changed: {w.has_changed()}")
+        disk.make_folder(disk.join(folder, "file 3"))
+        print("changed: {w.has_changed()}")
+        print("changed: {w.has_changed()}")
+    }
+
+    // Many are left behind, and the last one still gives everything.
+    var last: thread.Job[disk.Contents ! disk.Refused]? = None
+    for _ in 0..<200 {
+        let here = copy folder
+        last = Some(thread.run(alone: true) { disk.read(here, ByName, true, false, true) })
+    }
+    if move last is Some(job) { show(job.join() else return) }
+
+    // Below the folder, the nearest ones first, and without what is in it
+    for (text, hidden) in [("file", false), ("file", true), ("nothing", false)] {
+        let (to, parts) = task.Channel[disk.Part].bounded(2)
+        let (here, words, all_of_them) = (copy folder, String.from(text), copy hidden)
+        let job = thread.run(alone: true) { disk.find(here, words, all_of_them, move to) }
+        var all = disk.Listing.empty()
+        while parts.recv() is Some(p) {
+            all.append(p.list)
+            if p.done { print("{all.count} in {p.folders} folders, more: {p.more}") }
+        }
+        job.join()
+        for i in 0..<all.count { print("  {all.name(i)} | {all.low(i)} | {if all.is_folder(i) { "folder" } else { disk.size_text(all.size(i)) }}") }
+        var numbers = Vec[usize].new()
+        for i in 0..<all.count { numbers.push(i) }
+        let by_size = disk.sorted(all, move numbers, BySize, false)
+        for i in by_size { if not all.is_folder(i) { print("  {all.name(i)}") } }
+        all.cut(1)
+        print("{all.count}")
+    }
+
+    // Nobody waits for these.
+    for n in 0..<100 {
+        let (to, parts) = task.Channel[disk.Part].bounded(1)
+        let here = copy folder
+        let job = thread.run(alone: true) { disk.find(here, "e", true, move to) }
+        if n % 2 == 0 { parts.recv() }
+    }
+}

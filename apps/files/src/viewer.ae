@@ -16,6 +16,7 @@ export type Viewer {
     opened: Spring
     export closing: bool
     fresh: bool              // the mouse button that opened it is still down
+    first_frame: bool        // the key that opened it is still in the input
 }
 
 export has_picture(f: Folder, n: usize): bool {
@@ -34,7 +35,7 @@ export place_of(l: Look, width: usize, height: usize): Rect {
 
 Viewer has {
     export new(n: usize): Viewer {
-        var v = Viewer([n], Spring.new(0.0), n, n, Spring.new(0.0), false, true)
+        var v = Viewer([n], Spring.new(0.0), n, n, Spring.new(0.0), false, true, true)
         v.opened.to = 1.0
         ui.animate()
         v
@@ -111,7 +112,7 @@ Viewer has {
             if from.y + from.h > folder.y and from.y < folder.y + folder.h {
                 place = motion.mix_rect(from, to, open)
                 alpha = 1.0
-                radius = motion.mix(6.0, 0.0, open.min(1.0))
+                radius = motion.mix(3.0, 0.0, open.min(1.0))
             } else {
                 // It was scrolled away meanwhile.
                 place = to.inset((1.0 - open) * to.w.min(to.h) * 0.15)
@@ -121,7 +122,7 @@ Viewer has {
         if t.small(path, f.list.time(i)) is Some(s) and s.image is Some(image) {
             thumbs.draw(image, place, alpha, radius)
             shown = true
-        } else if known or open > 0.5 { ui.fill(place, art.Raised.alpha(alpha), radius: 8.0) }
+        } else if known or open > 0.5 { ui.fill(place, art.Raised.alpha(alpha), radius: 3.0) }
         if t.big(path, across, down) is Some(l) and l.whole {
             if l.broken {
                 if not shown { ui.draw_label("This picture can't be read", place, art.Quiet.alpha(alpha)) }
@@ -141,7 +142,7 @@ Viewer has {
         self.look_around(f)
         let open = self.opened.at.min(1.0)
         let whole = Rect(0.0, 0.0, ui.size().x, ui.size().y)
-        ui.fill(whole, ui.rgb(0x05080C).alpha(0.94 * open))
+        ui.fill(whole, ui.rgb(0x0B0A0A).alpha(0.95 * open))
         let area = Rect(24.0, 56.0, (whole.w - 48.0).max(10.0), (whole.h - 80.0).max(10.0))
         let middle = self.row.at
         let count = self.all.len
@@ -156,7 +157,7 @@ Viewer has {
         let n = self.all[main]
         let i = f.shown[n]
         let ink = (c: Color) => c.alpha(((open - 0.4) / 0.6).max(0.0))
-        let (name, wide) = words.fit(f.list.name(i), Font(size: 14.0, weight: 600), whole.w - 420.0)
+        let (name, wide) = words.fit(f.title(n).1, Font(size: 14.0, weight: 600), whole.w - 420.0)
         words.at_middle(name, 24.0, 28.0, ink(art.Ink), Font(size: 14.0, weight: 600))
         var more: String = "{main + 1} of {count}   {disk.size_text(f.list.size(i))}"
         if t.small(disk.join(f.path, f.list.name(i)), f.list.time(i)) is Some(s) and s.width > 0 { more = "{more}   {s.width} × {s.height}" }
@@ -171,7 +172,7 @@ Viewer has {
             let place = Rect(c.x - 20.0, c.y - 20.0, 40.0, 40.0)
             let over = ui.hovered(place)
             let light = lights.of(u64(900 + n), over)
-            ui.circle(c, 20.0, ink(ui.White).alpha((0.06 + 0.12 * light) * open))
+            ui.fill(place, ink(ui.White).alpha((0.05 + 0.12 * light) * open), radius: 6.0)
             art.sign(what, c, ink(ui.White))
             if over and input.pressed and not self.closing {
                 hit = true
@@ -179,10 +180,12 @@ Viewer has {
             }
         }
         if not input.held { self.fresh = false }
+        let first = self.first_frame
+        self.first_frame = false
         if self.closing { return false }
         if input.pressed and not hit and not self.fresh { self.close() }
         if input.wheel.y != 0.0 { self.go(if input.wheel.y > 0.0 { -1.0 } else { 1.0 }) }
-        if input.key is Some(k) {
+        if input.key is Some(k) and not first {
             when k.key {
                 Left | Up | PageUp -> self.go(-1.0)
                 Right | Down | PageDown -> self.go(1.0)

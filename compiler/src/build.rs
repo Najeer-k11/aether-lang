@@ -218,6 +218,67 @@ impl<'p> Cx<'p> {
             _ => None,
         }
     }
+
+    /// The first type inside that a rule for threads is about
+    pub(crate) fn stays_here(&mut self, t: Ty, rule: Rule, seen: &mut Vec<Ty>) -> Option<Ty> {
+        if seen.contains(&t) {
+            return None;
+        }
+        seen.push(t);
+        let parts = match self.i.kind(t) {
+            // Nobody knows what is in these.
+            TyKind::Fn(..) | TyKind::Any(..) | TyKind::Param(_) | TyKind::Proj(..) => return (rule != Rule::Shares).then_some(t),
+            TyKind::RegionPtr(_) | TyKind::RawPtr(..) => return (rule == Rule::Crosses).then_some(t),
+            TyKind::Tuple(ts) | TyKind::ErrorSet(ts) => ts.to_vec(),
+            TyKind::Array(e, _) | TyKind::Slice(e) => vec![e],
+            TyKind::Fallible(a, b) => vec![a, b],
+            TyKind::Adt(id, args) => {
+                if rule != Rule::HasFunction && self.of_thread(id) {
+                    return Some(t);
+                }
+                // What is in these goes from one thread to another.
+                if rule == Rule::Shares && self.hands_over(id) {
+                    let mut seen = Vec::new();
+                    return args.iter().find_map(|t| self.stays_here(*t, Rule::Crosses, &mut seen));
+                }
+                if let Some(found) = args.iter().find_map(|t| self.stays_here(*t, rule, seen)) {
+                    return Some(found);
+                }
+                if self.std_name(id).is_some() {
+                    return None;
+                }
+                self.fields_of(t)
+            }
+            _ => return None,
+        };
+        parts.into_iter().find_map(|t| self.stays_here(t, rule, seen))
+    }
+
+    /// Types of the library that belong to the thread they were made on
+    fn of_thread(&self, id: TypeId) -> bool {
+        let info = self.i.p.adt(id);
+        let module = self.i.p.module(info.env.module);
+        if !module.interface {
+            return &*info.name == "Image" && &*module.path == "std.ui";
+        }
+        #[rustfmt::skip]
+        let found = matches!(&*info.name, "Task" | "Job" | "Generator" | "Stream" | "Region" | "RegionCell");
+        found
+    }
+
+    /// Types through which threads that share a value can hand something over
+    fn hands_over(&mut self, id: TypeId) -> bool {
+        matches!(self.std_name(id).as_deref(), Some("Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing"))
+    }
+}
+
+/// What a type is looked at for: whether it may go to another thread, whether
+/// several may look at it, or whether it holds a function
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rule {
+    Crosses,
+    Shares,
+    HasFunction,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2250,6 +2311,37 @@ impl<'a, 'p> Builder<'a, 'p> {
         self.make(ty, vec![Operand::Copy(Place::of(closure))], None, Op::Spawn { closure, tasks }, e.span)
     }
 
+    /// The block of `thread.run`. It owns all that it uses, and runs only once.
+    fn job(&mut self, e: &Expr, body: &Expr) -> Local {
+        let (ty, span) = (self.ty(e), e.span);
+        let TyKind::Fn(_, result) = self.cx.i.kind(ty) else { return self.constant(ty, span) };
+        let fails = match self.cx.i.kind(result) {
+            TyKind::Fallible(_, errors) => errors,
+            _ => Ty::NEVER,
+        };
+        self.open_frame(0, result, fails, span, Origin::Heap, true);
+        let v = self.value_as(body, result, Mode::Own);
+        self.set_return(v, body.span);
+        let closure = self.close_closure(ty, span, true);
+        if self.f().closures.get(&closure).is_some_and(|c| c.summary.view) {
+            let message = "the result of a job must be a value of its own, but this belongs to someone else";
+            self.cx.error(body.span, message, Some("return a `copy`"), Vec::new());
+        }
+        self.emit(StmtKind::MustOwn(closure, "this job may outlive the data it uses"), span);
+        if let Some(t) = self.cx.stays_here(result, Rule::Crosses, &mut Vec::new()) {
+            let shown = self.cx.i.show(t);
+            self.cx.error(span, format!("the result contains a `{shown}`, which can't go to another thread"), None, Vec::new());
+        }
+        closure
+    }
+
+    fn is_run(&self, callee: &Callee) -> bool {
+        let Callee::Fn(f) = callee else { return false };
+        let info = self.cx.i.p.func(*f);
+        let module = self.cx.i.p.module(info.env.module);
+        module.interface && &*info.sig.name == "run" && &*module.path == "std.thread"
+    }
+
     /// Checks the finished closure body and captures what it uses.
     fn close_closure(&mut self, ty: Ty, span: Span, escapes: bool) -> Local {
         let Frame { mut body, captures, spawn, result, .. } = self.close_frame(Span { start: span.end.saturating_sub(1), end: span.end });
@@ -2266,13 +2358,21 @@ impl<'a, 'p> Builder<'a, 'p> {
                 continue;
             }
             let how = &mut taken.last_mut().unwrap().how;
-            if spawn && let Some(t) = self.cx.not_sendable(decl.ty, &mut Vec::new()) {
+            let trivial = self.cx.trivial(decl.ty) && decl.view.is_none();
+            let borrowed = matches!(decl.kind, LocalKind::Borrowed(_));
+            if spawn && escapes {
+                // It can't use what is borrowed anyway, which `MustOwn` reports.
+                if (!borrowed || trivial) && let Some(t) = self.cx.stays_here(decl.ty, Rule::Crosses, &mut Vec::new()) {
+                    let (name, shown) = (decl.name.clone().unwrap_or_default(), self.cx.i.show(t));
+                    let message = format!("`{name}` contains a `{shown}`, which can't go to another thread");
+                    self.cx.error(span, message, None, Vec::new());
+                }
+            } else if spawn && let Some(t) = self.cx.not_sendable(decl.ty, &mut Vec::new()) {
                 let (name, shown) = (decl.name.clone().unwrap_or_default(), self.cx.i.show(t));
                 let message = format!("`{name}` contains a `{shown}`, which can't be used by another task");
                 self.cx.error(span, message, None, Vec::new());
             }
-            let trivial = self.cx.trivial(decl.ty) && decl.view.is_none();
-            let owned = decl.view.is_none() && !matches!(decl.kind, LocalKind::Borrowed(_));
+            let owned = decl.view.is_none() && !borrowed;
             if decl.view.is_some() || trivial && (!decl.mutable || escapes) {
                 *how = CaptureHow::Copy;
             } else if escapes && owned {
@@ -2381,7 +2481,10 @@ impl<'a, 'p> Builder<'a, 'p> {
         if own == 1
             && let TyKind::Adt(_, targs) = self.cx.i.kind(params.first().map_or(Ty::ERROR, |p| p.declared))
         {
+            // The result of a job is always a value of its own.
+            let job = params.first().is_some_and(|p| self.cx.i.is_std(p.declared, "Job").is_some());
             let inherits = of_view
+                && !job
                 && sig.self_convention != Some(Convention::Read)
                 && targs.iter().any(|t| matches!(self.cx.i.kind(*t), TyKind::Param(p) if mentions(self, ret, p)));
             s.view |= inherits;
@@ -2526,11 +2629,20 @@ impl<'a, 'p> Builder<'a, 'p> {
             let v = self.value(callee, Mode::Look);
             (v, self.f().closures.get(&v).cloned())
         });
+        let runs = self.is_run(&fact.callee);
         for (a, slot) in args.iter().zip(&fact.args) {
             let Some(i) = *slot else {
                 self.read(&a.value);
                 continue;
             };
+            if runs && matches!(self.cx.i.kind(fact.params[i].ty), TyKind::Fn(..)) {
+                if let ExprKind::Lambda { body, .. } = &a.value.kind {
+                    slots[i] = Some(Pending::Ready(self.job(&a.value, body)));
+                    continue;
+                }
+                let help = Some("write `thread.run { ... }`, and call the function there");
+                self.cx.error(a.value.span, "the work of a job has to be a block", help, Vec::new());
+            }
             let storage = known.as_ref().is_some_and(|s| s.from.contains(&Origin::Storage(i as u32)));
             let p = fact.params[i];
             slots[i] = Some(self.argument(&a.value, a.convention, p, storage, true));

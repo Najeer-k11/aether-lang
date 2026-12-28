@@ -185,6 +185,20 @@ Gen has {
                 $R r_ = {{}}; memcpy(&r_, $0->result, sizeof r_); $0->has = false; ae_release($0, at, true); return r_;
                 """)
             ("Task", "cancel") -> say("ae_cancel($0); return ($R){{}};")
+            ("std.thread", "run") -> {
+                let kind = self.task_kind(try self.inside(call.result))
+                "return ae_run_job(&{kind}, $1, $0, at);"
+            }
+            ("std.thread", _) -> say("return ae_job_is_cancelled();")
+            ("Job", "take") -> flat("""
+                $R r_ = {{}}; if (ae_take_result($0, &r_.u.v1.f0)) r_.tag = 1; return r_;
+                """)
+            ("Job", "join") -> flat("""
+                if (!ae_join_job($0, at)) {{ ae_leave_job($0); return ($R){{}}; }}
+                $R r_ = {{}}; bool there = ae_take_result($0, &r_); ae_leave_job($0);
+                if (!there) ae_trap(at, "this job was cancelled or its result was taken, so there is nothing to join"); return r_;
+                """)
+            ("Job", "cancel") -> say("ae_cancel_job($0); return ($R){{}};")
             ("std.task", _) -> try self.join_all(first else fail NoCode)
             ("Mutex" | "RwLock", "new") -> say("$R r_ = {{}}; r_.v = $0; return r_;")
             ("Mutex" | "RwLock", _) -> {
@@ -192,34 +206,30 @@ Gen has {
                 let value = self.call_directly("$1", call.types[1], ["$0.v"])
                 let copied = self.keep("n_", "o_", to, "!ae_views($1)", call.is_view)
                 flat("""
-                    while ($0.held) if (!ae_wait(&$0.waiting, AE_NEVER, at)) return ($R){{}};
-                    $0.held = true; $R o_ = {value}, n_ = o_; $0.held = false; ae_wake_all(&$0.waiting);
+                    if (!ae_hold(&$0.held, &$0.waiting, at)) return ($R){{}};
+                    $R o_ = {value}, n_ = o_; ae_let_loose(&$0.held, &$0.waiting);
                     if (ae_unwinding) return o_; {copied}return n_;
                     """)
             }
             ("Channel", _) ->
                 "ae_channel* c = ae_new_channel({if name == "bounded" { "$0" } else { "SIZE_MAX" }}); return ($R){{c, c}};"
             ("Sender", "send") -> flat("""
-                while (!$0->closed && ae_waiting($0) >= $0->room)
-                if (!ae_wait(&$0->senders, AE_NEVER, at)) {{ {gone}return ($R){{}}; }}
-                if ($0->closed) {{ {gone}{Failure} }} *({item}*)ae_put_item($0, sizeof({item})) = $1; return ($R){{}};
+                ae_sent s = ae_send_item($0, &$1, sizeof({item}), at); if (s == AE_SENT) return ($R){{}};
+                {gone}if (s == AE_CLOSED) {Failure} return ($R){{}};
                 """)
             ("Sender", "close") -> say("ae_close_channel($0); return ($R){{}};")
-            ("Receiver", _) -> {
-                let wait: String = if name != "recv" { String.new() } else {
-                    "while (!$0->closed && !ae_waiting($0)) if (!ae_wait(&$0->receivers, AE_NEVER, at)) {Nothing} "
-                }
-                "{wait}if (!ae_waiting($0)) {Nothing} {there(say("*({item}*)ae_take_item($0, sizeof({item}))"))}"
-            }
-            ("SpscRing", "new") -> say("$R r_; r_.from = r_.len = 0; return r_;")
+            ("Receiver", _) ->
+                "$R r_ = {{}}; if (ae_receive_item($0, &r_.u.v1.f0, sizeof({item}), {name == "recv"}, at)) r_.tag = 1; return r_;"
+            ("SpscRing", "new") -> say("$R r_; r_.busy = (ae_lock){{0}}; r_.from = r_.len = 0; return r_;")
             ("SpscRing", "push_or_drop") -> {
                 let n = "(sizeof $0.a / sizeof *$0.a)"
-                "if ($0.len < {n}) $0.a[($0.from + $0.len++) % {n}] = $1; else {{ {gone}}} return ($R){{}};"
+                "ae_take_lock(&$0.busy); if ($0.len < {n}) {{ $0.a[($0.from + $0.len++) % {n}] = $1; ae_give_lock(&$0.busy); }} else {{ ae_give_lock(&$0.busy); {gone}}} return ($R){{}};"
             }
             ("SpscRing", "pop") -> flat("""
-                if (!$0.len) {Nothing} size_t i = $0.from; $0.from = (i + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; {there("$0.a[i]")}
+                ae_take_lock(&$0.busy); if (!$0.len) {{ ae_give_lock(&$0.busy); {Nothing} }} {item} x_ = $0.a[$0.from];
+                $0.from = ($0.from + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; ae_give_lock(&$0.busy); {there("x_")}
                 """)
-            ("SpscRing", "is_empty") -> say("return $0.len == 0;")
+            ("SpscRing", "is_empty") -> say("ae_take_lock(&$0.busy); bool r_ = $0.len == 0; ae_give_lock(&$0.busy); return r_;")
             ("ThreadPerCore" | "WorkStealing", _) -> "return {self.call_directly("$1", call.types[1], [])};"
             ("Local", _) -> "return {self.call_directly("$0", call.types[0], [])};"
             _ -> fail NoCode

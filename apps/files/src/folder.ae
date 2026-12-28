@@ -5,7 +5,7 @@
 // that can be seen remember where they were, and glide to their new places.
 import std.ui
 import std.ui.{Rect, Point, Font, gpu}
-import files.{motion, words}
+import files.{disk, motion, words}
 import files.disk.Listing
 import files.motion.Spring
 
@@ -16,15 +16,16 @@ export type Look {
     export grid: f32        // 0 in a list, 1 between others
 } can Copy
 
-export const NameFont: Font = Font(size: 14.0)
-const RowHigh: f64 = 46.0
-const TileHigh: f64 = 154.0
-const Edge: f32 = 10.0
+export const NameFont: Font = Font(size: 13.5)
+export const RowHigh: f64 = 30.0
+export const TileHigh: f64 = 158.0
+const Edge: f32 = 6.0
 export const Nobody: usize = usize.MAX
 
 export type Folder {
     export path: String
-    export list: Listing
+    export list: Listing                // after the first `own`, it goes on with what was found below
+    own: usize, export version: usize   // of `shown`; more at its end doesn't count
     export shown: Vec[usize]            // numbers in the list, after searching
     export scroll: ui.Scroll
     export chosen: Set[usize]           // numbers in the list
@@ -39,16 +40,19 @@ export tiles(area: Rect): usize = usize(((area.w - Edge * 2.0) / 148.0).floor().
 Folder has {
     export new(path: str, move list: Listing): Folder {
         var f = Folder(
-            String.from(path), move list, Vec[usize].new(), ui.Scroll.new(), Set[usize].new(), Nobody, Nobody,
+            String.from(path), Listing.empty(), 0, 0, Vec[usize].new(), ui.Scroll.new(), Set[usize].new(), Nobody, Nobody,
             Map[String, Look].new(), Spring.new(1.0), String.new(), Vec[usize].new(), 0, false, 0.0, false
         )
+        f.own = list.count
+        f.list = move list
         f.show_all()
         f
     }
     show_all(edit self) {
+        self.version += 1
         self.shown.clear()
-        self.shown.reserve(self.list.count)
-        for i in 0..<self.list.count { self.shown.push(i) }
+        self.shown.reserve(self.own)
+        for i in 0..<self.own { self.shown.push(i) }
     }
 
     // ---- Places
@@ -58,6 +62,9 @@ Folder has {
         let n = self.shown.len
         if grid { f64((n + tiles(area) - 1) / tiles(area)) * TileHigh } else { f64(n) * RowHigh }
     }
+
+    // The folder in which one is, if it was found below this one, and its name
+    export title(self, n: usize): (str, str) = disk.parts(self.list.name(self.shown[n]))
 
     // Where the top and the lower end of a place are in the whole folder. With
     // many files, `f32` would be too coarse for this.
@@ -72,13 +79,14 @@ Folder has {
         if grid {
             let count = tiles(area)
             let wide = (area.w - Edge * 2.0) / f32(count)
-            let box = Rect(area.x + Edge + wide * f32(n % count) + 3.0, y + 3.0, wide - 6.0, f32(TileHigh) - 6.0)
+            let box = Rect(area.x + Edge + wide * f32(n % count) + 2.0, y + 2.0, wide - 4.0, f32(TileHigh) - 4.0)
             let art = Rect(box.x + (box.w - 128.0) / 2.0, box.y + 10.0, 128.0, 100.0)
-            let (_, name) = words.fit(self.list.name(self.shown[n]), NameFont, box.w - 14.0)
-            return Look(box, art, Point(box.x + (box.w - name) / 2.0, box.y + 128.0), 1.0)
+            let (way, name) = self.title(n)
+            let (_, wide) = words.fit(name, NameFont, box.w - 14.0)
+            return Look(box, art, Point(box.x + (box.w - wide) / 2.0, box.y + (if way.is_empty() { 130.0 } else { 124.0 })), 1.0)
         }
         let box = Rect(area.x + Edge, y + 1.0, area.w - Edge * 2.0, f32(RowHigh) - 2.0)
-        Look(box, Rect(box.x + 10.0, box.y + 5.0, 34.0, 34.0), Point(box.x + 58.0, box.y + box.h / 2.0), 0.0)
+        Look(box, Rect(box.x + 9.0, box.y + 4.0, 20.0, 20.0), Point(box.x + 40.0, box.y + box.h / 2.0), 0.0)
     }
 
     // Where it is now, and how much of it can be seen
@@ -134,6 +142,7 @@ Folder has {
         var names = Set[String].new()
         for i in self.chosen { names.insert(String.from(self.list.name(i))) }
         let last = if self.at < self.shown.len { String.from(self.list.name(self.shown[self.at])) } else { String.new() }
+        self.own = list.count
         self.list = move list
         self.chosen = Set[usize].new()
         if names.len > 0 { for i in 0..<self.list.count { if names.contains(String.from(self.list.name(i))) { self.chosen.insert(i) } } }
@@ -189,20 +198,52 @@ Folder has {
     export search(edit self, area: Rect, grid: bool, most: f64) {
         if not self.searching { return }
         let start = gpu.seconds()
-        while self.next < self.list.count {
+        // What was found below stays as long as it fits, too.
+        let end = if self.sought.is_empty() { self.own } else { self.list.count }
+        while self.next < end {
             if self.next % 256 == 0 and gpu.seconds() - start > most { ui.animate(); return }
             if self.sought.is_empty() or self.list.low(self.next).contains(self.sought.as_str()) { self.found.push(self.next) }
             self.next += 1
         }
         self.searching = false
-        if self.found == self.shown { return }
+        if self.found == self.shown { if self.sought.is_empty() { self.list.cut(self.own) }; return }
         if self.settle.at >= 1.0 or self.before.len == 0 { self.remember(area, grid) }
         self.shown = copy self.found
+        self.version += 1
+        if self.sought.is_empty() { self.list.cut(self.own) }
         self.at = Nobody
         self.from = Nobody
         self.chosen = Set[usize].new()
         self.scroll = ui.Scroll.new()
         if not self.sought.is_empty() and self.shown.len > 0 { self.select(0, false, false) }
+    }
+
+    // Adds what was found below this folder. `fresh`: in the place of what a
+    // search before this one has found
+    export add_below(edit self, more: Listing, fresh: bool) {
+        if fresh and self.list.count > self.own {
+            while self.shown.last() is Some(i) and i >= self.own { self.shown.pop() }
+            for i in self.own..<self.list.count { self.chosen.remove(i) }
+            self.list.cut(self.own)
+            self.version += 1
+            if self.at >= self.shown.len { self.at = Nobody }
+            if self.from >= self.shown.len { self.from = Nobody }
+        }
+        for i in self.list.count..<self.list.count + more.count { self.shown.push(i) }
+        self.list.append(more)
+        if self.at == Nobody and self.chosen.len == 0 and self.shown.len > 0 { self.select(0, false, false) }
+    }
+
+    // Takes over another order of the first ones that are shown.
+    export reorder(edit self, move order: Vec[usize], area: Rect, grid: bool) {
+        self.remember(area, grid)
+        let last = if self.at < self.shown.len { self.shown[self.at] } else { Nobody }
+        for i in order.len..<self.shown.len { order.push(self.shown[i]) }
+        self.shown = move order
+        self.version += 1
+        (self.at, self.from) = (Nobody, Nobody)
+        if last == Nobody { return }
+        for (n, i) in self.shown.enumerate() { if i == last { self.at = n; self.from = n; break } }
     }
 
     // ---- Selecting

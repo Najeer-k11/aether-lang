@@ -180,14 +180,15 @@ impl Gen<'_> {
             "Utf8Error" => "ae_unit".into(),
             "File" | "TcpStream" | "TcpListener" => "int".into(),
             "Task" => "ae_task*".into(),
+            "Job" => "ae_job*".into(),
             "Sender" | "Receiver" => "ae_channel*".into(),
             "Mutex" | "RwLock" => {
                 let inner = self.c(args[0]);
-                self.define(t, format!("struct {{ {inner} v; bool held; ae_queue waiting; }}"))
+                self.define(t, format!("struct {{ {inner} v; uint32_t held; ae_queue waiting; }}"))
             }
             "SpscRing" => {
                 let (inner, n) = (self.c(args[0]), self.const_int(args[1]));
-                self.define(t, format!("struct {{ size_t from, len; {inner} a[{n}]; }}"))
+                self.define(t, format!("struct {{ ae_lock busy; size_t from, len; {inner} a[{n}]; }}"))
             }
             "SocketAddr" => "ae_address".into(),
             "BufReader" | "BufWriter" => {
@@ -221,6 +222,7 @@ impl Gen<'_> {
             "RegionCell" | "Atomic" => "ae_free(*p);".into(),
             "File" | "TcpStream" | "TcpListener" => "close(*p);".into(),
             "Task" => "ae_release(*p, (*p)->at, false);".into(),
+            "Job" => "ae_leave_job(*p);".into(),
             "Sender" | "Receiver" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
                 let (c, one) = (self.c(args[0]), self.drop_at("x[i]", args[0]));
@@ -229,7 +231,7 @@ impl Gen<'_> {
                 } else {
                     format!("{c}* x = (*p)->items.data; for (size_t i = (*p)->first; i < (*p)->items.len; i++) {{ {one}}} ")
                 };
-                format!("if (--(*p)->count) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);")
+                format!("if (!ae_leave_channel(*p)) return; {all}ae_free_vec(&(*p)->items); ae_free(*p);")
             }
             "Mutex" | "RwLock" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
@@ -301,7 +303,8 @@ impl Gen<'_> {
             }
             "RegionCell" | "Atomic" => {
                 let TyKind::Adt(_, args) = self.kind(t).clone() else { return None };
-                format!("*to = ae_box(*p, sizeof({}));", self.c(args[0]))
+                let copy = if name == "Atomic" { "ae_box_cell" } else { "ae_box" };
+                format!("*to = {copy}(*p, sizeof({}));", self.c(args[0]))
             }
             "Generator" | "Stream" => "*to = ae_keep_gen(*p);".into(),
             "Map" | "Set" => {
@@ -699,6 +702,17 @@ impl Gen<'_> {
                  $R r_ = {}; memcpy(&r_, $0->result, sizeof r_); $0->has = false; ae_release($0, at, true); return r_;"
                 .into(),
             ("Task", "cancel") => "ae_cancel($0); return ($R){};".into(),
+            ("std.thread", "run") => {
+                let kind = self.task_kind(inner(self, call.r)?);
+                format!("return ae_run_job(&{kind}, $1, $0, at);")
+            }
+            ("std.thread", _) => "return ae_job_is_cancelled();".into(),
+            ("Job", "take") => "$R r_ = {}; if (ae_take_result($0, &r_.u.v1.f0)) r_.tag = 1; return r_;".into(),
+            ("Job", "join") => "if (!ae_join_job($0, at)) { ae_leave_job($0); return ($R){}; } \
+                 $R r_ = {}; bool there = ae_take_result($0, &r_); ae_leave_job($0); \
+                 if (!there) ae_trap(at, \"this job was cancelled or its result was taken, so there is nothing to join\"); return r_;"
+                .into(),
+            ("Job", "cancel") => "ae_cancel_job($0); return ($R){};".into(),
             ("std.task", _) => {
                 let of = inner(self, first?)?;
                 let TyKind::Fallible(ok, _) = *self.kind(of) else { return None };
@@ -723,8 +737,8 @@ impl Gen<'_> {
                 let value = self.call_directly("$1", call.t[1], &["$0.v"]);
                 let copy = self.keep("n_", "o_", to, "!ae_views($1)", call.view);
                 format!(
-                    "while ($0.held) if (!ae_wait(&$0.waiting, AE_NEVER, at)) return ($R){{}}; \
-                     $0.held = true; $R o_ = {value}, n_ = o_; $0.held = false; ae_wake_all(&$0.waiting); \
+                    "if (!ae_hold(&$0.held, &$0.waiting, at)) return ($R){{}}; \
+                     $R o_ = {value}, n_ = o_; ae_let_loose(&$0.held, &$0.waiting); \
                      if (ae_unwinding) return o_; {copy}return n_;"
                 )
             }
@@ -733,28 +747,28 @@ impl Gen<'_> {
                 format!("ae_channel* c = ae_new_channel({room}); return ($R){{c, c}};")
             }
             ("Sender", "send") => format!(
-                "while (!$0->closed && ae_waiting($0) >= $0->room) \
-                 if (!ae_wait(&$0->senders, AE_NEVER, at)) {{ {gone}return ($R){{}}; }} \
-                 if ($0->closed) {{ {gone}{FAIL} }} *({item}*)ae_put_item($0, sizeof({item})) = $1; return ($R){{}};"
+                "ae_sent s = ae_send_item($0, &$1, sizeof({item}), at); if (s == AE_SENT) return ($R){{}}; \
+                 {gone}if (s == AE_CLOSED) {FAIL} return ($R){{}};"
             ),
             ("Sender", "close") => "ae_close_channel($0); return ($R){};".into(),
-            ("Receiver", _) => {
-                let wait = match name {
-                    "recv" => format!("while (!$0->closed && !ae_waiting($0)) if (!ae_wait(&$0->receivers, AE_NEVER, at)) {NONE} "),
-                    _ => String::new(),
-                };
-                format!("{wait}if (!ae_waiting($0)) {NONE} {}", some(&format!("*({item}*)ae_take_item($0, sizeof({item}))")))
-            }
-            ("SpscRing", "new") => "$R r_; r_.from = r_.len = 0; return r_;".into(),
+            ("Receiver", _) => format!(
+                "$R r_ = {{}}; if (ae_receive_item($0, &r_.u.v1.f0, sizeof({item}), {}, at)) r_.tag = 1; return r_;",
+                name == "recv"
+            ),
+            ("SpscRing", "new") => "$R r_; r_.busy = (ae_lock){0}; r_.from = r_.len = 0; return r_;".into(),
             ("SpscRing", "push_or_drop") => {
                 let n = "(sizeof $0.a / sizeof *$0.a)";
-                format!("if ($0.len < {n}) $0.a[($0.from + $0.len++) % {n}] = $1; else {{ {gone}}} return ($R){{}};")
+                format!(
+                    "ae_take_lock(&$0.busy); if ($0.len < {n}) {{ $0.a[($0.from + $0.len++) % {n}] = $1; ae_give_lock(&$0.busy); }} \
+                     else {{ ae_give_lock(&$0.busy); {gone}}} return ($R){{}};"
+                )
             }
             ("SpscRing", "pop") => format!(
-                "if (!$0.len) {NONE} size_t i = $0.from; $0.from = (i + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; {}",
-                some("$0.a[i]")
+                "ae_take_lock(&$0.busy); if (!$0.len) {{ ae_give_lock(&$0.busy); {NONE} }} {item} x_ = $0.a[$0.from]; \
+                 $0.from = ($0.from + 1) % (sizeof $0.a / sizeof *$0.a); $0.len--; ae_give_lock(&$0.busy); {}",
+                some("x_")
             ),
-            ("SpscRing", "is_empty") => "return $0.len == 0;".into(),
+            ("SpscRing", "is_empty") => "ae_take_lock(&$0.busy); bool r_ = $0.len == 0; ae_give_lock(&$0.busy); return r_;".into(),
             ("ThreadPerCore" | "WorkStealing", _) => format!("return {};", self.call_directly("$1", call.t[1], &[])),
             ("Local", _) => format!("return {};", self.call_directly("$0", call.t[0], &[])),
             _ => return None,
@@ -849,8 +863,8 @@ impl Gen<'_> {
             "core.prelude" | "core.arch" | "core.mem" | "core.ptr" | "std.env" | "std.log" | "std.time" | "std.os.posix" => {
                 self.plain(owner, name, call, map)
             }
-            "std.task" | "Task" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing" | "ThreadPerCore"
-            | "WorkStealing" | "Local" => self.task(owner, name, call),
+            "std.task" | "std.thread" | "Task" | "Job" | "Channel" | "Sender" | "Receiver" | "Mutex" | "RwLock" | "SpscRing"
+            | "ThreadPerCore" | "WorkStealing" | "Local" => self.task(owner, name, call),
             "SocketAddr" | "TcpStream" | "TcpListener" => self.network(owner, name, call),
             "std.fs" | "File" | "BufReader" | "BufWriter" => self.file(owner, name, call),
             "Integer" => self.integer(name, call),
@@ -1794,20 +1808,37 @@ impl Gen<'_> {
         }
         let TyKind::Adt(_, args) = self.kind(call.t[0]).clone() else { return None };
         let c = self.c(args[0]);
+        if owner == "Atomic" {
+            return self.atomic(name, args[0], &c);
+        }
         let cell = if owner == "Volatile" { format!("(*(volatile {c}*)&$0)") } else { format!("(*({c}*)$0)") };
         Some(match name {
-            "get" | "load" | "read" => format!("return {cell};"),
-            "set" | "store" | "write" => format!("{cell} = $1; return ($R){{}};"),
-            "swap" => format!("$R r_ = {cell}; {cell} = $1; return r_;"),
+            "get" | "read" => format!("return {cell};"),
+            "set" | "write" => format!("{cell} = $1; return ($R){{}};"),
+            _ => return None,
+        })
+    }
+
+    /// Other threads may use it at the same time.
+    fn atomic(&mut self, name: &str, of: Ty, c: &str) -> Option<String> {
+        Some(match name {
+            "load" => "$R r_; ae_load($0, &r_, sizeof r_); return r_;".into(),
+            "store" => format!("{c} old_; ae_swap($0, &$1, &old_, sizeof old_); return ($R){{}};"),
+            "swap" => "$R r_; ae_swap($0, &$1, &r_, sizeof r_); return r_;".into(),
             "fetch_add" | "fetch_sub" => {
                 let symbol = if name == "fetch_add" { "+" } else { "-" };
-                let new = self.wrapped(&format!("(u128)r_ {symbol} (u128)$1"), args[0])?;
-                format!("$R r_ = {cell}; {cell} = {new}; return r_;")
+                let new = self.wrapped(&format!("(u128)r_ {symbol} (u128)$1"), of)?;
+                format!(
+                    "$R r_; {c} n_; ae_load($0, &r_, sizeof r_); \
+                     do n_ = {new}; while (!ae_replace($0, &r_, &n_, sizeof r_)); return r_;"
+                )
             }
             "compare_exchange" => {
-                let same = self.equal_at("old_", "$1", args[0]);
+                let same = self.equal_at("old_", "$1", of);
                 format!(
-                    "{c} old_ = {cell}; if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} {cell} = $2; {}",
+                    "{c} old_; ae_load($0, &old_, sizeof old_); \
+                     do if (!({same})) {{ $R r_ = {{.failed = true}}; r_.u.error = old_; return r_; }} \
+                     while (!ae_replace($0, &old_, &$2, sizeof old_)); {}",
                     good("old_")
                 )
             }
