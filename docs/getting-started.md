@@ -178,7 +178,7 @@ Where to go from here:
 The same app runs on Windows 10 and 11, with Direct3D 12 and the fonts of Windows. Build it on Linux, in a copy of this repository:
 
 ```sh
-cc=$(tools/windows.sh)
+cc=$(tools/windows.sh)   # with the download: ~/.local/share/aether/windows.sh
 CC=$cc aetherc build counter.ae --target windows -o counter.exe
 ```
 

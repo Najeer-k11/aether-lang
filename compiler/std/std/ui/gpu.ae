@@ -116,6 +116,7 @@ extern "c" from "SDL3" {
     ask_for_parts(window: *var Window, finder: *var u8, data: u64): bool = "SDL_SetWindowHitTest"
     minimize_window(window: *var Window): bool = "SDL_MinimizeWindow"
     maximize_window(window: *var Window): bool = "SDL_MaximizeWindow"
+    mouse_anywhere(x: *var f32, y: *var f32): u32 = "SDL_GetGlobalMouseState"
     restore_window(window: *var Window): bool = "SDL_RestoreWindow"
     open_url(url: str): bool = "SDL_OpenURL"
     type Cursor
@@ -428,6 +429,9 @@ Screen has {
             if self.is_maximized() { restore_window(self.window) } else { maximize_window(self.window) }
         }
     }
+
+    // Whether a button of the mouse is down, also while the desktop has the mouse
+    export is_held(self): bool = trust "null means that nobody asks for the place" { mouse_anywhere(null, null) != 0 }
 
     // The name of the graphics card
     export card(self): String {

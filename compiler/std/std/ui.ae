@@ -181,6 +181,7 @@ type Frame {
     maximized: bool
     wish: Wish          // for the window, after the frame
     pushed: f64         // when the title was last clicked
+    pushed_once: bool   // whether another click on it makes two
 }
 
 type Wish = Nothing | Minimize | Maximize can Eq, Copy
@@ -188,7 +189,7 @@ type Wish = Nothing | Minimize | Maximize can Eq, Copy
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
     false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0,
-    None, false, Vec[i32].new(), false, -1, false, 1.0, false, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0
+    None, false, Vec[i32].new(), false, -1, false, 1.0, false, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0, false
 )
 
 const Quit: u32 = 0x100
@@ -249,7 +250,14 @@ take(event: gpu.Event): bool {
             }
             TitlePushed -> {
                 if not platform.SeesTwoClicks {
-                    if gpu.seconds() - Now.pushed < 0.4 { Now.wish = Wish.Maximize; Now.pushed = 0.0 } else { Now.pushed = gpu.seconds() }
+                    let at = f64(event.time) / 1000000000.0
+                    let since = at - Now.pushed
+                    // With X11, SDL tells of each click twice, at once.
+                    if since > 0.01 {
+                        Now.pushed_once = not (Now.pushed_once and since < 0.4)
+                        if not Now.pushed_once { Now.wish = Wish.Maximize }
+                        Now.pushed = at
+                    }
                 }
                 false
             }
@@ -414,7 +422,7 @@ start(title: str?, width: i32, height: i32, plain: bool = false): gpu.Screen ! W
         Page.places = Map[u64, Rect].new()
         Page.lists = Map[u64, ListState].new()
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
-            None, false, Vec[i32].new(), false, Now.bell, false, 1.0, plain, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0)
+            None, false, Vec[i32].new(), false, Now.bell, false, 1.0, plain, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0, false)
         if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
         ring_for_news(Now.bell)
         Page.fields = Map[u64, editing.Editing].new()
@@ -477,12 +485,16 @@ export window(title: str, width: i32, height: i32, own_title: bool = false, body
             Now.parts.clear()
             run_frame(body)
             if Now.titled { screen.parts(Now.parts, if Now.maximized { 0.0 } else { 5.0 }) }
-            when Now.wish {
-                Nothing -> {}
-                Minimize -> screen.minimize()
-                Maximize -> { screen.maximize(); Now.again = 2 }
+            // While a button is down on the title, the desktop moves the window,
+            // and gives it back its old size at the end.
+            if Now.wish == Wish.Maximize and Now.titled and screen.is_held() { Now.again = Now.again.max(1) } else {
+                when Now.wish {
+                    Nothing -> {}
+                    Minimize -> screen.minimize()
+                    Maximize -> { screen.maximize(); Now.again = 2 }
+                }
+                Now.wish = Wish.Nothing
             }
-            Now.wish = Wish.Nothing
             if typing != (Page.focus != 0 or Now.types) {
                 typing = not typing
                 screen.typing(typing)

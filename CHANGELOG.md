@@ -1,8 +1,18 @@
 # Changes
 
-## Not released yet
+## 0.2.0 (2026-12-29)
 
-- **Apps with a window run on Windows**, drawn with Direct3D 12, with the fonts of the system. `tools/windows.sh` prepares a Linux computer to build them as one `.exe` that needs nothing else.
+Apps with a window for Windows, and work on other threads.
+
+| | |
+|---|---|
+| `aether-linux-x86_64.tar.gz` | the compiler and its library, for every Linux distribution |
+| `aether-windows-x86_64.zip` | the compiler and its library, for Windows |
+| `aether-apps-linux-x86_64.tar.gz` | the terminal, the code editor and the file explorer, for Linux |
+
+The compiler still needs a C compiler to build programs. [How to install it](https://github.com/Najeer-k11/aether-lang/blob/v0.2.0/docs/getting-started.md#1-install).
+
+- **Apps with a window run on Windows**, drawn with Direct3D 12, with the fonts of the system. `tools/windows.sh`, which is in `share/aether` of the download for Linux, prepares a Linux computer to build them as one `.exe` that needs nothing else.
 - `--target windows` makes a program for Windows on Linux, for `build` and `check`.
 - A module can have another file for each system: `files.windows.ae` takes the place of `files.ae` in programs for Windows, and `files.linux.ae` does so for Linux.
 - `ui.window(..., own_title: true)` lets an app draw the title of its window itself, with `ui.title_area`, `ui.minimize` and `ui.maximize`.
