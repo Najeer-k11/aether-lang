@@ -4,7 +4,7 @@ import std.{fs, io}
 import aetherc.{check, library, native, ownership, parser, program}
 import aetherc.check.{Checked, LocalInfo}
 import aetherc.facts.Facts
-import aetherc.library.{File, NoName}
+import aetherc.library.{File, NoName, System}
 import aetherc.native.Compiled
 import aetherc.ownership.{Code, Owned}
 import aetherc.parser.Parsed
@@ -36,8 +36,8 @@ NoLibrary can Display {
 }
 
 // The files of a program: one, or all of a package
-files(path: str): Vec[File] ! (io.Error | NoName) {
-    if library.is_folder(path) { return try library.package(path) }
+files(path: str, system: System): Vec[File] ! (io.Error | NoName) {
+    if library.is_folder(path) { return try library.package(path, system) }
     Vec[File].from([File(library.module_name(path), String.from(path))])
 }
 
@@ -52,20 +52,20 @@ too_deep(tree: Tree): u32? {
     found
 }
 
-read_library(folder: str, module: str): Parsed ! NoLibrary {
-    let path: String = "{folder}/{library.file_of(module)}"
+read_library(folder: str, module: str, system: System): Parsed ! NoLibrary {
+    let path: String = "{folder}/{library.file_for(folder, module, system)}"
     let text = fs.read_text(path) catch { _ -> { fail NoLibrary(String.from(folder)) } }
     parser.parse(move text, interface: library.Interfaces.contains(module))
 }
 
 // Reads a program and finds out what all its declarations mean.
-export load(path: str): Analysis ! (io.Error | NoName | NoLibrary) = try load_with(path, "", String.new())
+export load(path: str, system: System): Analysis ! (io.Error | NoName | NoLibrary) = try load_with(path, "", String.new(), system)
 
 // The same, but the file `unsaved` has the text `shown`, which isn't saved yet.
-export load_with(path: str, unsaved: str, move shown: String): Analysis ! (io.Error | NoName | NoLibrary) {
+export load_with(path: str, unsaved: str, move shown: String, system: System): Analysis ! (io.Error | NoName | NoLibrary) {
     var a = Analysis(Vec[Source].new(), Program.new(), Vec[ModId].new(), Vec[Mistake].new(), Vec[LocalInfo].new(), false, Vec[Facts].new(), None)
     let other = if unsaved.is_empty() { None } else { library.whole(unsaved) }
-    for f in try files(path) {
+    for f in try files(path, system) {
         let same = not unsaved.is_empty() and (f.path == unsaved or (other.is_some() and library.whole(f.path) == other))
         let text = if same { copy shown } else { try fs.read_text(f.path) }
         a.sources.push(Source(copy f, parser.parse(move text)))
@@ -81,14 +81,14 @@ export load_with(path: str, unsaved: str, move shown: String): Analysis ! (io.Er
 
     let folder = library.folder()
     for module in library.Interfaces {
-        let Parsed(src, tree, _) = try read_library(folder, module)
+        let Parsed(src, tree, _) = try read_library(folder, module, system)
         a.program.add_module(module, src, move tree, true)
     }
     for i in a.sources.indices() { a.add(i) }
     if a.modules.any(m => imports_ui(a.program, m)) {
         for module in library.Written {
-            let parsed = try read_library(folder, module)
-            a.sources.push(Source(File(String.from(module), library.file_of(module)), move parsed))
+            let parsed = try read_library(folder, module, system)
+            a.sources.push(Source(File(String.from(module), library.file_for(folder, module, system)), move parsed))
             a.add(a.sources.len - 1)
         }
     }

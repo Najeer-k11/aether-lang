@@ -1,6 +1,7 @@
 // Turns the C code of a program into a program that can run.
 import std.env
 import aetherc.library
+import aetherc.library.System
 import aetherc.native.Compiled
 import aetherc.program.say
 
@@ -14,6 +15,8 @@ extern "c" {
 
 const Flags: [str; 5] = ["-std=gnu2x", "-O3", "-fwrapv", "-fno-strict-aliasing", "-w"]
 const Compilers: [str; 3] = ["clang", "gcc", "cc"]
+// Those that make programs for Windows on another system
+const ForWindows: [str; 3] = ["x86_64-w64-mingw32-clang", "x86_64-w64-mingw32-gcc", "zig"]
 
 // What `runtime.h` says if a program can't be started, or isn't there
 const NotStarted: i32 = -1
@@ -23,26 +26,35 @@ const NotFound: i32 = -2
 type Outcome = Good | Bad | Missing | Trouble can Eq
 
 // Runs the first C compiler that exists. What went wrong is returned.
-export compile(c: Compiled, to: str): String? {
+export compile(c: Compiled, to: str, system: System): String? {
+    let elsewhere = system != library.this_system()
+    if elsewhere and system == Linux and env.get("CC") is None { return Some(say("set CC to a C compiler that makes programs for Linux")) }
     var tried = Vec[String].new()
     if env.get("CC") is Some(own) and not own.is_empty() { tried.push(String.from(own)) } else {
-        for name in Compilers { tried.push(String.from(name)) }
+        for name in if elsewhere { ForWindows } else { Compilers } { tried.push(String.from(name)) }
     }
     var words = Vec[String].new()
     for f in Flags { words.push(String.from(f)) }
     for w in ["-o", to, "-x", "c", "-", "-lm"] { words.push(String.from(w)) }
     for l in c.libraries { words.push("-l{l}") }
-    // On Windows, sockets are in a library of their own.
-    if library.windows() { words.push(String.from("-lws2_32")) }
+    if system == Windows {
+        // Sockets are in a library of their own there.
+        words.push(String.from("-lws2_32"))
+        // A program with a window gets no console.
+        if c.libraries.any(l => l == "SDL3") { words.push(String.from("-Wl,--subsystem,windows")) }
+    }
     for name in tried {
-        when run(name, words, c.code) {
+        var all = Vec[String].new()
+        if name == "zig" { for w in ["cc", "-target", "x86_64-windows-gnu"] { all.push(String.from(w)) } }
+        all.extend_from(words)
+        when run(name, all, c.code) {
             Good -> { return None }
             Missing -> {}
             Trouble -> { return Some("{name}: it can't be started") }
             Bad -> {
                 let why: String = if not c.libraries.is_empty() {
                     "check that these libraries are installed: {listed(c.libraries)}"
-                } else if library.windows() {
+                } else if system == Windows {
                     // The clang of Visual Studio is found first there, but can't do it.
                     say("it has to be gcc or clang of MinGW-w64: set CC to one of them")
                 } else { say("this is a mistake in aetherc") }

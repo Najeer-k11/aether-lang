@@ -184,6 +184,28 @@ Suite has {
         }
     }
 
+    // A module can have another file for each system, and `--target` chooses.
+    systems(edit self) {
+        let (folder, inner): (String, String) = ("{self.place}/shop", "{self.place}/shop/src")
+        trust "the names are only read" { make_folder(folder); make_folder(inner) }
+        let texts = [
+            ("aether.toml", "name = \"shop\"\n"), ("src/main.ae", "import shop.price.price\n\nmain() {{ print(price(2)) }}\n"),
+            ("src/price.ae", "export price(n: i32): i32 = n * 222\n"), ("src/price.windows.ae", "export price(n: i32): i32 = n * 333\n")
+        ]
+        for (name, text) in texts { fs.write("{folder}/{name}", text.bytes()) catch { _ -> {} } }
+        let to: String = "{self.place}/shop.c"
+        for (system, own, other) in [("linux", "222", "333"), ("windows", "333", "222")] {
+            let built = self.start(self.compiler, ["build", folder.as_str(), "--target", system, "--emit-c", "-o", to.as_str()])
+            let code = text_of(to)
+            if built.status == 0 and code.contains(own) and not code.contains(other) { self.pass() } else {
+                self.fail("--target {system}", "status {built.status}\n{built.errors}")
+            }
+        }
+        for (name, _) in texts { fs.remove("{folder}/{name}") catch { _ -> {} } }
+        fs.remove(to) catch { _ -> {} }
+        trust "it only removes empty directories" { remove_folder(inner); remove_folder(folder) }
+    }
+
     // The project with several files: a server and its client in one program.
     project(edit self) {
         let program: String = "{self.place}/notes{self.suffix}"
@@ -257,6 +279,7 @@ main() {
         "09_files", "10_threads", "11_async_net", "12_simd", "13_systems", "14_http_server", "15_allocator", "16_window",
         "17_shapes", "18_counter", "19_chat"] { if s.wanted(name) { s.example(name) } }
     if s.wanted("notes") { s.project() }
+    if s.wanted("systems") { s.systems() }
     if s.wanted("itself") { s.itself() }
     for file in ["output.txt", "errors.txt", "test.ae"] { fs.remove("{s.place}/{file}") catch { _ -> {} } }
     trust "it only removes an empty directory" { remove_folder(s.place) }

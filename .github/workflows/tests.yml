@@ -1,0 +1,21 @@
+# The tests of the first compiler, in Rust. They also compare what both
+# compilers write, and look for races between threads.
+name: Tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release

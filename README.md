@@ -49,7 +49,7 @@ It doesn't claim to beat every language at everything. Where it is slower, [the 
 
 ## Get started
 
-You need a C compiler, `gcc` or `clang`, and nothing else. AETHER runs on Linux, where Debian, Ubuntu and Arch were tested, and on Windows for programs without a window: [the first command is a bit longer there](docs/getting-started.md#on-windows).
+You need a C compiler, `gcc` or `clang`, and nothing else. AETHER runs on Linux, where Debian, Ubuntu and Arch were tested, and on Windows: [the first command is a bit longer there](docs/getting-started.md#on-windows).
 
 [Download it](https://github.com/Najeer-k11/aether-lang/releases/latest) for Linux or Windows; [Getting started](docs/getting-started.md#1-install) says where to put it. Or build it, in a copy of this repository:
 
@@ -143,9 +143,9 @@ The one in AETHER is the one to install now. It checks, builds and runs programs
 This is young software. Expect changes and missing parts.
 
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
-- **Not yet:** macOS, apps with a window on Windows, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
+- **Not yet:** macOS, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
 - **Only with the interpreter:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one. The compiler in Rust has the interpreter, and its `run` uses it.
-- **On Windows:** `check`, `run` and `build` work for programs without a window, with the gcc or clang of MinGW-w64. Apps with a window still need Linux.
+- **On Windows:** `check`, `run` and `build` work with the gcc or clang of MinGW-w64. Apps with a window are easiest to build [on Linux, for Windows](docs/getting-started.md#a-window-on-windows). The terminal, the code editor and the file explorer still need Linux.
 - **Tested on:** Linux and Windows 11, with x86-64 only.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.

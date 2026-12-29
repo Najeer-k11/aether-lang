@@ -2,7 +2,11 @@
 
 ## Not released yet
 
-- `thread.run { ... }` does work on another thread, so that a window stays smooth meanwhile. The compiler refuses what several threads could change at the same time. Linux only for now: on Windows, jobs share the thread of the program.
+- **Apps with a window run on Windows**, drawn with Direct3D 12, with the fonts of the system. `tools/windows.sh` prepares a Linux computer to build them as one `.exe` that needs nothing else.
+- `--target windows` makes a program for Windows on Linux, for `build` and `check`.
+- A module can have another file for each system: `files.windows.ae` takes the place of `files.ae` in programs for Windows, and `files.linux.ae` does so for Linux.
+- `ui.window(..., own_title: true)` lets an app draw the title of its window itself, with `ui.title_area`, `ui.minimize` and `ui.maximize`.
+- `thread.run { ... }` does work on another thread, so that a window stays smooth meanwhile. The compiler refuses what several threads could change at the same time.
 - Channels work between threads, so a job can report progress and send results in parts. A window draws a frame when something has come.
 - **Can break programs:** a channel closes when one of its ends is gone. Then `send` fails and `recv` gives `None`, where they waited forever before.
 - The file explorer searches in all folders below, and shows what it finds at once. It has a new look: graphite and paper brown, compact rows, a search field that is always there, and a line at the lower end for messages.

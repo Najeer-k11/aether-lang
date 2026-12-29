@@ -5,11 +5,12 @@
 //     }
 //
 // A frame is only drawn when something happened, unless `ui.animate()` asks
-// for the next one. Needs SDL3 and a graphics card with Vulkan.
+// for the next one. Needs SDL3 and a graphics card with
+// Vulkan, or with Direct3D 12 on Windows.
 import core.{mem, ptr}
 import std.os.posix
 import std.time
-import std.ui.{gpu, glyphs, layout, editing}
+import std.ui.{gpu, glyphs, layout, editing, platform}
 
 // ---- Points, rectangles and colors
 
@@ -174,16 +175,25 @@ type Frame {
     held_key: bool      // it may repeat
     bell: i32           // a file that ends the waiting for them
     asks: bool          // the app closes the window itself
+    zoom: f32           // how much larger a unit is than what the events count in
+    titled: bool        // the app draws the title
+    parts: Vec[gpu.WindowPart] // where the mouse moves the window, and where not
+    maximized: bool
+    wish: Wish          // for the window, after the frame
+    pushed: f64         // when the title was last clicked
 }
+
+type Wish = Nothing | Minimize | Maximize can Eq, Copy
 
 // There is one window, and everything about it happens in one task.
 static var Now: Frame = Frame(
     false, false, 0, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], 0.0, 0.0, 0.0, 0, Fingers.new(), String.new(), true, f64.MAX, 0,
-    None, false, Vec[i32].new(), false, -1, false
+    None, false, Vec[i32].new(), false, -1, false, 1.0, false, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0
 )
 
 const Quit: u32 = 0x100
 const CloseWindow: u32 = 0x210
+const TitlePushed: u32 = 0x211
 const MouseLeft: u32 = 0x20D
 const InFront: u32 = 0x20E
 const Behind: u32 = 0x20F
@@ -234,12 +244,18 @@ take(event: gpu.Event): bool {
         when event.kind {
             Quit | CloseWindow -> { if Now.asks { Now.input.closing = true } else { Now.closing = true }; true }
             MouseMoved -> {
-                Now.input.mouse = Point(float_of(event.b), float_of(event.c))
+                Now.input.mouse = Point(float_of(event.b) / Now.zoom, float_of(event.c) / Now.zoom)
+                false
+            }
+            TitlePushed -> {
+                if not platform.SeesTwoClicks {
+                    if gpu.seconds() - Now.pushed < 0.4 { Now.wish = Wish.Maximize; Now.pushed = 0.0 } else { Now.pushed = gpu.seconds() }
+                }
                 false
             }
             MouseLeft -> { Now.input.mouse = Point(-1.0, -1.0); false }
             ButtonDown | ButtonUp -> {
-                Now.input.mouse = Point(float_of(event.b), float_of(event.c))
+                Now.input.mouse = Point(float_of(event.b) / Now.zoom, float_of(event.c) / Now.zoom)
                 let button = event.a % 256
                 let down = event.kind == ButtonDown
                 if button == 1 {
@@ -388,17 +404,17 @@ run_frame(body: () -> ()) {
     }
 }
 
-start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
+start(title: str?, width: i32, height: i32, plain: bool = false): gpu.Screen ! WindowError {
     at_window()
     trust "one window, used by one task" {
         if Now.active { fail WindowError(String.from("there can only be one window at a time")) }
-        let Some(screen) = gpu.open(title, width, height) else {
+        let Some(screen) = gpu.open(title, width, height, plain: plain) else {
             fail WindowError(gpu.problem())
         }
         Page.places = Map[u64, Rect].new()
         Page.lists = Map[u64, ListState].new()
         Now = Frame(true, false, 2, Vec[gpu.Shape].new(), White, Point(0.0, 0.0), Input(), 1.0, [0.0; 4], gpu.seconds(), 0.0, 0.0, 0, Fingers.new(), screen.card(), true, f64.MAX, 0,
-            None, false, Vec[i32].new(), false, Now.bell, false)
+            None, false, Vec[i32].new(), false, Now.bell, false, 1.0, plain, Vec[gpu.WindowPart].new(), false, Wish.Nothing, 0.0)
         if Now.bell < 0 { Now.bell = new_bell(0, 0x80800) }
         ring_for_news(Now.bell)
         Page.fields = Map[u64, editing.Editing].new()
@@ -409,8 +425,9 @@ start(title: str?, width: i32, height: i32): gpu.Screen ! WindowError {
 }
 
 // Opens a window and runs `body` for every frame, until the window is closed.
-export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError {
-    var screen = try start(Some(title), width, height)
+// With `own_title`, the app draws the title itself: see `has_title`.
+export window(title: str, width: i32, height: i32, own_title: bool = false, body: () -> ()) ! WindowError {
+    var screen = try start(Some(title), width, height, plain: own_title and platform.has_titles())
     trust "one window, used by one task" {
         var event = gpu.no_event()
         var failed: String? = None
@@ -425,7 +442,10 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             let hidden = screen.is_hidden()
             if Now.again > 0 and not hidden { screen.wait() }
             var changed = false
-            while waiting or gpu.poll(edit event) {
+            Now.zoom = screen.zoom()
+            let moving = platform.is_moving()
+            if moving { Now.again = Now.again.max(1) }
+            while not moving and (waiting or gpu.poll(edit event)) {
                 waiting = false
                 changed = true
                 // One key in a frame, so that keys and clicks stay in order
@@ -453,7 +473,16 @@ export window(title: str, width: i32, height: i32, body: () -> ()) ! WindowError
             next_time(screen.rate(), paused)
             paused = false
             see_held()
+            Now.maximized = screen.is_maximized()
+            Now.parts.clear()
             run_frame(body)
+            if Now.titled { screen.parts(Now.parts, if Now.maximized { 0.0 } else { 5.0 }) }
+            when Now.wish {
+                Nothing -> {}
+                Minimize -> screen.minimize()
+                Maximize -> { screen.maximize(); Now.again = 2 }
+            }
+            Now.wish = Wish.Nothing
             if typing != (Page.focus != 0 or Now.types) {
                 typing = not typing
                 screen.typing(typing)
@@ -525,6 +554,24 @@ export ask_before_closing() {
     at_window()
     trust "one window, used by one task" { Now.asks = true }
 }
+
+// Whether the app has to draw the title of its window: a place to move it
+// with, and buttons that use `minimize`, `maximize` and `close`. That is so in
+// a window with `own_title`, except on desktops where windows have no title.
+export has_title(): bool = trust "one window, used by one task" { Now.titled }
+
+// A part of the window that moves it, like a title does. Two quick clicks there
+// make the window as large as possible. Call it in every frame.
+export title_area(place: Rect) { add_part(place, 1) }
+// A part of such an area that works like the rest, for a button. It has to come
+// after the area.
+export not_title(place: Rect) { add_part(place, 0) }
+add_part(r: Rect, kind: i32) { trust "one window, used by one task" { if Now.titled { Now.parts.push(gpu.WindowPart(r.x, r.y, r.w, r.h, kind)) } } }
+
+export minimize() { trust "one window, used by one task" { Now.wish = Wish.Minimize } }
+// Makes the window as large as possible, or as it was before.
+export maximize() { trust "one window, used by one task" { Now.wish = Wish.Maximize } }
+export is_maximized(): bool = trust "one window, used by one task" { Now.maximized }
 
 export set_title(name: str) {
     at_window()

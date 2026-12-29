@@ -2,8 +2,8 @@
 // puts it in front of the C code that it generates.
 #define _GNU_SOURCE
 #ifdef _WIN32
-#define AE_ONE_THREAD // for now; tests define it on Linux, too
 #define _CRT_RAND_S
+#undef _WIN32_WINNT // the C compiler may ask for an older one
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -52,6 +52,10 @@
 #undef near
 #undef far
 #undef small
+
+// What the functions below keep for the next time, for each thread
+static _Thread_local char* ae_w32_value;
+static _Thread_local HANDLE ae_w32_timer;
 
 // Names of files are UTF-8 here and UTF-16 there.
 static wchar_t* ae_w32_wide(const char* text) {
@@ -167,13 +171,12 @@ static ssize_t ae_w32_write(int fd, const void* from, size_t n) {
 
 // The value of a variable, until the next call
 static char* ae_w32_getenv(const char* name) {
-    static char* last;
     wchar_t* wide = ae_w32_wide(name);
     const wchar_t* value = wide ? _wgetenv(wide) : 0;
     free(wide);
-    free(last);
-    last = value ? ae_w32_narrow(value) : 0;
-    return last;
+    free(ae_w32_value);
+    ae_w32_value = value ? ae_w32_narrow(value) : 0;
+    return ae_w32_value;
 }
 
 static char* ae_w32_strndup(const char* s, size_t n) {
@@ -209,10 +212,9 @@ static int ae_w32_clock(struct timespec* out) {
 
 // The usual way to wait there is 16 milliseconds late.
 static int ae_w32_sleep(const struct timespec* t) {
-    static HANDLE timer;
-    if (!timer) timer = CreateWaitableTimerExW(0, 0, 2 /* high resolution */, TIMER_ALL_ACCESS);
+    if (!ae_w32_timer) ae_w32_timer = CreateWaitableTimerExW(0, 0, 2 /* high resolution */, TIMER_ALL_ACCESS);
     LARGE_INTEGER due = {.QuadPart = -((int64_t)t->tv_sec * 10000000 + t->tv_nsec / 100 + 1)};
-    if (timer && SetWaitableTimer(timer, &due, 0, 0, 0, false)) WaitForSingleObject(timer, INFINITE);
+    if (ae_w32_timer && SetWaitableTimer(ae_w32_timer, &due, 0, 0, 0, false)) WaitForSingleObject(ae_w32_timer, INFINITE);
     else Sleep((DWORD)(t->tv_sec * 1000 + t->tv_nsec / 1000000 + 1));
     return 0;
 }
@@ -247,7 +249,62 @@ static int ae_w32_net_fail(void) {
     return -1;
 }
 
-// Those that wait for a socket. Linux keeps this list itself.
+// What `eventfd` is on Linux: a file that is only there to wake someone who
+// waits for it. Its number has a mark, as that of a socket.
+#define AE_W32_BELL 0x20000000
+#define AE_W32_BELLS 4096
+#define EFD_CLOEXEC 0
+#define EFD_NONBLOCK 0
+typedef uint64_t eventfd_t;
+typedef struct { HANDLE event; uint64_t count; bool used; } ae_w32_bell;
+static ae_w32_bell ae_w32_bells[AE_W32_BELLS];
+static SRWLOCK ae_w32_bells_lock; // for all of them
+
+// Programs reach this and the next one through `extern "c"`, too.
+__attribute__((used)) static int32_t eventfd(uint32_t count, int32_t flags) {
+    (void)flags;
+    AcquireSRWLockExclusive(&ae_w32_bells_lock);
+    int i = 0;
+    while (i < AE_W32_BELLS && ae_w32_bells[i].used) i++;
+    ae_w32_bell* b = i < AE_W32_BELLS ? &ae_w32_bells[i] : 0;
+    if (b && !b->event) b->event = CreateEventW(0, true, false, 0);
+    bool good = b && b->event;
+    if (good) {
+        b->used = true;
+        b->count = count;
+        if (count) SetEvent(b->event);
+        else ResetEvent(b->event);
+    }
+    ReleaseSRWLockExclusive(&ae_w32_bells_lock);
+    if (!good) errno = EMFILE;
+    return good ? i | AE_W32_BELL : -1;
+}
+
+__attribute__((used)) static int32_t eventfd_write(int32_t fd, uint64_t n) {
+    if (fd < 0 || !(fd & AE_W32_BELL)) return -1;
+    ae_w32_bell* b = &ae_w32_bells[fd & ~AE_W32_BELL];
+    AcquireSRWLockExclusive(&ae_w32_bells_lock);
+    b->count += n;
+    SetEvent(b->event);
+    ReleaseSRWLockExclusive(&ae_w32_bells_lock);
+    return 0;
+}
+
+static int eventfd_read(int fd, eventfd_t* count) {
+    ae_w32_bell* b = &ae_w32_bells[fd & ~AE_W32_BELL];
+    AcquireSRWLockExclusive(&ae_w32_bells_lock);
+    *count = b->count;
+    b->count = 0;
+    ResetEvent(b->event);
+    ReleaseSRWLockExclusive(&ae_w32_bells_lock);
+    return *count ? 0 : -1;
+}
+
+// Stands for what the system has to say to the windows of a thread: keys, the
+// mouse and so on. It can be waited for like a file, but not read.
+#define AE_W32_MESSAGES 0x10000000
+
+// Those that wait for a socket, a bell or messages. Linux keeps this list itself.
 typedef union { void* ptr; } epoll_data_t;
 struct epoll_event { uint32_t events; epoll_data_t data; };
 #define EPOLLIN 1u
@@ -258,7 +315,8 @@ struct epoll_event { uint32_t events; epoll_data_t data; };
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 typedef struct { int fd; uint32_t events; void* who; } ae_w32_waiting;
-static struct { ae_w32_waiting* items; WSAPOLLFD* asked; size_t len, cap; } ae_w32_waits;
+static _Thread_local struct { ae_w32_waiting* items; WSAPOLLFD* asked; size_t len, cap; } ae_w32_waits;
+static _Thread_local WSAEVENT ae_w32_network; // rings when one of the sockets is ready
 
 static int epoll_create1(int flags) {
     (void)flags;
@@ -280,8 +338,9 @@ static int epoll_ctl(int list, int what, int fd, struct epoll_event* e) {
         return -1;
     }
     int type, size = sizeof type;
-    if (!found && (!(fd & AE_W32_SOCKET) || getsockopt(AE_W32_S(fd), SOL_SOCKET, SO_TYPE, (char*)&type, &size))) {
-        errno = EPERM; // only sockets can be waited for
+    bool can = fd >= 0 && (fd & (AE_W32_BELL | AE_W32_MESSAGES) || (fd & AE_W32_SOCKET && !getsockopt(AE_W32_S(fd), SOL_SOCKET, SO_TYPE, (char*)&type, &size)));
+    if (!found && !can) {
+        errno = EPERM; // nothing waits for a file there
         return -1;
     }
     if (!found && ae_w32_waits.len == ae_w32_waits.cap) {
@@ -301,31 +360,66 @@ static int epoll_ctl(int list, int what, int fd, struct epoll_event* e) {
     return 0;
 }
 
-// Each one is told once, and then has to ask again.
+// Whether a bell rings, or whether there are messages for a window
+static bool ae_w32_rings(int fd) {
+    if (fd & AE_W32_MESSAGES) return MsgWaitForMultipleObjectsEx(0, 0, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0;
+    return WaitForSingleObject(ae_w32_bells[fd & ~AE_W32_BELL].event, 0) == WAIT_OBJECT_0;
+}
+
+// Those with EPOLLONESHOT are told once, and then have to ask again. May also
+// return early, with nothing.
 static int epoll_wait(int list, struct epoll_event* out, int most, int milliseconds) {
     (void)list;
     WSAPOLLFD* asked = ae_w32_waits.asked;
+    HANDLE bells[MAXIMUM_WAIT_OBJECTS];
     ULONG n = 0;
+    DWORD k = 0;
+    bool messages = false, rings = false;
     for (size_t i = 0; i < ae_w32_waits.len; i++) {
         ae_w32_waiting* w = &ae_w32_waits.items[i];
         if (!(w->events & (EPOLLIN | EPOLLOUT))) continue;
-        // Those that wait are at the front, in the same order as the questions.
+        if (!(w->fd & AE_W32_SOCKET)) {
+            if (w->fd & AE_W32_MESSAGES) messages = true;
+            // One place is for the sockets, and one for the messages.
+            else if (k < MAXIMUM_WAIT_OBJECTS - 2) bells[k++] = ae_w32_bells[w->fd & ~AE_W32_BELL].event;
+            rings |= ae_w32_rings(w->fd);
+            continue;
+        }
+        // Sockets that wait are at the front, in the same order as the questions.
         ae_w32_waiting other = ae_w32_waits.items[n];
         ae_w32_waits.items[n] = *w;
         *w = other;
         w = &ae_w32_waits.items[n];
         asked[n++] = (WSAPOLLFD){AE_W32_S(w->fd), (w->events & EPOLLIN ? POLLRDNORM : 0) | (w->events & EPOLLOUT ? POLLWRNORM : 0), 0};
     }
-    if (!n) {
-        Sleep(milliseconds < 0 ? INFINITE : (DWORD)milliseconds);
-        return 0;
+    DWORD time = rings ? 0 : milliseconds < 0 ? INFINITE : (DWORD)milliseconds;
+    int sockets = 0;
+    if (!k && !messages) {
+        if (n) sockets = WSAPoll(asked, n, milliseconds);
+        else Sleep(time);
+    } else {
+        // `WSAPoll` can't wait for a bell. So the sockets ring one, too.
+        if (n && !ae_w32_network) ae_w32_network = WSACreateEvent();
+        if (n) WSAResetEvent(ae_w32_network);
+        for (ULONG i = 0; i < n; i++) WSAEventSelect(asked[i].fd, ae_w32_network, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE);
+        if (n) bells[k++] = ae_w32_network;
+        // What is ready already may not ring any more.
+        if (n && WSAPoll(asked, n, 0) > 0) time = 0;
+        if (messages) MsgWaitForMultipleObjectsEx(k, bells, time, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        else WaitForMultipleObjects(k, bells, false, time);
+        if (n) sockets = WSAPoll(asked, n, 0);
     }
-    if (WSAPoll(asked, n, milliseconds) <= 0) return 0;
     int ready = 0;
-    for (ULONG i = 0; i < n && ready < most; i++) {
+    for (ULONG i = 0; sockets > 0 && i < n && ready < most; i++) {
         if (!asked[i].revents) continue;
         ae_w32_waits.items[i].events = EPOLLONESHOT;
         out[ready++].data.ptr = ae_w32_waits.items[i].who;
+    }
+    for (size_t i = n; i < ae_w32_waits.len && ready < most; i++) {
+        ae_w32_waiting* w = &ae_w32_waits.items[i];
+        if (w->fd & AE_W32_SOCKET || !(w->events & EPOLLIN) || !ae_w32_rings(w->fd)) continue;
+        if (w->events & EPOLLONESHOT) w->events = EPOLLONESHOT;
+        out[ready++].data.ptr = w->who;
     }
     return ready;
 }
@@ -337,7 +431,7 @@ static int ae_w32_poll(struct pollfd* files, unsigned long n, int milliseconds) 
     for (unsigned long i = 0; i < n; i++) {
         int fd = (int)files[i].fd;
         WSAPOLLFD one = {AE_W32_S(fd), POLLRDNORM, 0};
-        if (fd & AE_W32_SOCKET && WSAPoll(&one, 1, 0) > 0 && !(one.revents & POLLNVAL)) ready++;
+        if (fd & AE_W32_SOCKET ? WSAPoll(&one, 1, 0) > 0 && !(one.revents & POLLNVAL) : ae_w32_rings(fd)) ready++;
     }
     return ready;
 }
@@ -420,8 +514,15 @@ static int ae_w32_getsockopt(int fd, int level, int name, void* value, int* size
 }
 
 static int ae_w32_close(int fd) {
-    if (fd < 0 || !(fd & AE_W32_SOCKET)) return _close(fd);
+    if (fd < 0 || !(fd & (AE_W32_SOCKET | AE_W32_BELL))) return _close(fd);
     epoll_ctl(0, EPOLL_CTL_DEL, fd, 0);
+    if (fd & AE_W32_BELL) {
+        // Its event stays for the next one.
+        AcquireSRWLockExclusive(&ae_w32_bells_lock);
+        ae_w32_bells[fd & ~AE_W32_BELL].used = false;
+        ReleaseSRWLockExclusive(&ae_w32_bells_lock);
+        return 0;
+    }
     return closesocket(AE_W32_S(fd)) ? ae_w32_net_fail() : 0;
 }
 
@@ -465,6 +566,38 @@ static void swapcontext(ucontext_t* from, ucontext_t* to) {
 }
 
 static void setcontext(ucontext_t* to) { SwitchToFiber(*to); }
+
+// A program with a window has no console, and then nobody sees what it prints.
+// If it was started from one, it writes there. Otherwise its last words come
+// in a box.
+static bool ae_w32_unseen;
+
+static void ae_w32_find_console(void) {
+    if (GetFileType((HANDLE)_get_osfhandle(_fileno(stderr))) != FILE_TYPE_UNKNOWN) return;
+    bool console = AttachConsole(ATTACH_PARENT_PROCESS);
+    // A program that is made for a console may just have nobody who listens.
+    const char* start = (const char*)GetModuleHandleW(0);
+    const IMAGE_NT_HEADERS* head = (const void*)(start + ((const IMAGE_DOS_HEADER*)start)->e_lfanew);
+    ae_w32_unseen = !console && head->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+    int in = _open("NUL", O_RDONLY), out = _open(console ? "CONOUT$" : "NUL", O_RDWR);
+    for (int fd = 0; fd < 3; fd++) {
+        HANDLE there = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        // The output may go to a file although there is no console.
+        if (_get_osfhandle(fd) >= 0 && there && there != INVALID_HANDLE_VALUE && GetFileType(there) != FILE_TYPE_UNKNOWN) continue;
+        _dup2(fd ? out : in, fd);
+    }
+    freopen(console ? "CONOUT$" : "NUL", "w", stderr);
+    setvbuf(stderr, 0, _IONBF, 0);
+}
+
+static void ae_w32_last_words(const char* text) {
+    if (!ae_w32_unseen) return;
+    wchar_t name[MAX_PATH] = L"";
+    GetModuleFileNameW(0, name, MAX_PATH);
+    wchar_t *wide = ae_w32_wide(text), *start = wcsrchr(name, L'\\');
+    MessageBoxW(0, wide, start ? start + 1 : name, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    free(wide);
+}
 
 #define O_CLOEXEC 0
 #define MSG_NOSIGNAL 0
@@ -522,27 +655,29 @@ typedef struct { uint32_t index, generation; } ae_handle;
 // `AE_LOCAL`: each thread has its own. All other variables are only read once
 // the program has started, or are atomic, or belong to a lock.
 #ifdef _WIN32
-// There is only one thread yet.
-#define AE_LOCAL
-typedef char ae_lock;
-static inline void ae_take_lock(ae_lock* l) { (void)l; }
-static inline bool ae_try_lock(ae_lock* l) { (void)l; return true; }
-static inline void ae_give_lock(ae_lock* l) { (void)l; }
-#define ae_others 0
-#define ae_busy_others 0
+typedef SRWLOCK ae_lock; // all zeros: nobody has it
+static inline void ae_take_lock(ae_lock* l) { AcquireSRWLockExclusive(l); }
+static inline bool ae_try_lock(ae_lock* l) { return TryAcquireSRWLockExclusive(l); }
+static inline void ae_give_lock(ae_lock* l) { ReleaseSRWLockExclusive(l); }
+typedef CONDITION_VARIABLE ae_signal; // all zeros: nobody waits
+static inline void ae_wait_signal(ae_signal* s, ae_lock* l) { SleepConditionVariableSRW(s, l, INFINITE, 0); }
+static inline void ae_send_signal(ae_signal* s) { WakeConditionVariable(s); }
 #else
-#define AE_LOCAL _Thread_local
 typedef pthread_mutex_t ae_lock; // all zeros: nobody has it
 static inline void ae_take_lock(ae_lock* l) { pthread_mutex_lock(l); }
 static inline bool ae_try_lock(ae_lock* l) { return !pthread_mutex_trylock(l); }
 static inline void ae_give_lock(ae_lock* l) { pthread_mutex_unlock(l); }
+typedef pthread_cond_t ae_signal; // all zeros: nobody waits
+static inline void ae_wait_signal(ae_signal* s, ae_lock* l) { pthread_cond_wait(s, l); }
+static inline void ae_send_signal(ae_signal* s) { pthread_cond_signal(s); }
+#endif
+#define AE_LOCAL _Thread_local
 static int ae_other_threads; // how many there are besides the first one
 #define ae_others __atomic_load_n(&ae_other_threads, __ATOMIC_ACQUIRE)
 // Jobs that aren't done, and threads that aren't there for jobs. When there
 // are none, no other thread can wake a task of this one.
 static int ae_busy;
 #define ae_busy_others __atomic_load_n(&ae_busy, __ATOMIC_ACQUIRE)
-#endif
 
 // A constant or `static` is computed when it is first used, by one thread. It
 // can need others, so the thread that has the lock may come again.
@@ -619,6 +754,14 @@ AE_COLD __attribute__((noreturn, format(printf, 2, 3))) static void ae_trap(cons
     va_end(list);
     fprintf(stderr, "\n  at %s\n", at);
     fflush(stderr);
+#ifdef _WIN32
+    char text[2048];
+    va_start(list, message);
+    int n = vsnprintf(text, sizeof text, message, list);
+    va_end(list);
+    if (n >= 0 && n < (int)sizeof text) snprintf(text + n, sizeof text - (size_t)n, "\n\nat %s", at);
+    ae_w32_last_words(text);
+#endif
     _exit(101);
 }
 
@@ -2105,7 +2248,6 @@ struct ae_task {
     ae_task* mail; // the next one in the mail of its thread
     bool mailed;
     bool done, cancelled, queued, has;
-    bool is_job; // with AE_ONE_THREAD: nobody minds if it fails
     _Alignas(16) char result[];
 };
 
@@ -2218,21 +2360,16 @@ static void ae_poll(int milliseconds) {
     struct epoll_event events[64];
     int n = epoll_wait(ae_events, events, 64, milliseconds);
     for (int i = 0; i < n; i++) {
-#ifndef _WIN32
         if (events[i].data.ptr == ae_here) {
             eventfd_t count;
             eventfd_read(ae_here->bell, &count);
             continue;
         }
-#endif
         if (events[i].data.ptr) ae_wake(events[i].data.ptr);
     }
 }
 
 static inline bool ae_job_is_cancelled(void) {
-#ifdef AE_ONE_THREAD
-    if (ae_current->is_job) return ae_current->cancelled;
-#endif
     return AE_UNLIKELY(ae_job_cancelled != 0) && __atomic_load_n(ae_job_cancelled, __ATOMIC_RELAXED);
 }
 
@@ -2251,13 +2388,11 @@ static void ae_read_mail(void) {
     ae_give_lock(&ae_here->lock);
 }
 
-#ifndef _WIN32
 // Only for those who have the lock of that thread
 static void ae_ring(ae_thread* there) {
     if (there->sleeps) eventfd_write(there->bell, 1);
     there->sleeps = false;
 }
-#endif
 
 // Wakes a task of any thread. It has to be sure that the task doesn't end
 // meanwhile.
@@ -2267,7 +2402,6 @@ static void ae_wake_there(ae_task* t) {
         ae_wake(t);
         return;
     }
-#ifndef _WIN32
     ae_take_lock(&there->lock);
     if (!t->mailed) {
         t->mailed = true;
@@ -2276,7 +2410,6 @@ static void ae_wake_there(ae_task* t) {
     }
     ae_ring(there);
     ae_give_lock(&there->lock);
-#endif
 }
 
 // Whether the thread can wait for its bell. If there is mail, it can't.
@@ -2508,7 +2641,7 @@ static void ae_task_main(void) {
     t->shield--;
     ae_stack* mine = t->stack;
     if (AE_UNLIKELY(ae_has_mail())) ae_read_mail();
-    ae_release(t, t->at, t->is_job);
+    ae_release(t, t->at, false);
     ae_task* next = ae_choose();
     if (!next->stack) next->stack = ae_new_stack();
     ae_left_stack = mine;
@@ -2645,11 +2778,6 @@ static void ae_let_loose(uint32_t* held, ae_queue* waiting) {
 
 // ---- Channels -------------------------------------------------------------
 
-#ifdef _WIN32
-static inline bool ae_has_window(void) { return false; }
-static void ae_ring_window(ae_thread* t) { (void)t; }
-static void ae_ring_own_window(void) {}
-#else
 // What a job or a channel adds to the bell of the window, so that it knows why
 // it rang
 #define AE_NEWS ((eventfd_t)1 << 32)
@@ -2671,7 +2799,6 @@ static void ae_ring_own_window(void) {
     ae_rang = true;
     eventfd_write(ae_here->news, AE_NEWS);
 }
-#endif
 
 // Both ends share this, perhaps on two threads. The lock is for all of it.
 typedef struct {
@@ -3002,7 +3129,9 @@ static void ae_settle(ae_thread* t) {
 }
 
 #ifdef _WIN32
-static LONG CALLBACK ae_on_fault(EXCEPTION_POINTERS* info) {
+// Only for what nobody else has dealt with: graphics drivers cause faults on
+// purpose, and go on after them.
+static LONG WINAPI ae_on_fault(EXCEPTION_POINTERS* info) {
     DWORD what = info->ExceptionRecord->ExceptionCode;
     bool full = what == EXCEPTION_STACK_OVERFLOW;
     if (!full && what != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
@@ -3030,18 +3159,24 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     ae_argv = argv;
     ae_settle(&ae_first_thread);
     ae_make_seed();
+    ae_w32_find_console();
     // Or every `\n` would become `\r\n`.
     for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
     ae_out.lines = isatty(1);
     atexit(ae_flush); // a C function may end the program
     clock_gettime(CLOCK_MONOTONIC, &ae_started);
-    AddVectoredExceptionHandler(1, ae_on_fault);
+    SetUnhandledExceptionFilter(ae_on_fault);
     // A large stack of its own, which only takes the memory that it uses
     ae_main_context = ConvertThreadToFiber(0);
     ae_first_stack.context = CreateFiberEx(0, ae_stack_size, FIBER_FLAG_FLOAT_SWITCH, ae_w32_program, (void*)program);
     if (!ae_main_context || !ae_first_stack.context) ae_trap("start", "there is no memory for the stack");
     SwitchToFiber(ae_first_stack.context);
     ae_flush();
+    // Nobody waits for jobs. C libraries must not clean up while they work.
+    if (ae_busy_others) {
+        fflush(stdout);
+        _exit(ae_status);
+    }
     return ae_status;
 }
 #else
@@ -3116,6 +3251,7 @@ static int ae_start(int argc, char** argv, void (*program)(void)) {
     }
     return ae_status;
 }
+#endif
 
 // ---- Other threads --------------------------------------------------------
 
@@ -3143,13 +3279,30 @@ static void ae_less_busy(void) {
     ae_give_lock(&ae_first_thread.lock);
 }
 
-static void* ae_thread_main(void* p) {
-    static uint32_t threads;
-    ae_start_of_thread* s = p;
-    // Numbers can come again after very many threads. That does no harm: they
-    // only say where a freed block should go.
-    ae_me = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED) << 8;
-    ae_settle(&s->thread);
+#ifdef _WIN32
+// The thread becomes a fiber, so that its tasks can have others.
+static void ae_begin_stack(void) {
+    ULONG room = 1 << 16; // for the message that the stack is full
+    SetThreadStackGuarantee(&room);
+    ae_first_stack.context = ConvertThreadToFiberEx(0, FIBER_FLAG_FLOAT_SWITCH);
+    if (!ae_first_stack.context) ae_trap("threads", "there is no memory for one more thread");
+}
+static void ae_end_stack(void) {
+    ConvertFiberToThread();
+    free(ae_w32_waits.items);
+    free(ae_w32_waits.asked);
+    if (ae_w32_network) WSACloseEvent(ae_w32_network);
+    if (ae_w32_timer) CloseHandle(ae_w32_timer);
+    free(ae_w32_value);
+}
+static void ae_free_stack(ae_stack* s) {
+    DeleteFiber(s->context);
+    ae_free(s);
+}
+#else
+static AE_LOCAL void* ae_message_stack;
+
+static void ae_begin_stack(void) {
     pthread_attr_t a;
     size_t size;
     if (!pthread_getattr_np(pthread_self(), &a)) {
@@ -3160,9 +3313,32 @@ static void* ae_thread_main(void* p) {
     ae_first_stack.fiber = __tsan_get_current_fiber();
 #endif
     // For the message that the stack is full
-    stack_t other = {.ss_sp = malloc(1 << 16), .ss_size = 1 << 16};
-    if (!other.ss_sp || !ae_need_bell()) ae_trap("threads", "there is no memory for one more thread");
+    stack_t other = {.ss_sp = ae_message_stack = malloc(1 << 16), .ss_size = 1 << 16};
+    if (!other.ss_sp) ae_trap("threads", "there is no memory for one more thread");
     sigaltstack(&other, 0);
+}
+static void ae_end_stack(void) {
+    stack_t none = {.ss_flags = SS_DISABLE};
+    sigaltstack(&none, 0);
+    free(ae_message_stack);
+}
+static void ae_free_stack(ae_stack* s) {
+#ifdef AE_WATCHED
+    if (s->fiber) __tsan_destroy_fiber(s->fiber);
+#endif
+    munmap(s->memory, AE_TASK_STACK);
+}
+#endif
+
+static void ae_thread_main(void* p) {
+    static uint32_t threads;
+    ae_start_of_thread* s = p;
+    // Numbers can come again after very many threads. That does no harm: they
+    // only say where a freed block should go.
+    ae_me = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED) << 8;
+    ae_settle(&s->thread);
+    ae_begin_stack();
+    if (!ae_need_bell()) ae_trap("threads", "there is no memory for one more thread");
 
     s->run(s->with);
 
@@ -3175,25 +3351,48 @@ static void* ae_thread_main(void* p) {
     if (ae_has_mail()) ae_read_mail();
     for (ae_stack* s; (s = ae_spare_stacks);) {
         ae_spare_stacks = s->next;
-#ifdef AE_WATCHED
-        if (s->fiber) __tsan_destroy_fiber(s->fiber);
-#endif
-        munmap(s->memory, AE_TASK_STACK);
+        ae_free_stack(s);
     }
     ae_heap* heaps[] = {&ae_round, &ae_next_round, &ae_timers};
     for (int i = 0; i < 3; i++) if (heaps[i]->items) ae_free(heaps[i]->items);
     close(ae_here->bell);
+#ifndef _WIN32
     close(ae_events);
-    stack_t none = {.ss_flags = SS_DISABLE};
-    sigaltstack(&none, 0);
-    free(other.ss_sp);
+#endif
+    ae_end_stack();
     ae_leave_memory();
     bool counts = s->counts;
     free(s);
     if (counts) ae_less_busy();
     __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ae_w32_thread(void* s) {
+    ae_thread_main(s);
     return 0;
 }
+static bool ae_new_thread(void* s) {
+    HANDLE made = CreateThread(0, AE_TASK_STACK, ae_w32_thread, s, STACK_SIZE_PARAM_IS_A_RESERVATION, 0);
+    if (made) CloseHandle(made); // it goes on without it
+    return made;
+}
+#else
+static void* ae_posix_thread(void* s) {
+    ae_thread_main(s);
+    return 0;
+}
+static bool ae_new_thread(void* s) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, AE_TASK_STACK);
+    pthread_t id;
+    bool made = !pthread_create(&id, &a, ae_posix_thread, s);
+    pthread_attr_destroy(&a);
+    return made;
+}
+#endif
 
 // Runs a function on a thread of its own. Returns false if there can't be one
 // more. `counts`: whether it is busy as long as it is there.
@@ -3207,63 +3406,23 @@ static bool ae_start_thread(void (*run)(void*), void* with, bool counts) {
     ae_free(ae_alloc(1)); // so that the range for small blocks is there
     __atomic_add_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
     if (counts) __atomic_add_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
-    pthread_attr_t a;
-    pthread_attr_init(&a);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&a, AE_TASK_STACK);
-    pthread_t id;
-    bool good = !pthread_create(&id, &a, ae_thread_main, s);
-    pthread_attr_destroy(&a);
-    if (good) return true;
+    if (ae_new_thread(s)) return true;
     __atomic_sub_fetch(&ae_other_threads, 1, __ATOMIC_ACQ_REL);
     if (counts) __atomic_sub_fetch(&ae_busy, 1, __ATOMIC_ACQ_REL);
     free(s);
     return false;
 }
-#endif
 
 // A `static var` of a thread has got its value.
 static void ae_keep_own(void* value, void (*drop)(void*)) {
-#ifndef _WIN32
     if (ae_here == &ae_first_thread) return; // the end of the program frees it
     ae_own_value* v = ae_alloc(sizeof *v);
     *v = (ae_own_value){ae_own_values, value, drop};
     ae_own_values = v;
-#endif
 }
 
 // ---- Jobs -----------------------------------------------------------------
 
-#ifdef AE_ONE_THREAD
-// A job is a task of the same thread, so it goes on while the others wait.
-typedef ae_task ae_job;
-
-static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const char* at) {
-    (void)alone;
-    ae_job* j = ae_spawn(kind, f, 0, at);
-    j->is_job = true;
-    ae_drop_fn(&f); // it was moved here, and the task has its own share
-    return j;
-}
-static bool ae_take_result(ae_job* j, void* to) {
-    if (!j->done || !j->has) return false;
-    memcpy(to, j->result, j->kind->size);
-    j->has = false;
-    return true;
-}
-static void ae_cancel_job(ae_job* j) { ae_cancel(j); }
-static void ae_leave_job(ae_job* j) {
-    ae_cancel(j);
-    ae_release(j, j->at, true);
-}
-static bool ae_join_job(ae_job* j, const char* at) {
-    while (!j->done) if (!ae_wait(&j->finished, AE_NEVER, at)) return false;
-    return true;
-}
-__attribute__((used)) static bool ae_sys_in_job(void) { return false; }
-__attribute__((used)) static void ae_sys_news(int bell) { (void)bell; }
-__attribute__((used)) static bool ae_sys_heard(void) { return false; }
-#else
 // `thread.run`. The thread that starts a job and the one that works on it
 // share this. The last one to let go of it frees it.
 typedef struct ae_job {
@@ -3313,7 +3472,7 @@ static ae_job* ae_new_job(const ae_task_kind* kind, ae_fn f, const char* at) {
 
 static struct {
     ae_lock lock; // for all of this, and for what all jobs have
-    pthread_cond_t more;
+    ae_signal more;
     ae_job *first, *last; // in line
     int queued, threads, idle;
 } ae_jobs;
@@ -3357,7 +3516,7 @@ static void ae_work_in_line(void* nothing) {
         ae_take_lock(&ae_jobs.lock);
         while (!ae_jobs.first) {
             ae_jobs.idle++;
-            pthread_cond_wait(&ae_jobs.more, &ae_jobs.lock);
+            ae_wait_signal(&ae_jobs.more, &ae_jobs.lock);
             ae_jobs.idle--;
         }
         ae_job* j = ae_jobs.first;
@@ -3371,7 +3530,11 @@ static void ae_work_in_line(void* nothing) {
 
 // One core is left for the window, but a job that waits must not stop all.
 static int ae_most_threads(void) {
+#ifdef _WIN32
+    long cores = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     return cores > 3 ? (int)cores - 1 : 2;
 }
 
@@ -3389,7 +3552,7 @@ static ae_job* ae_run_job(const ae_task_kind* kind, ae_fn f, bool alone, const c
     ae_jobs.queued++;
     bool more = ae_jobs.queued > ae_jobs.idle && ae_jobs.threads < ae_most_threads();
     if (more) ae_jobs.threads++;
-    pthread_cond_signal(&ae_jobs.more);
+    ae_send_signal(&ae_jobs.more);
     ae_give_lock(&ae_jobs.lock);
     if (more && !ae_start_thread(ae_work_in_line, 0, false)) {
         ae_take_lock(&ae_jobs.lock);
@@ -3447,7 +3610,6 @@ __attribute__((used)) static bool ae_sys_heard(void) {
     eventfd_read(ae_here->news, &count);
     return count >= AE_NEWS;
 }
-#endif
 
 // ---- Other programs and directories ---------------------------------------
 
@@ -3576,18 +3738,21 @@ static int64_t ae_w32_path(const wchar_t* wide, char* to, size_t room) {
 }
 
 AE_SYS int64_t ae_sys_program(char* to, size_t room) {
-    static wchar_t wide[32768];
-    DWORD n = GetModuleFileNameW(0, wide, 32768);
-    return n && n < 32768 ? ae_w32_path(wide, to, room) : -1;
+    wchar_t* wide = calloc(32768, sizeof *wide);
+    DWORD n = wide ? GetModuleFileNameW(0, wide, 32768) : 0;
+    int64_t size = n && n < 32768 ? ae_w32_path(wide, to, room) : -1;
+    free(wide);
+    return size;
 }
 
 AE_SYS const char* ae_sys_whole_path(const char* path, char* to) {
-    static wchar_t whole[32768];
-    wchar_t* wide = ae_w32_wide(path);
-    DWORD n = GetFullPathNameW(wide, 32768, whole, 0);
+    wchar_t *whole = calloc(32768, sizeof *whole), *wide = ae_w32_wide(path);
+    DWORD n = whole && wide ? GetFullPathNameW(wide, 32768, whole, 0) : 0;
     bool there = n && n < 32768 && GetFileAttributesW(whole) != INVALID_FILE_ATTRIBUTES;
+    there = there && ae_w32_path(whole, to, 4096) >= 0;
     free(wide);
-    return there && ae_w32_path(whole, to, 4096) >= 0 ? to : 0;
+    free(whole);
+    return there ? to : 0;
 }
 
 AE_SYS void ae_sys_more_stack(void) {} // the C compiler has a fixed stack there
@@ -3607,6 +3772,48 @@ AE_SYS int32_t ae_sys_remove_folder(const char* path) {
     return gone ? 0 : -1;
 }
 AE_SYS const char* ae_sys_suffix(void) { return ".exe"; }
+// What `std.ui` waits for: the messages for its window
+AE_SYS int32_t ae_sys_messages(void) { return AE_W32_MESSAGES; }
+
+// While somebody moves a window or pulls at its edge, Windows has a loop of
+// its own and only comes back at the end. So that happens on another stack,
+// and a timer lets the program go on in between.
+static void* ae_w32_mover;
+static void* ae_w32_moved_by;
+static bool ae_w32_moves;
+static MSG ae_w32_move;
+
+static void CALLBACK ae_w32_tick(HWND window, UINT what, UINT_PTR timer, DWORD time) {
+    (void)window, (void)what, (void)timer, (void)time;
+    if (ae_w32_moves && GetCurrentFiber() == ae_w32_mover) SwitchToFiber(ae_w32_moved_by);
+}
+
+static void CALLBACK ae_w32_mover_main(void* unused) {
+    (void)unused;
+    for (;;) {
+        UINT_PTR timer = SetTimer(0, 0, 10, ae_w32_tick);
+        DispatchMessageW(&ae_w32_move);
+        if (timer) KillTimer(0, timer);
+        ae_w32_moves = false;
+        SwitchToFiber(ae_w32_moved_by);
+    }
+}
+
+// Whether the window is being moved now. Then its events have to wait, but it
+// can be drawn. Only for the thread of the window.
+AE_SYS bool ae_sys_moves_window(void) {
+    if (!ae_w32_moves) {
+        if (!PeekMessageW(&ae_w32_move, 0, WM_NCLBUTTONDOWN, WM_NCLBUTTONDOWN, PM_REMOVE)) return false;
+        if (!IsThreadAFiber() || (!ae_w32_mover && !(ae_w32_mover = CreateFiberEx(0, 1 << 20, FIBER_FLAG_FLOAT_SWITCH, ae_w32_mover_main, 0)))) {
+            DispatchMessageW(&ae_w32_move);
+            return false;
+        }
+        ae_w32_moves = true;
+    }
+    ae_w32_moved_by = GetCurrentFiber();
+    SwitchToFiber(ae_w32_mover);
+    return ae_w32_moves;
+}
 AE_SYS int32_t ae_sys_id(void) { return (int32_t)GetCurrentProcessId(); }
 #else
 #include <dirent.h>
@@ -3727,4 +3934,47 @@ AE_SYS char* ae_sys_input(void) {
     }
     if (all) all[len] = 0;
     return all;
+}
+
+// ---- Windows whose title is drawn by the program
+
+// SDL asks which part of a window is at a place, and wants a C function for
+// that. The answers are its numbers: 0 for a usual part, 1 for one that moves
+// the window, and from 2 on the edges, clockwise from the upper left corner.
+typedef struct { float x, y, w, h; int32_t kind; } AeWindowPart;
+static AeWindowPart ae_window_parts[128];
+static int32_t ae_window_part_count;
+static float ae_window_width, ae_window_height, ae_window_edge;
+
+static int32_t ae_window_part_at(void* window, const int32_t* at, void* data) {
+    (void)window, (void)data;
+    float x = (float)at[0], y = (float)at[1], edge = ae_window_edge;
+    if (edge > 0) {
+        // It is easier to hit a corner if that is longer.
+        float corner = edge * 3;
+        bool left = x < edge, right = x >= ae_window_width - edge, top = y < edge, bottom = y >= ae_window_height - edge;
+        if (left || right || top || bottom) {
+            bool near_left = x < corner, near_right = x >= ae_window_width - corner;
+            bool near_top = y < corner, near_bottom = y >= ae_window_height - corner;
+            if (near_top) return near_left ? 2 : near_right ? 4 : left ? 9 : right ? 5 : 3;
+            if (near_bottom) return near_left ? 8 : near_right ? 6 : left ? 9 : right ? 5 : 7;
+            return left ? 9 : right ? 5 : top ? 3 : 7;
+        }
+    }
+    // The last one that is there counts.
+    for (int32_t i = ae_window_part_count - 1; i >= 0; i--) {
+        AeWindowPart p = ae_window_parts[i];
+        if (x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h) return p.kind;
+    }
+    return 0;
+}
+
+AE_SYS void* ae_sys_window_finder(void) { return (void*)ae_window_part_at; }
+
+// The parts for the next questions; `edge` is 0 if the window has none.
+AE_SYS void ae_sys_window_parts(const AeWindowPart* parts, int32_t count, float width, float height, float edge) {
+    if (count > 128) count = 128;
+    memcpy(ae_window_parts, parts, (size_t)count * sizeof(AeWindowPart));
+    ae_window_part_count = count;
+    ae_window_width = width, ae_window_height = height, ae_window_edge = edge;
 }

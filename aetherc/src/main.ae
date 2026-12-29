@@ -5,6 +5,7 @@ import core.ptr
 import std.{env, fs}
 import aetherc.{analysis, ast_text, compile, library, lower, mir_text, names_text, parser, report}
 import aetherc.analysis.Analysis
+import aetherc.library.System
 import aetherc.names.Names
 import aetherc.native.Compiled
 import aetherc.parser.Parsed
@@ -27,11 +28,12 @@ const Usage: str = """
            aetherc check --lines <file.ae | package directory> [--unsaved <file.ae>]
 
       build    make a program; `-o FILE` says where, `--emit-c` writes C code
-               instead
+               instead, and `--target windows` makes one for Windows
       run      build a program, then run it with the arguments
-      check    report syntax, type and ownership errors; `--lines` is for
-               editors: each error is one line, and `--unsaved` reads the text
-               of one file from the input instead
+      check    report syntax, type and ownership errors; `--target windows`
+               does so for Windows; `--lines` is for editors: each error is one
+               line, and `--unsaved` reads the text of one file from the input
+               instead
       types    show the type of every variable, and all type errors
       names    print all declarations and what their names mean; with `--all`,
                those of the library too
@@ -46,22 +48,37 @@ main() {
     more_stack()
     var words = Vec[String].new()
     for a in env.args().skip(1) { words.push(String.from(a)) }
+    // `--target` may be anywhere, but what comes after the name of a program
+    // that is run belongs to that.
+    var system = library.this_system()
+    let own = if words.len > 0 and words[0] == "run" { 0usize } else { words.len }
+    for i in 0..<own {
+        if words[i] != "--target" { continue }
+        let Some(named) = library.system_named(if i + 1 < words.len { words[i + 1].as_str() } else { "" }) else {
+            eprint("error: `--target` can be `linux` or `windows`")
+            return stop(2)
+        }
+        system = named
+        words.remove(i)
+        words.remove(i)
+        break
+    }
     if words.len < 2 or not ["build", "run", "check", "types", "names", "mir", "tree", "tokens", "ast"].any(c => words[0] == c) {
         eprint(Usage)
         return stop(2)
     }
-    if words[0] == "build" { return stop(build(words[1..<words.len])) }
+    if words[0] == "build" { return stop(build(words[1..<words.len], system)) }
     if words[0] == "run" { return run(words[1..<words.len]) }
-    if words[0] == "check" and words[1] == "--lines" { return check_for_editor(words[2..<words.len]) }
+    if words[0] == "check" and words[1] == "--lines" { return check_for_editor(words[2..<words.len], system) }
     let command = copy words[0]
     var (errors, files, option) = (0usize, 0usize, false)
     for path in words[1..<words.len] {
         if path == "--interface" or path == "--all" { option = true } else if command == "names" {
-            errors += show_names(path, option)
+            errors += show_names(path, option, system)
         } else if command == "types" {
-            errors += show_types(path)
+            errors += show_types(path, system)
         } else if command == "check" or command == "mir" {
-            let (count, found) = check_all(path, command == "mir")
+            let (count, found) = check_all(path, command == "mir", system)
             files += count
             errors += found
         } else { errors += show_syntax(path, command, option) }
@@ -91,7 +108,7 @@ run(words: [String]) {
     let program: String = "{place}/{program_name(path)}{library.suffix()}"
     var how = Vec[String].new()
     for w in [path, "-o", program.as_str()] { how.push(String.from(w)) }
-    let built = build(how)
+    let built = build(how, library.this_system())
     // The program gets the stack that it would have without the compiler.
     let status = if built == 0 {
         trust "it only puts a limit back" { usual_room() }
@@ -109,7 +126,7 @@ run(words: [String]) {
 // Writes one line for each error, with tabs between its parts: `error`, the
 // file, the line and byte where it starts and those where it ends, all from
 // 1, the message and the help. Lines with `note` belong to the error before.
-check_for_editor(words: [String]) {
+check_for_editor(words: [String], system: System) {
     let unsaved = words.len == 3 and words[1] == "--unsaved"
     if words.len != 1 and not unsaved {
         eprint(Usage)
@@ -120,7 +137,7 @@ check_for_editor(words: [String]) {
         eprint("error: {path}: the input can't be read")
         return stop(2)
     } } else { String.new() }
-    let read = analysis.load_with(path, if unsaved { words[2].as_str() } else { "" }, move shown) catch { e -> {
+    let read = analysis.load_with(path, if unsaved { words[2].as_str() } else { "" }, move shown, system) catch { e -> {
         eprint("error: {path}: {e}")
         return stop(2)
     } }
@@ -171,7 +188,7 @@ clean(text: str): String {
 }
 
 // Returns the status that the program should end with.
-build(words: [String]): i32 {
+build(words: [String], system: System): i32 {
     var (path, to, emit) = (String.new(), String.new(), false)
     var i = 0usize
     while i < words.len {
@@ -189,7 +206,7 @@ build(words: [String]): i32 {
         eprint(Usage)
         return 2
     }
-    let read = analysis.load(path) catch { e -> {
+    let read = analysis.load(path, system) catch { e -> {
         eprint("error: {path}: {e}")
         return 2
     } }
@@ -206,8 +223,8 @@ build(words: [String]): i32 {
             // `src/hello.ae` becomes `hello` in the current directory.
             if to.is_empty() { to = "{program_name(path)}{if emit { ".c" } else { "" }}" }
             // Windows only starts a program if its name ends with `.exe`.
-            if not emit and library.windows() and not to.to_lowercase().ends_with(".exe") { to.push_str(".exe") }
-            let problem = if emit { written(to, c.code) } else { compile.compile(c, to) }
+            if not emit and system == Windows and not to.to_lowercase().ends_with(".exe") { to.push_str(".exe") }
+            let problem = if emit { written(to, c.code) } else { compile.compile(c, to, system) }
             if problem is Some(e) {
                 eprint("error: {to}: {e}")
                 return 2
@@ -239,8 +256,8 @@ show_problems(c: Compiled): usize {
 }
 
 // These return the number of errors.
-show_names(path: str, all: bool): usize {
-    let a = analysis.load(path) catch { e -> {
+show_names(path: str, all: bool, system: System): usize {
+    let a = analysis.load(path, system) catch { e -> {
         eprint("error: {path}: {e}")
         return 1
     } }
@@ -260,8 +277,8 @@ show_mistakes(a: Analysis): usize {
 }
 
 // The number of files and of errors
-check_all(path: str, graphs: bool): (usize, usize) {
-    let read = analysis.load(path) catch { e -> {
+check_all(path: str, graphs: bool, system: System): (usize, usize) {
+    let read = analysis.load(path, system) catch { e -> {
         eprint("error: {path}: {e}")
         return (0, 1)
     } }
@@ -273,8 +290,8 @@ check_all(path: str, graphs: bool): (usize, usize) {
     (a.sources.len, show_mistakes(a))
 }
 
-show_types(path: str): usize {
-    let read = analysis.load(path) catch { e -> {
+show_types(path: str, system: System): usize {
+    let read = analysis.load(path, system) catch { e -> {
         eprint("error: {path}: {e}")
         return 1
     } }

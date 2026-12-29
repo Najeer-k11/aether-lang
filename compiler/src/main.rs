@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use aetherc::System;
 use aetherc::interp::{Options, Output};
 use aetherc::syntax::Diagnostic;
 
@@ -10,12 +11,13 @@ usage: aetherc <command> <file.ae | package directory>...
        aetherc build <file.ae | package directory> [-o <program>] [--emit-c]
        aetherc check --lines <file.ae | package directory> [--unsaved <file.ae>]
 
-  check    report syntax, type and ownership errors; `--lines` is for editors:
-           each error is one line, and `--unsaved` reads the text of one file
-           from the input instead
+  check    report syntax, type and ownership errors; `--target windows` does
+           so for Windows; `--lines` is for editors: each error is one line,
+           and `--unsaved` reads the text of one file from the input instead
   run      check a program, then run it
   build    compile a program, with the C compiler in $CC, clang or gcc;
-           `--emit-c` writes the C code instead
+           `--emit-c` writes the C code instead, and `--target windows`
+           makes a program for Windows
   types    show the inferred type of every variable, and all type errors
   names    print all declarations and what their names mean; with `--all`,
            those of the library too
@@ -25,7 +27,19 @@ usage: aetherc <command> <file.ae | package directory>...
   ast      print what is left of the tree for the next steps";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--target` may be anywhere, but what comes after the name of a program
+    // that is run belongs to that.
+    let mut system = System::this();
+    let own = args.first().is_some_and(|a| a != "run");
+    if let Some(i) = args.iter().position(|a| own && a == "--target") {
+        let Some(named) = args.get(i + 1).and_then(|n| System::named(n)) else {
+            eprintln!("error: `--target` can be `linux` or `windows`");
+            return ExitCode::from(2);
+        };
+        system = named;
+        args.drain(i..i + 2);
+    }
     let Some((command, paths)) = args.split_first().filter(|(_, paths)| !paths.is_empty()) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -34,10 +48,10 @@ fn main() -> ExitCode {
         return run(Path::new(&paths[0]), paths[1..].to_vec());
     }
     if command == "build" {
-        return build(paths);
+        return build(paths, system);
     }
     if command == "check" && paths[0] == "--lines" {
-        return check_for_editor(&paths[1..]);
+        return check_for_editor(&paths[1..], system);
     }
     let mut errors = 0;
     let mut files = 0;
@@ -48,8 +62,8 @@ fn main() -> ExitCode {
             continue;
         }
         let result = match command.as_str() {
-            "check" | "types" | "mir" => check(Path::new(path), command),
-            "names" => names(Path::new(path), all),
+            "check" | "types" | "mir" => check(Path::new(path), command, system),
+            "names" => names(Path::new(path), all, system),
             "tree" | "tokens" | "ast" => show_syntax(Path::new(path), command),
             _ => {
                 eprintln!("{USAGE}");
@@ -81,13 +95,13 @@ type Files = Vec<(String, PathBuf)>;
 type Sources = Vec<(String, String)>;
 
 /// Module names with their files, and module names with their text.
-fn load(path: &Path) -> std::io::Result<(Files, Sources)> {
-    load_with(path, None)
+fn load(path: &Path, system: System) -> std::io::Result<(Files, Sources)> {
+    load_with(path, None, system)
 }
 
 /// The same, but one file has a text that isn't saved yet.
-fn load_with(path: &Path, unsaved: Option<(&Path, &str)>) -> std::io::Result<(Files, Sources)> {
-    let mut files = if path.is_dir() { package(path)? } else { vec![(module_name(path), path.to_path_buf())] };
+fn load_with(path: &Path, unsaved: Option<(&Path, &str)>, system: System) -> std::io::Result<(Files, Sources)> {
+    let mut files = if path.is_dir() { package(path, system)? } else { vec![(module_name(path), path.to_path_buf())] };
     let mut sources = Vec::new();
     for (module, file) in &files {
         let text = match unsaved {
@@ -97,7 +111,7 @@ fn load_with(path: &Path, unsaved: Option<(&Path, &str)>) -> std::io::Result<(Fi
         sources.push((module.clone(), text));
     }
     let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
-    for (module, file, code) in aetherc::library_for(&borrowed) {
+    for (module, file, code) in aetherc::library_on(system, &borrowed) {
         files.push((module.into(), file.into()));
         sources.push((module.into(), code.into()));
     }
@@ -107,7 +121,7 @@ fn load_with(path: &Path, unsaved: Option<(&Path, &str)>) -> std::io::Result<(Fi
 /// Ends with the status of the program: 0, 1 if `main` returned an error,
 /// or 101 if the program was stopped.
 fn run(path: &Path, args: Vec<String>) -> ExitCode {
-    let (files, sources) = match load(path) {
+    let (files, sources) = match load(path, System::this()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: {}: {e}", path.display());
@@ -158,7 +172,7 @@ fn run_native(path: &Path, args: &[String]) -> ExitCode {
     if cfg!(windows) {
         program.set_extension("exe");
     }
-    let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()]);
+    let mut status = build(&[path.display().to_string(), "-o".into(), program.display().to_string()], System::this());
     if program.exists() {
         status = match std::process::Command::new(&program).args(args).status() {
             Ok(s) => ExitCode::from(s.code().unwrap_or_else(|| 128 + signal(&s)) as u8),
@@ -186,7 +200,7 @@ fn signal(_: &std::process::ExitStatus) -> i32 {
     0
 }
 
-fn build(args: &[String]) -> ExitCode {
+fn build(args: &[String], system: System) -> ExitCode {
     let (mut path, mut to, mut emit) = (None, None, false);
     let mut args = args.iter();
     while let Some(a) = args.next() {
@@ -204,7 +218,7 @@ fn build(args: &[String]) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let (files, sources) = match load(&path) {
+    let (files, sources) = match load(&path, system) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: {}: {e}", path.display());
@@ -226,10 +240,10 @@ fn build(args: &[String]) -> ExitCode {
     let name = path.canonicalize().ok().and_then(|p| p.file_stem().map(PathBuf::from)).unwrap_or("program".into());
     let mut to = to.unwrap_or_else(|| if emit { name.with_extension("c") } else { name });
     // Windows only starts a program if its name ends like this.
-    if cfg!(windows) && !emit && !to.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+    if system == System::Windows && !emit && !to.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
         to.as_mut_os_string().push(".exe");
     }
-    let done = if emit { std::fs::write(&to, &code.code).map_err(|e| e.to_string()) } else { compile(&code, &to) };
+    let done = if emit { std::fs::write(&to, &code.code).map_err(|e| e.to_string()) } else { compile(&code, &to, system) };
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -240,13 +254,24 @@ fn build(args: &[String]) -> ExitCode {
 }
 
 /// Runs the first C compiler that exists.
-fn compile(native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> {
+fn compile(native: &aetherc::native::Compiled, to: &Path, system: System) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let chosen = std::env::var("CC").ok().filter(|c| !c.is_empty());
-    let compilers = chosen.map_or(vec!["clang".to_string(), "gcc".into(), "cc".into()], |c| vec![c]);
+    let elsewhere = system != System::this();
+    if elsewhere && system == System::Linux && chosen.is_none() {
+        return Err("set CC to a C compiler that makes programs for Linux".into());
+    }
+    // Those that make programs for Windows on another system, and the usual ones
+    let usual = if elsewhere { ["x86_64-w64-mingw32-clang", "x86_64-w64-mingw32-gcc", "zig"] } else { ["clang", "gcc", "cc"] };
+    let compilers = chosen.map_or(usual.map(String::from).to_vec(), |c| vec![c]);
     for c in &compilers {
-        let child = Command::new(c).args(aetherc::native::FLAGS).arg("-o").arg(to).args(["-x", "c", "-", "-lm"]).args(native.links()).stdin(Stdio::piped()).spawn();
+        let mut command = Command::new(c);
+        if c == "zig" {
+            command.args(["cc", "-target", "x86_64-windows-gnu"]);
+        }
+        command.args(aetherc::native::FLAGS).arg("-o").arg(to).args(["-x", "c", "-", "-lm"]).args(native.links_on(system));
+        let child = command.stdin(Stdio::piped()).spawn();
         let mut child = match child {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             r => r.map_err(|e| format!("{c}: {e}"))?,
@@ -256,7 +281,7 @@ fn compile(native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> 
         let status = child.wait().map_err(|e| format!("{c}: {e}"))?;
         let why = match native.libraries.is_empty() {
             // The clang of Visual Studio is found first there, but can't do it.
-            true if cfg!(windows) => "it has to be gcc or clang of MinGW-w64: set CC to one of them".to_string(),
+            true if system == System::Windows => "it has to be gcc or clang of MinGW-w64: set CC to one of them".to_string(),
             true => "this is a mistake in aetherc".to_string(),
             false => format!("check that these libraries are installed: {}", native.libraries.join(", ")),
         };
@@ -266,8 +291,8 @@ fn compile(native: &aetherc::native::Compiled, to: &Path) -> Result<(), String> 
 }
 
 /// Returns the number of files and of errors.
-fn check(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
-    let (files, sources) = load(path)?;
+fn check(path: &Path, command: &str, system: System) -> std::io::Result<(usize, usize)> {
+    let (files, sources) = load(path, system)?;
     let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
     let analysis = if command == "mir" {
         let (analysis, graphs) = aetherc::mir(&borrowed);
@@ -290,8 +315,8 @@ fn check(path: &Path, command: &str) -> std::io::Result<(usize, usize)> {
     Ok((files.len(), analysis.errors.len()))
 }
 
-fn names(path: &Path, all: bool) -> std::io::Result<(usize, usize)> {
-    let (files, sources) = load(path)?;
+fn names(path: &Path, all: bool, system: System) -> std::io::Result<(usize, usize)> {
+    let (files, sources) = load(path, system)?;
     let borrowed: Vec<(String, &str)> = sources.iter().map(|(m, s)| (m.clone(), s.as_str())).collect();
     let (errors, text) = aetherc::names(&borrowed, all);
     print!("{text}");
@@ -308,7 +333,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Writes one line for each error, with tabs between its parts: `error`, the
 /// file, the line and byte where it starts and those where it ends, all from
 /// 1, the message and the help. Lines with `note` belong to the error before.
-fn check_for_editor(args: &[String]) -> ExitCode {
+fn check_for_editor(args: &[String], system: System) -> ExitCode {
     let (path, name) = match args {
         [path] => (path, None),
         [path, option, name] if option == "--unsaved" => (path, Some(name)),
@@ -320,7 +345,7 @@ fn check_for_editor(args: &[String]) -> ExitCode {
     let mut text = String::new();
     let read = name.map_or(Ok(0), |_| std::io::Read::read_to_string(&mut std::io::stdin(), &mut text));
     let unsaved = name.map(|n| (Path::new(n), text.as_str()));
-    let (files, sources) = match read.and_then(|_| load_with(Path::new(path), unsaved)) {
+    let (files, sources) = match read.and_then(|_| load_with(Path::new(path), unsaved, system)) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: {path}: {e}");
@@ -355,7 +380,7 @@ fn module_name(path: &Path) -> String {
 }
 
 /// All modules of a package: `src/net/http.ae` is `name.net.http`.
-fn package(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+fn package(dir: &Path, system: System) -> std::io::Result<Vec<(String, PathBuf)>> {
     let manifest = std::fs::read_to_string(dir.join("aether.toml"))?;
     let name = manifest
         .lines()
@@ -368,11 +393,16 @@ fn package(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     while let Some((prefix, dir)) = queue.pop() {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
-            let module = format!("{prefix}.{}", module_name(&path));
+            let name = module_name(&path);
             if path.is_dir() {
-                queue.push((module, path));
+                queue.push((format!("{prefix}.{name}"), path));
             } else if path.extension().is_some_and(|e| e == "ae") {
-                out.push((module, path));
+                // Leaves out what is for another system, or has a file for this one.
+                let (first, only) = System::split_name(&name);
+                let replaced = only.is_none() && path.with_file_name(format!("{name}{}.ae", system.ending())).exists();
+                if !replaced && only.is_none_or(|s| s == system) {
+                    out.push((format!("{prefix}.{first}"), path));
+                }
             }
         }
     }

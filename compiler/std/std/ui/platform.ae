@@ -1,0 +1,42 @@
+// What `std.ui` needs from the system itself, on Linux. `platform.windows.ae`
+// has the same for Windows.
+import core.ptr
+import std.env
+
+extern "c" from "SDL3" {
+    get_pointer(properties: u32, name: str, otherwise: *var Connection): *var Connection = "SDL_GetPointerProperty"
+}
+
+extern "c" from "wayland-client" {
+    type Connection
+    connection_file(to: *var Connection): i32 = "wl_display_get_fd"
+}
+
+// The open file through which the system sends the input to a window, if there
+// is one to wait for. It takes the properties of the window.
+export events_file(properties: u32): i32? {
+    trust "the connection exists as long as the window" {
+        let to = get_pointer(properties, "SDL.window.wayland.display", null)
+        if to.is_null() { None } else { Some(connection_file(to)) }
+    }
+}
+
+// Before the first window
+export prepare() { }
+
+// Whether SDL counts pixels, and not units that are larger on a sharp display
+export const InPixels: bool = false
+// Whether the system sees two quick clicks on the title itself
+export const SeesTwoClicks: bool = false
+
+const Tiling: [str; 12] = ["hyprland", "sway", "river", "niri", "i3", "bspwm", "dwm", "dwl", "awesome", "qtile", "xmonad", "miracle"]
+
+// Whether windows have a title here. Where they are placed next to each other
+// by keys, they have none, and need no buttons.
+export has_titles(): bool {
+    let desktop = (env.get("XDG_CURRENT_DESKTOP") else "").to_lowercase()
+    not desktop.split(":").any(d => Tiling.contains(d))
+}
+
+// Whether somebody moves the window now, and the system keeps its events
+export is_moving(): bool = false
