@@ -14,6 +14,8 @@ set -e
 place="${AETHER_WINDOWS:-${XDG_CACHE_HOME:-$HOME/.cache}/aether/windows}"
 mkdir -p "$place" && cd "$place" && place="$(pwd)"
 say() { echo "$@" >&2; }
+# Only the path of the compiler may be in the output, whatever the tools say.
+exec 3>&1 >&2
 
 # File, checksum, address
 sources="
@@ -26,7 +28,7 @@ fribidi.tar.xz 1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f 
 # Something has changed if the script has.
 version="$(sha256sum "$OLDPWD/$0" 2>/dev/null || sha256sum "$0")"
 version="${version%% *}"
-if [ "$(cat done 2>/dev/null)" = "$version" ]; then echo "$place/bin/cc"; exit; fi
+if [ "$(cat done 2>/dev/null)" = "$version" ]; then echo "$place/bin/cc" >&3; exit; fi
 
 for program in zig cmake ninja curl; do
     command -v $program >/dev/null || { say "$program is needed, but isn't there"; exit 1; }
@@ -137,4 +139,4 @@ exec zig c++ -target x86_64-windows-gnu -s -Wl,--gc-sections -L$place/out/lib \$
 X
 rm -rf build log
 echo "$version" > done
-echo "$place/bin/cc"
+echo "$place/bin/cc" >&3
