@@ -17,6 +17,28 @@ export suffix(): String = trust "the text is copied at once" { ptr.text(suffix_o
 
 export windows(): bool = not suffix().is_empty()
 
+// The system that a program is for. A file `x.windows.ae` takes the place of
+// `x.ae` in programs for Windows, and `x.linux.ae` does so for Linux.
+export type System = Linux | Windows can Eq, Copy, Debug
+
+export this_system(): System = if windows() { Windows } else { Linux }
+
+export system_named(name: str): System? = when name {
+    "linux" -> Some(Linux)
+    "windows" -> Some(Windows)
+    else -> None
+}
+
+ending(system: System): str = if system == Windows { ".windows" } else { ".linux" }
+
+// `files.windows` is `files` and its system, and `files` is for every system.
+export split_name(name: str): (str, System?) from name {
+    for system in [System.Linux, System.Windows] {
+        if name.strip_suffix(ending(system)) is Some(first) and not first.is_empty() { return (first, Some(system)) }
+    }
+    (name, None)
+}
+
 // Windows also takes `\` between the parts of a path.
 between(b: u8, windows: bool): bool = b == b'/' or (windows and b == b'\\')
 
@@ -29,9 +51,18 @@ export const Interfaces: [str; 20] = [
 
 // The parts that are written in AETHER. They are compiled together with the
 // programs that import them.
-export const Written: [str; 7] = [
-    "std.ui", "std.ui.editing", "std.ui.gpu", "std.ui.glyphs", "std.ui.layout", "std.ui.shaders", "std.ui.widths"
+export const Written: [str; 9] = [
+    "std.ui", "std.ui.editing", "std.ui.fonts", "std.ui.glyphs", "std.ui.gpu", "std.ui.layout", "std.ui.platform", "std.ui.shaders",
+    "std.ui.widths"
 ]
+
+// Where a part of the library is, for a system: `std.ui.gpu` is in
+// `std/ui/gpu.ae`, unless there is one for this system alone.
+export file_for(folder: str, path: str, system: System): String {
+    let usual = file_of(path)
+    let own: String = "{usual[0..<usual.len - 3]}{ending(system)}.ae"
+    if fs.exists("{folder}/{own}") { own } else { usual }
+}
 
 // `std.ui.gpu` is in `std/ui/gpu.ae`.
 export file_of(path: str): String {
@@ -110,7 +141,7 @@ export type File { export module: String, export path: String } can Copy, Eq, Or
 inside(folder: str, name: str): String = if folder.ends_with('/') { "{folder}{name}" } else { "{folder}/{name}" }
 
 // All modules of a package: `src/net/http.ae` is `name.net.http`.
-export package(folder: str): Vec[File] ! (io.Error | NoName) {
+export package(folder: str, system: System): Vec[File] ! (io.Error | NoName) {
     let text = try fs.read_text(inside(folder, "aether.toml"))
     var name = String.new()
     for line in text.lines() {
@@ -127,6 +158,16 @@ export package(folder: str): Vec[File] ! (io.Error | NoName) {
         let Some(names) = entries(f.path) else { continue }
         for n in names {
             let path = inside(f.path, n)
+            // Leaves out what is for another system, or has a file for this one.
+            if n.ends_with(".ae") {
+                let (first, only) = split_name(n[0..<n.len - 3])
+                if only is Some(s) {
+                    if s == system { found.push(File("{f.module}.{first}", move path)) }
+                    continue
+                }
+                let own: String = "{first}{ending(system)}.ae"
+                if names.contains(own) { continue }
+            }
             let module: String = "{f.module}.{module_name(n)}"
             if is_folder(path) { waiting.push(File(move module, move path)) } else if n.ends_with(".ae") and n.len > 3 {
                 found.push(File(move module, move path))

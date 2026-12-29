@@ -261,30 +261,6 @@ fn a_window_sees_what_comes_through_a_channel() {
     assert_eq!(out, "sum 258, few frames: true\n", "{err}");
 }
 
-/// Where there is only one thread, as on Windows for now, jobs are tasks. They
-/// have to print the same.
-#[test]
-#[cfg(target_os = "linux")]
-fn jobs_on_one_thread() {
-    let Some(cc) = compiler() else { return };
-    let limited_run = |cc: &str, code: &aetherc::native::Compiled, to: &Path| {
-        compile(cc, code, to).unwrap();
-        let got = limited(10, to, "", Path::new("."));
-        (String::from_utf8_lossy(&got.stdout).into_owned(), got.status.code())
-    };
-    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("one-thread-{}", std::process::id()));
-    for (name, src) in cases("jobs") {
-        if name.ends_with("on Linux") {
-            continue;
-        }
-        let mut code = native_code(&src).unwrap();
-        let usual = limited_run(cc, &code, &to);
-        code.code.insert_str(0, "#define AE_ONE_THREAD\n");
-        assert_eq!(limited_run(cc, &code, &to), usual, "{name}");
-    }
-    let _ = fs::remove_file(&to);
-}
-
 /// Changes programs with jobs at random. Those that are still accepted must
 /// have no races, and the tool that looks for them has to say so. They may
 /// stop, or print something else. `JOB_ROUNDS` sets how many each worker tries.

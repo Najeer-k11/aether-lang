@@ -1,4 +1,8 @@
-// Made by shaders.py from shape.vert and shape.frag.
+// Made by shaders.py from shape.vert and shape.frag: SPIR-V, for Vulkan.
+
+// What SDL calls this kind of code, and what it has to be told to expect it
+export const Format: u32 = 2
+export const Wanted: str = "SDL.gpu.device.create.shaders.spirv"
 
 export const Vertex: [u32; 660] = [
     119734787, 65536, 851979, 143, 0, 131089, 1, 393227, 1, 1280527431, 1685353262, 808793134,

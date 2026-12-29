@@ -56,3 +56,27 @@ fn errors_as_lines() {
     assert_eq!(check(&["/no/such/file.ae"], ""), (Some(2), String::new()));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A module can have another file for each system, and `--target` chooses.
+#[test]
+fn files_for_a_system() {
+    let dir = package("systems");
+    let write = |name: &str, text: &str| std::fs::write(dir.join("src").join(name), text).unwrap();
+    write("price.windows.ae", "export price(n: i32): i32 = n * 333\n");
+    write("only.linux.ae", "export only(): i32 = 444\n");
+    let root = dir.to_str().unwrap();
+    let code = |system: &str| {
+        let to = dir.join("out.c");
+        let args = ["build", root, "--emit-c", "--target", system, "-o", to.to_str().unwrap()];
+        let done = Command::new(env!("CARGO_BIN_EXE_aetherc")).args(args).output().unwrap();
+        (done.status.code(), std::fs::read_to_string(&to).unwrap_or_default())
+    };
+    let (status, windows) = code("windows");
+    assert!(status == Some(0) && windows.contains("333"));
+    let (status, linux) = code("linux");
+    assert!(status == Some(0) && !linux.contains("333"));
+    // A module that only one system has
+    write("main.ae", "import shop.only.only\n\nmain() { print(only()) }\n");
+    assert_eq!((code("linux").0, code("windows").0, code("beos").0), (Some(0), Some(2), Some(2)));
+    std::fs::remove_dir_all(dir).unwrap();
+}

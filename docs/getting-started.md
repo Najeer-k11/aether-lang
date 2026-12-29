@@ -2,7 +2,7 @@
 
 ## 1. Install
 
-AETHER runs on **Linux**, and [on Windows](#on-windows) for programs without a window. You need a C compiler, `gcc` or `clang`, and nothing else. It turns your programs into native ones.
+AETHER runs on **Linux**, and [on Windows](#on-windows). You need a C compiler, `gcc` or `clang`, and nothing else. It turns your programs into native ones.
 
 | System | Command |
 |---|---|
@@ -55,7 +55,7 @@ bin\aetherc.exe build examples\04_types.ae -o types    # makes types.exe
 .\types.exe
 ```
 
-Files, the network and tasks work as on Linux. Apps with a window (chapter 4) don't work there yet, and of `std.os.posix` only `mmap` for memory does.
+Files, the network and tasks work as on Linux. Of `std.os.posix`, only `mmap` for memory does. Apps with a window (chapter 4) run there too, and are easiest to build [on Linux](#a-window-on-windows).
 
 ## 2. The first program
 
@@ -96,6 +96,7 @@ Hello, world!
 | `aetherc run file.ae a b` | runs it, with the arguments `a` and `b` |
 | `aetherc build file.ae -o name` | makes a native program |
 | `aetherc build file.ae --emit-c` | writes the C code instead |
+| `aetherc build file.ae --target windows` | makes a program for Windows, also on Linux |
 | `aetherc types file.ae` | shows the type of every variable |
 
 Instead of a file, each of them takes the directory of a package (see below).
@@ -171,6 +172,17 @@ Where to go from here:
 
 - [`examples/`](../examples/): small programs, from `01_hello.ae` to `19_chat.ae`, a chat with a smooth list and a field for typing
 - [std.ui](../spec/07-stdlib.md#12a-user-interfaces): scrolling, lists, layout, text fields, images
+
+### A window on Windows
+
+The same app runs on Windows 10 and 11, with Direct3D 12 and the fonts of Windows. Build it on Linux, in a copy of this repository:
+
+```sh
+cc=$(tools/windows.sh)   # with the download: ~/.local/share/aether/windows.sh
+CC=$cc aetherc build counter.ae --target windows -o counter.exe
+```
+
+The first line downloads SDL3, FreeType, HarfBuzz and FriBidi and builds them for Windows, which takes some minutes once. It needs [zig](https://ziglang.org), cmake, ninja and curl. All four end up inside of `counter.exe`, so that one file is all that somebody needs. If you give it to others, note that FriBidi has the LGPL.
 
 ## 5. A program with several files
 

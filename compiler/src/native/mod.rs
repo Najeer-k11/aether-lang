@@ -27,6 +27,7 @@ use crate::ast::{Convention, Span};
 use crate::facts::TypeArgs;
 use crate::infer::Infer;
 use crate::mir::Body;
+use crate::System;
 use crate::ownership::Code;
 use crate::program::*;
 use crate::types::*;
@@ -53,9 +54,17 @@ pub struct Compiled {
 impl Compiled {
     /// What the C compiler needs to know about the libraries
     pub fn links(&self) -> impl Iterator<Item = String> {
+        self.links_on(System::this())
+    }
+
+    /// The same for a program that is for a certain system
+    pub fn links_on(&self, system: System) -> impl Iterator<Item = String> {
+        let windows = system == System::Windows;
         // On Windows, sockets are in a library of their own.
-        let system = cfg!(windows).then(|| "-lws2_32".to_string());
-        self.libraries.iter().map(|l| format!("-l{l}")).chain(system)
+        let sockets = windows.then(|| "-lws2_32".to_string());
+        // A program with a window gets no console.
+        let window = (windows && self.libraries.iter().any(|l| l == "SDL3")).then(|| "-Wl,--subsystem,windows".to_string());
+        self.libraries.iter().map(|l| format!("-l{l}")).chain(sockets).chain(window)
     }
 }
 

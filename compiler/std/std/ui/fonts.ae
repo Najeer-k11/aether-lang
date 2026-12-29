@@ -1,0 +1,84 @@
+// Finds the fonts of the system, on Linux. `fonts.windows.ae` has the same for
+// Windows. What FreeType says about a font is here too, because its numbers
+// have other sizes there.
+import core.ptr
+
+extern "c" from "freetype" {
+    export type BitmapSize { height: i16, width: i16, size: i64, across: i64, export down: i64 }
+    export type Matrix { xx: i64, xy: i64, yx: i64, yy: i64 }
+    export type GlyphSlot {
+        before: [u64; 16], export advance: i64, advance_down: i64, export format: u32, unused: u32
+        export rows: u32, export width: u32, export pitch: i32, export buffer: *u8, grays: u16, export mode: u8, palette_mode: u8, palette: *u8
+        export left: i32, export top: i32, export outline: [u64; 5]
+    }
+    export type FaceRecord {
+        number: [i64; 2], export flags: i64, names: [u64; 4], export size_count: i32, export sizes: *BitmapSize, metrics: [u64; 10]
+        export glyph: *var GlyphSlot
+    }
+}
+
+// Makes letters lean, for fonts that have none that do
+export leaning(): Matrix = Matrix(65536, 13107, 0, 65536)
+
+extern "c" from "fontconfig" {
+    type Pattern
+    type Chars
+
+    new_pattern(): *var Pattern = "FcPatternCreate"
+    free_pattern(p: *var Pattern) = "FcPatternDestroy"
+    set_text(p: *var Pattern, name: str, value: str): i32 = "FcPatternAddString"
+    set_number(p: *var Pattern, name: str, value: i32): i32 = "FcPatternAddInteger"
+    set_chars(p: *var Pattern, name: str, value: *var Chars): i32 = "FcPatternAddCharSet"
+    get_text(p: *var Pattern, name: str, n: i32, edit value: *u8): i32 = "FcPatternGetString"
+    get_number(p: *var Pattern, name: str, n: i32, edit value: i32): i32 = "FcPatternGetInteger"
+    get_flag(p: *var Pattern, name: str, n: i32, edit value: i32): i32 = "FcPatternGetBool"
+    get_matrix(p: *var Pattern, name: str, n: i32, edit value: *u8): i32 = "FcPatternGetMatrix"
+    new_chars(): *var Chars = "FcCharSetCreate"
+    add_char(set: *var Chars, char: u32): i32 = "FcCharSetAddChar"
+    free_chars(set: *var Chars) = "FcCharSetDestroy"
+    substitute(config: *u8, p: *var Pattern, kind: i32): i32 = "FcConfigSubstitute"
+    set_defaults(p: *var Pattern) = "FcDefaultSubstitute"
+    match_font(config: *u8, p: *var Pattern, edit result: i32): *var Pattern = "FcFontMatch"
+}
+
+// A font in a file, and whether its letters have to be made to lean or thicker
+export type Found { export file: String, export index: i32, export slant: bool, export thicker: bool }
+
+// Asks the system for a font. `family` is "sans-serif", "serif", "monospace"
+// or "emoji", and `own` a name that is tried first. With a character, the font
+// should contain that one.
+export find(family: str, own: str, weight: i32, italic: bool, char: u32): Found? {
+    trust "all patterns are freed at the end" {
+        let wanted = new_pattern()
+        if not own.is_empty() { set_text(wanted, "family", own) }
+        set_text(wanted, "family", family)
+        set_number(wanted, "weight", if weight >= 800 { 205 } else if weight >= 700 { 200 }
+            else if weight >= 600 { 180 } else if weight >= 500 { 100 } else if weight >= 400 { 80 } else { 50 })
+        if italic { set_number(wanted, "slant", 100) }
+        let chars = new_chars()
+        if char != 0 {
+            add_char(chars, char)
+            set_chars(wanted, "charset", chars)
+        }
+        substitute(null, wanted, 0)
+        set_defaults(wanted)
+        var result = 0
+        let found = match_font(null, wanted, edit result)
+        var font: Found? = None
+        if not found.is_null() {
+            var file: *u8 = null
+            var index = 0
+            get_number(found, "index", 0, edit index)
+            // Whether the style has to be imitated
+            var matrix: *u8 = null
+            var thicker = 0
+            get_flag(found, "embolden", 0, edit thicker)
+            let slant = get_matrix(found, "matrix", 0, edit matrix) == 0
+            if get_text(found, "file", 0, edit file) == 0 { font = Some(Found(ptr.text(file), index, slant, thicker == 1)) }
+            free_pattern(found)
+        }
+        free_chars(chars)
+        free_pattern(wanted)
+        font
+    }
+}

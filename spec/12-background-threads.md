@@ -1,6 +1,6 @@
 # 12: Background Threads
 
-**Status: decided on 2026-12-27, being built.** Steps 1 to 3 of [§7](#7-steps) and the channels of step 4 are done, on Linux. On Windows, jobs are tasks of the one thread there until step 5.
+**Status: decided on 2026-12-27, being built.** Steps 1 to 3 of [§7](#7-steps) and the channels of step 4 and 5 are done.
 
 ## 1. The problem
 
@@ -139,11 +139,11 @@ That is 0 to 2%. The finished runtime was measured with the compiler and seven b
 
 Each one is useful alone and ends with a test. Both compilers have to change together, because they must write the same C code.
 
-1. **A runtime that is ready** (done; Windows keeps one thread for now). State for each thread, the shared source of pages, the lock for constants and `print`, real `Atomic` and `Mutex`. *Exit:* all tests pass, the benchmarks lose at most 2%, and a C test with 16 threads runs clean under ThreadSanitizer.
+1. **A runtime that is ready** (done). State for each thread, the shared source of pages, the lock for constants and `print`, real `Atomic` and `Mutex`. *Exit:* all tests pass, the benchmarks lose at most 2%, and a C test with 16 threads runs clean under ThreadSanitizer.
 2. **`std.thread`** on Linux (done): `run`, `take`, `join`, `cancel`, `stopped`, the rules of §4, and the window that wakes up. *Exit:* programs that must be refused are, and randomly changed programs with jobs run clean under ThreadSanitizer.
 3. **The file explorer uses it** for folders (done: 0 of 2294 frames missed while a folder with 100,000 files was read 36 times). *Exit:* `--measure` with 100,000 files still misses no frame, also while the folder is read again and again.
 4. **Channels between threads** (done), for progress and for results in parts. *Exit:* the same random test as in step 2, and a window that wakes up for each part.
-5. **Windows.** Until then, jobs are tasks of the one thread there. They can use channels, but share its `static var`s.
+5. **Windows** (done). Threads, locks and signals of Windows itself; one wait covers sockets, jobs and the messages of the window.
 
 ### How a channel crosses
 

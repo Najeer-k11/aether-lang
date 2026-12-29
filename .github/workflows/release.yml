@@ -31,6 +31,7 @@ jobs:
           gcc $FLAGS -o aether/bin/aetherc bootstrap/aetherc.c -lm
           cp -r compiler/std aether/lib/aether
           cp -r LICENSE examples aether/share/doc/aether/
+          mkdir aether/share/aether && cp tools/windows.sh aether/share/aether/
           tar czf aether-linux-x86_64.tar.gz aether
       - name: Test
         run: |

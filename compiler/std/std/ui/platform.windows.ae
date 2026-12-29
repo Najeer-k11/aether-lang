@@ -1,0 +1,31 @@
+// What `std.ui` needs from the system itself, on Windows. `platform.ae` has
+// the same for Linux.
+
+extern "c" {
+    messages(): i32 = "ae_sys_messages"
+    moves_window(): bool = "ae_sys_moves_window"
+}
+
+// Stands for the messages that Windows has for the window. They can be waited
+// for like an open file.
+export events_file(properties: u32): i32? = Some(trust "it is only a number" { messages() })
+
+extern "c" from "SDL3" {
+    set_hint(name: str, value: str): bool = "SDL_SetHint"
+}
+
+// Before the first window. The click that brings a window to the front also
+// does what it would do in there, as in other programs of Windows.
+export prepare() { trust "SDL copies both" { set_hint("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1") } }
+
+// Whether SDL counts pixels, and not units that are larger on a sharp display
+export const InPixels: bool = true
+// Whether the system sees two quick clicks on the title itself
+export const SeesTwoClicks: bool = true
+
+// Whether windows have a title here
+export has_titles(): bool = true
+
+// Whether somebody moves the window now, and Windows keeps its events. It goes
+// on with that for a moment, so the next frame can be drawn after it.
+export is_moving(): bool = trust "only the thread of the window asks" { moves_window() }

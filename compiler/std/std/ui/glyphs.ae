@@ -1,26 +1,19 @@
 // The part of `std.ui` that turns text into glyphs. Apps use `std.ui`.
 //
-// fontconfig finds the fonts, FriBidi orders text that runs in both
+// `fonts.ae` finds the fonts, FriBidi orders text that runs in both
 // directions, HarfBuzz chooses and places the glyphs, and FreeType draws each
 // one once, into a picture that the graphics card takes them from.
 import core.{mem, ptr}
+import std.ui.fonts
+import std.ui.fonts.{FaceRecord, GlyphSlot, Matrix}
 
 extern "c" from "freetype" {
     type Library
-    type BitmapSize { height: i16, width: i16, size: i64, across: i64, down: i64 }
-    type Matrix { xx: i64, xy: i64, yx: i64, yy: i64 }
-    type GlyphSlot {
-        before: [u64; 18], format: u32, unused: u32
-        rows: u32, width: u32, pitch: i32, buffer: *u8, grays: u16, mode: u8, palette_mode: u8, palette: *u8
-        left: i32, top: i32, outline: [u64; 5]
-    }
-    type FaceRecord {
-        number: [i64; 2], flags: i64, names: [u64; 4], size_count: i32, sizes: *BitmapSize, metrics: [u64; 10]
-        glyph: *var GlyphSlot
-    }
 
+    // A `long` of C has 32 bits on Windows. The numbers are always small, so
+    // the functions there find them in the lower half.
     init_library(edit library: *var Library): i32 = "FT_Init_FreeType"
-    new_face(library: *var Library, file: *u8, index: i64, edit face: *var FaceRecord): i32 = "FT_New_Face"
+    new_face(library: *var Library, file: str, index: i64, edit face: *var FaceRecord): i32 = "FT_New_Face"
     set_size(face: *var FaceRecord, width: i64, height: i64, across: u32, down: u32): i32 = "FT_Set_Char_Size"
     select_size(face: *var FaceRecord, index: i32): i32 = "FT_Select_Size"
     char_index(face: *var FaceRecord, char: u64): u32 = "FT_Get_Char_Index"
@@ -66,27 +59,6 @@ extern "c" from "harfbuzz" {
     unicode_data(): *var UnicodeData = "hb_unicode_funcs_get_default"
     script_of(data: *var UnicodeData, char: u32): u32 = "hb_unicode_script"
     category_of(data: *var UnicodeData, char: u32): i32 = "hb_unicode_general_category"
-}
-
-extern "c" from "fontconfig" {
-    type Pattern
-    type Chars
-
-    new_pattern(): *var Pattern = "FcPatternCreate"
-    free_pattern(p: *var Pattern) = "FcPatternDestroy"
-    set_text(p: *var Pattern, name: str, value: str): i32 = "FcPatternAddString"
-    set_number(p: *var Pattern, name: str, value: i32): i32 = "FcPatternAddInteger"
-    set_chars(p: *var Pattern, name: str, value: *var Chars): i32 = "FcPatternAddCharSet"
-    get_text(p: *var Pattern, name: str, n: i32, edit value: *u8): i32 = "FcPatternGetString"
-    get_number(p: *var Pattern, name: str, n: i32, edit value: i32): i32 = "FcPatternGetInteger"
-    get_flag(p: *var Pattern, name: str, n: i32, edit value: i32): i32 = "FcPatternGetBool"
-    get_matrix(p: *var Pattern, name: str, n: i32, edit value: *u8): i32 = "FcPatternGetMatrix"
-    new_chars(): *var Chars = "FcCharSetCreate"
-    add_char(set: *var Chars, char: u32): i32 = "FcCharSetAddChar"
-    free_chars(set: *var Chars) = "FcCharSetDestroy"
-    substitute(config: *u8, p: *var Pattern, kind: i32): i32 = "FcConfigSubstitute"
-    set_defaults(p: *var Pattern) = "FcDefaultSubstitute"
-    match_font(config: *u8, p: *var Pattern, edit result: i32): *var Pattern = "FcFontMatch"
 }
 
 extern "c" from "fribidi" {
@@ -287,9 +259,9 @@ prepare() {
 }
 
 // Opens a font file, or finds it among the open ones.
-open_font(file: *u8, index: i32, slant: bool, thicker: bool): usize? {
-    trust "fontconfig's file name lives until its pattern is freed" {
-        let name: String = "{ptr.text(file)} {index} {slant} {thicker}"
+open_font(file: str, index: i32, slant: bool, thicker: bool): usize? {
+    trust "FreeType copies the name" {
+        let name: String = "{file} {index} {slant} {thicker}"
         if Now.files.get(name) is Some(i) { return Some(i) }
         var face: *var FaceRecord = null
         if new_face(Now.library, file, i64(index), edit face) != 0 { return None }
@@ -317,41 +289,9 @@ open_font(file: *u8, index: i32, slant: bool, thicker: bool): usize? {
 
 // Asks the system for a font. With a character, it has to contain that one.
 search(style: Style, char: u32, family: str): usize? {
-    trust "all patterns are freed at the end" {
-        let wanted = new_pattern()
-        if family == "monospace" and not Now.mono.is_empty() { set_text(wanted, "family", Now.mono) }
-        set_text(wanted, "family", family)
-        set_number(wanted, "weight", if style.weight >= 800 { 205 } else if style.weight >= 700 { 200 }
-            else if style.weight >= 600 { 180 } else if style.weight >= 500 { 100 } else if style.weight >= 400 { 80 } else { 50 })
-        if style.italic { set_number(wanted, "slant", 100) }
-        let chars = new_chars()
-        if char != 0 {
-            add_char(chars, char)
-            set_chars(wanted, "charset", chars)
-        }
-        substitute(null, wanted, 0)
-        set_defaults(wanted)
-        var result = 0
-        let found = match_font(null, wanted, edit result)
-        var font: usize? = None
-        if not found.is_null() {
-            var file: *u8 = null
-            var index = 0
-            get_number(found, "index", 0, edit index)
-            // Whether the style has to be imitated
-            var matrix: *u8 = null
-            var thicker = 0
-            get_flag(found, "embolden", 0, edit thicker)
-            let slant = get_matrix(found, "matrix", 0, edit matrix) == 0
-            if get_text(found, "file", 0, edit file) == 0 {
-                font = open_font(file, index, slant, thicker == 1)
-            }
-            free_pattern(found)
-        }
-        free_chars(chars)
-        free_pattern(wanted)
-        font
-    }
+    let own = trust "used by one task" { if family == "monospace" { copy Now.mono } else { String.new() } }
+    let Some(f) = fonts.find(family, own, style.weight, style.italic, char) else { return None }
+    open_font(f.file, f.index, f.slant, f.thicker)
 }
 
 family_name(f: Family): str = when f {
@@ -706,7 +646,7 @@ export grid_size(style: Style): (f32, f32, f32) {
         get_extents(Now.faces[font].font, edit e)
         let id = char_index(Now.faces[font].face, 77)
         load_glyph(Now.faces[font].face, id, Unhinted)
-        let wide = f32(i64(Now.faces[font].face.glyph.before[16])) / 64.0
+        let wide = f32(i64(Now.faces[font].face.glyph.advance)) / 64.0
         let ascent = f32(e.ascender) / 64.0
         (wide.round().max(1.0), (f32(e.ascender - e.descender + e.gap) / 64.0).ceil().max(1.0), ascent.round())
     }
@@ -909,7 +849,7 @@ draw_glyph(key: SlotKey): Slot? {
         let (face, fixed) = (Now.faces[key.face].face, Now.faces[key.face].fixed)
         if load_glyph(face, key.id, Light | Colored) != 0 { return Some(nothing) }
         let slot = face.glyph
-        nothing.advance = f32(i64(slot.before[16])) / 64.0
+        nothing.advance = f32(i64(slot.advance)) / 64.0
         if slot.format == Outline {
             let outline = ptr.of(edit slot.outline).cast[u64]()
             if Now.faces[key.face].thicker {
@@ -918,7 +858,7 @@ draw_glyph(key: SlotKey): Slot? {
                 move_outline(outline, -more / 2, 0)
             }
             if Now.faces[key.face].slant {
-                var matrix = Matrix(65536, 13107, 0, 65536)
+                var matrix = fonts.leaning()
                 transform(outline, edit matrix)
             }
             move_outline(outline, i64(key.shift) * 16, 0)

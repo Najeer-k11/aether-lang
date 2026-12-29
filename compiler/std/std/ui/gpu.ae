@@ -1,7 +1,7 @@
 // The part of `std.ui` that talks to SDL and the graphics card. Apps use
 // `std.ui` instead.
 import core.{mem, ptr}
-import std.ui.{shaders, glyphs}
+import std.ui.{shaders, glyphs, platform}
 
 // What the graphics card gets for each shape; see shape.vert
 @repr(C)
@@ -106,9 +106,18 @@ extern "c" from "SDL3" {
     export push(edit event: Event): bool = "SDL_PushEvent"
     ticks(): u64 = "SDL_GetTicksNS"
     window_properties(window: *var Window): u32 = "SDL_GetWindowProperties"
-    get_pointer(properties: u32, name: str, otherwise: *var Connection): *var Connection = "SDL_GetPointerProperty"
     set_window_title(window: *var Window, title: str): bool = "SDL_SetWindowTitle"
     window_flags(window: *var Window): u64 = "SDL_GetWindowFlags"
+    display_scale(window: *var Window): f32 = "SDL_GetWindowDisplayScale"
+    set_window_size(window: *var Window, width: i32, height: i32): bool = "SDL_SetWindowSize"
+    set_window_place(window: *var Window, x: i32, y: i32): bool = "SDL_SetWindowPosition"
+    free_bounds(display: u32, edit area: Area): bool = "SDL_GetDisplayUsableBounds"
+    borders(window: *var Window, edit top: i32, edit left: i32, edit bottom: i32, edit right: i32): bool = "SDL_GetWindowBordersSize"
+    ask_for_parts(window: *var Window, finder: *var u8, data: u64): bool = "SDL_SetWindowHitTest"
+    minimize_window(window: *var Window): bool = "SDL_MinimizeWindow"
+    maximize_window(window: *var Window): bool = "SDL_MaximizeWindow"
+    mouse_anywhere(x: *var f32, y: *var f32): u32 = "SDL_GetGlobalMouseState"
+    restore_window(window: *var Window): bool = "SDL_RestoreWindow"
     open_url(url: str): bool = "SDL_OpenURL"
     type Cursor
     type Area { x: i32, y: i32, w: i32, h: i32 }
@@ -177,11 +186,6 @@ extern "c" from "SDL3" {
     destroy_surface(surface: *var Surface) = "SDL_DestroySurface"
 }
 
-extern "c" from "wayland-client" {
-    type Connection
-    connection_file(to: *var Connection): i32 = "wl_display_get_fd"
-}
-
 extern "c" {
     copy_shapes(to: *var u8, from: [Shape], size: usize): *var u8 = "memcpy"
     copy_pixels(to: *var u8, from: [u8], size: usize): *var u8 = "memcpy"
@@ -190,8 +194,16 @@ extern "c" {
 
 const Video: u32 = 0x20
 const Resizable: u64 = 0x20
+const NoBorder: u64 = 0x10
+const Maximized: u64 = 0x80
+
+extern "c" {
+    // A part of a window that moves it (1), or that is like the rest (0)
+    export type WindowPart { export x: f32, export y: f32, export w: f32, export h: f32, export kind: i32 }
+    window_finder(): *var u8 = "ae_sys_window_finder"
+    set_window_parts(parts: [WindowPart], count: i32, width: f32, height: f32, edge: f32) = "ae_sys_window_parts"
+}
 const SharpPixels: u64 = 0x2000
-const SpirV: u32 = 2
 const Rgba8: i32 = 4
 const Rgba8Surface: u32 = 0x16762004
 const Float4: i32 = 12
@@ -289,7 +301,7 @@ export seconds(): f64 {
 make_shader(device: *var Device, code: *u8, size: usize, stage: i32, samplers: u32, uniforms: u32): *var Shader {
     var start: [u8; 5] = [109, 97, 105, 110, 0] // "main"
     trust "SDL copies the code and the name" {
-        var info = ShaderInfo(size, code, ptr.of(edit start).cast[u8](), SpirV, stage, samplers, 0, 0, uniforms, 0)
+        var info = ShaderInfo(size, code, ptr.of(edit start).cast[u8](), shaders.Format, stage, samplers, 0, 0, uniforms, 0)
         create_shader(device, edit info)
     }
 }
@@ -331,7 +343,9 @@ make_pipeline(device: *var Device, format: i32): *var Pipeline {
 find_card(saving: bool): *var Device {
     trust "the properties are only needed for this call" {
         let wanted = create_properties()
-        set_property(wanted, "SDL.gpu.device.create.shaders.spirv", true)
+        set_property(wanted, shaders.Wanted, true)
+        // Also takes older cards on Windows, because few things are bound at once.
+        set_property(wanted, "SDL.gpu.device.create.d3d12.allowtier1resourcebinding", true)
         set_property(wanted, "SDL.gpu.device.create.preferlowpower", saving)
         let device = create_device(wanted)
         destroy_properties(wanted)
@@ -341,16 +355,20 @@ find_card(saving: bool): *var Device {
 
 // Opens a window, or only a connection to the graphics card if there is no
 // title. Returns nothing if that fails; `problem` says why.
-export open(title: str?, width: i32, height: i32): Screen? {
+// With `plain`, the system adds no title to the window.
+export open(title: str?, width: i32, height: i32, plain: bool = false): Screen? {
     trust "each result is checked before it is used" {
+        platform.prepare()
         if not init(Video) { return None }
         var device = find_card(true)
         if device.is_null() { return None }
         var window: *var Window = null
         var format = Rgba8
         if title is Some(title) {
-            window = create_window(title, width, height, Resizable | SharpPixels)
+            window = create_window(title, width, height, Resizable | SharpPixels | (if plain { NoBorder } else { 0 }))
             if window.is_null() { return None }
+            if platform.InPixels { fit(window, width, height) }
+            if plain { ask_for_parts(window, window_finder(), 0) }
             if not claim_window(device, window) {
                 // This card can't draw on the display.
                 destroy_device(device)
@@ -370,7 +388,51 @@ export open(title: str?, width: i32, height: i32): Screen? {
     }
 }
 
+// Gives a window its size in units, but not more than there is room for.
+fit(window: *var Window, width: i32, height: i32) {
+    trust "the window exists" {
+        let by = display_scale(window).max(0.5)
+        var room = Area(0, 0, 0, 0)
+        if not free_bounds(display_of(window), edit room) { return }
+        var (top, left, bottom, right) = (0, 0, 0, 0)
+        borders(window, edit top, edit left, edit bottom, edit right)
+        let w = i32(f32(width) * by).min(room.w - left - right)
+        let h = i32(f32(height) * by).min(room.h - top - bottom)
+        set_window_size(window, w, h)
+        set_window_place(window, room.x + left + (room.w - left - right - w) / 2, room.y + top + (room.h - top - bottom - h) / 2)
+    }
+}
+
 Screen has {
+    // How much larger a unit is than what SDL counts in
+    export zoom(self): f32 {
+        if not platform.InPixels { return 1.0 }
+        let by = trust "the window exists as long as the screen" { display_scale(self.window) }
+        if by >= 0.5 { by } else { 1.0 }
+    }
+
+    // Says which parts of the window move it. They are in units.
+    export parts(self, list: [WindowPart], edge: f32) {
+        let by = self.zoom()
+        var made = Vec[WindowPart].new()
+        for p in list { made.push(WindowPart(p.x * by, p.y * by, p.w * by, p.h * by, p.kind)) }
+        let (w, h) = self.size()
+        trust "they are copied" { set_window_parts(made, i32(made.len), w * by, h * by, edge * by) }
+    }
+
+    export is_maximized(self): bool {
+        trust "the window exists as long as the screen" { window_flags(self.window) & Maximized != 0 }
+    }
+    export minimize(self) { trust "the window exists as long as the screen" { minimize_window(self.window) } }
+    export maximize(self) {
+        trust "the window exists as long as the screen" {
+            if self.is_maximized() { restore_window(self.window) } else { maximize_window(self.window) }
+        }
+    }
+
+    // Whether a button of the mouse is down, also while the desktop has the mouse
+    export is_held(self): bool = trust "null means that nobody asks for the place" { mouse_anywhere(null, null) != 0 }
+
     // The name of the graphics card
     export card(self): String {
         trust "the text is copied at once" {
@@ -383,7 +445,8 @@ Screen has {
     export size(self): (f32, f32) {
         var (width, height) = (0, 0)
         trust "the window exists as long as the screen" { get_window_size(self.window, edit width, edit height) }
-        (f32(width), f32(height))
+        let by = self.zoom()
+        (f32(width) / by, f32(height) / by)
     }
 
     // How many pixels one unit has
@@ -406,10 +469,7 @@ Screen has {
     // The open file through which the system sends the input, if there is one
     // to wait for
     export events_file(self): i32? {
-        trust "the connection exists as long as the window" {
-            let to = get_pointer(window_properties(self.window), "SDL.window.wayland.display", null)
-            if to.is_null() { None } else { Some(connection_file(to)) }
-        }
+        platform.events_file(trust "the window exists as long as the screen" { window_properties(self.window) })
     }
 
     // Whether nobody can see the window: it is minimized, behind others, or on
@@ -426,7 +486,8 @@ Screen has {
         trust "the window exists as long as the screen" { if on { start_typing(self.window) } else { stop_typing(self.window) } }
     }
     export typing_at(self, x: f32, y: f32, high: f32) {
-        var area = Area(i32(x), i32(y), 1, i32(high))
+        let by = self.zoom()
+        var area = Area(i32(x * by), i32(y * by), 1, i32(high * by))
         trust "the window exists as long as the screen" { set_typing_area(self.window, edit area, 0) }
     }
 

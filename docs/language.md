@@ -274,7 +274,6 @@ main() {
 - Without its `Job`, a job is cancelled. It stops where it waits; long calculations can ask `thread.stopped()` now and then.
 - `thread.run(alone: true) { ... }` is for work that mostly waits, such as for a slow disk. The others share as many threads as there are processors, less one.
 - Functions in variables, tasks and `ui.Image` can't go to another thread, and each thread has its own `static var`s. The compiler checks this, so there are no data races without `trust`.
-- On Windows, jobs share the thread of the program for now, and so its `static var`s. The result is the same, but nothing else happens while a job calculates.
 
 A job can also send results while it goes on, through a channel:
 
@@ -312,6 +311,18 @@ searched 3 of 3
 - A channel closes when one of its ends is gone. `send` then fails, so a job notices that nobody listens any more.
 - What is sent belongs to the other side, and the same things can't go through that can't go to another thread.
 
+## Other systems
+
+A module can have another file for each system. In a program for Windows, `files.windows.ae` takes the place of `files.ae`, and `files.linux.ae` does so in one for Linux. Both are the module `files`, so the rest of the program is the same everywhere:
+
+```text
+src/main.ae
+src/files.ae            for every system without a file of its own
+src/files.windows.ae    for Windows
+```
+
+`aetherc build . --target windows` makes the program for Windows, also on Linux, and `aetherc check . --target windows` looks for mistakes in it.
+
 ## What isn't there yet
 
-AETHER is young. Apps with a window run on Linux only, there is no package manager, and some things in the specification are plans: effects aren't checked, and `select` doesn't run. [What is checked today](../spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](../spec/10-roadmap.md) have the details.
+AETHER is young. There is no package manager, and some things in the specification are plans: effects aren't checked, and `select` doesn't run. [What is checked today](../spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](../spec/10-roadmap.md) have the details.

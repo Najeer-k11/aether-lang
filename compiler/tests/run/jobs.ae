@@ -101,7 +101,7 @@ main() {
     print("{outer.join()}")
 }
 //> 23
-//// each thread has its own, on Linux
+//// each thread has its own
 import std.thread
 static var Count: i32 = 0
 next(): i32 { trust "each thread has its own" { Count += 1

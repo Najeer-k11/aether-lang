@@ -124,19 +124,70 @@ pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option
 
 /// Modules of the library that are written in AETHER: path, file, code. They
 /// are compiled together with the programs that import them.
-const WRITTEN: [(&str, &str, &str); 7] = [
+const WRITTEN: [(&str, &str, &str); 9] = [
     ("std.ui", "std/ui.ae", include_str!("../std/std/ui.ae")),
     ("std.ui.editing", "std/ui/editing.ae", include_str!("../std/std/ui/editing.ae")),
-    ("std.ui.gpu", "std/ui/gpu.ae", include_str!("../std/std/ui/gpu.ae")),
+    ("std.ui.fonts", "std/ui/fonts.ae", include_str!("../std/std/ui/fonts.ae")),
     ("std.ui.glyphs", "std/ui/glyphs.ae", include_str!("../std/std/ui/glyphs.ae")),
+    ("std.ui.gpu", "std/ui/gpu.ae", include_str!("../std/std/ui/gpu.ae")),
     ("std.ui.layout", "std/ui/layout.ae", include_str!("../std/std/ui/layout.ae")),
+    ("std.ui.platform", "std/ui/platform.ae", include_str!("../std/std/ui/platform.ae")),
     ("std.ui.shaders", "std/ui/shaders.ae", include_str!("../std/std/ui/shaders.ae")),
     ("std.ui.widths", "std/ui/widths.ae", include_str!("../std/std/ui/widths.ae")),
 ];
 
+/// Those that are others on Windows
+const FOR_WINDOWS: [(&str, &str, &str); 3] = [
+    ("std.ui.fonts", "std/ui/fonts.windows.ae", include_str!("../std/std/ui/fonts.windows.ae")),
+    ("std.ui.platform", "std/ui/platform.windows.ae", include_str!("../std/std/ui/platform.windows.ae")),
+    ("std.ui.shaders", "std/ui/shaders.windows.ae", include_str!("../std/std/ui/shaders.windows.ae")),
+];
+
+/// The system that a program is for. A file `x.windows.ae` takes the place of
+/// `x.ae` in programs for Windows, and `x.linux.ae` does so for Linux.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum System {
+    Linux,
+    Windows,
+}
+
+impl System {
+    /// The one that the compiler runs on
+    pub fn this() -> System {
+        if cfg!(windows) { System::Windows } else { System::Linux }
+    }
+
+    pub fn named(name: &str) -> Option<System> {
+        match name {
+            "linux" => Some(System::Linux),
+            "windows" => Some(System::Windows),
+            _ => None,
+        }
+    }
+
+    pub fn ending(self) -> &'static str {
+        if self == System::Windows { ".windows" } else { ".linux" }
+    }
+
+    /// `files.windows` is `files` and its system, and `files` is for every one.
+    pub fn split_name(name: &str) -> (&str, Option<System>) {
+        for system in [System::Linux, System::Windows] {
+            if let Some(first) = name.strip_suffix(system.ending()).filter(|f| !f.is_empty()) {
+                return (first, Some(system));
+            }
+        }
+        (name, None)
+    }
+}
+
 /// The modules of the library that have to be added to a program: path, file
 /// and code.
 pub fn library_for(sources: &[(String, &str)]) -> Vec<(&'static str, &'static str, &'static str)> {
+    library_on(System::this(), sources)
+}
+
+/// The same for a program that is for a certain system
+pub fn library_on(system: System, sources: &[(String, &str)]) -> Vec<(&'static str, &'static str, &'static str)> {
     let used = |src: &str| {
         let parsed = parse(src);
         // Only a tree without errors has all its parts. With errors, nothing
@@ -152,7 +203,11 @@ pub fn library_for(sources: &[(String, &str)]) -> Vec<(&'static str, &'static st
             })
     };
     let found = with_stack(|| sources.iter().any(|(_, src)| src.contains("ui") && used(src)));
-    if found { WRITTEN.to_vec() } else { Vec::new() }
+    if !found {
+        return Vec::new();
+    }
+    let own = |m: &(&'static str, &'static str, &'static str)| FOR_WINDOWS.into_iter().find(|w| system == System::Windows && w.0 == m.0);
+    WRITTEN.iter().map(|m| own(m).unwrap_or(*m)).collect()
 }
 
 /// Whether a program calls C functions, which only native code can

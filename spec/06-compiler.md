@@ -91,7 +91,7 @@ Limits:
 
 ### Native code today
 
-`aetherc build file.ae [-o program] [--emit-c]` turns the same control-flow graphs into one C file and compiles it with `$CC`, clang or gcc. LLVM IR and the debug backend described below don't exist yet. C came first because it is the shortest way to native programs.
+`aetherc build file.ae [-o program] [--emit-c] [--target linux|windows]` turns the same control-flow graphs into one C file and compiles it with `$CC`, clang or gcc. LLVM IR and the debug backend described below don't exist yet. C came first because it is the shortest way to native programs.
 
 - **Generics** are copied for every type they are used with. A closure is a code pointer and an environment.
 - **Checks** stay: overflow, bounds, division, stack depth. A failed one ends the program with status 101 and names the position. The interpreter also prints the calls that led there; native programs don't.

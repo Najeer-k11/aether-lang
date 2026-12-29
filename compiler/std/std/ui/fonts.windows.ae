@@ -1,0 +1,159 @@
+// Finds the fonts of the system, on Windows. `fonts.ae` has the same for
+// Linux. What FreeType says about a font is here too, because its numbers have
+// other sizes there: a `long` of C has 32 bits on Windows.
+//
+// Windows always has the same fonts for its own texts, so those are asked for
+// by the names of their files. For a character that they don't have, the other
+// ones are opened, first those that are known to have many.
+import core.ptr
+import std.env
+
+extern "c" from "freetype" {
+    type Library
+    export type BitmapSize { height: i16, width: i16, size: i32, across: i32, export down: i32 }
+    export type Matrix { xx: i32, xy: i32, yx: i32, yy: i32 }
+    export type GlyphSlot {
+        before: [u64; 11], export advance: i32, advance_down: i32, export format: u32, unused: u32
+        export rows: u32, export width: u32, export pitch: i32, export buffer: *u8, grays: u16, export mode: u8, palette_mode: u8, palette: *u8
+        export left: i32, export top: i32, export outline: [u64; 5]
+    }
+    export type FaceRecord {
+        number: [i32; 2], export flags: i32, style: i32, glyph_count: i32, family: *u8, style_name: *u8
+        export size_count: i32, export sizes: *BitmapSize, metrics: [u64; 8], export glyph: *var GlyphSlot
+    }
+
+    init_library(edit library: *var Library): i32 = "FT_Init_FreeType"
+    new_face(library: *var Library, file: str, index: i32, edit face: *var FaceRecord): i32 = "FT_New_Face"
+    char_index(face: *var FaceRecord, char: u32): u32 = "FT_Get_Char_Index"
+}
+
+extern "c" {
+    open_folder(name: str): *var u8 = "ae_sys_open_folder"
+    next_entry(folder: *var u8): *u8 = "ae_sys_next_entry"
+    close_folder(folder: *var u8): i32 = "ae_sys_close_folder"
+}
+
+// Makes letters lean, for fonts that have none that do
+export leaning(): Matrix = Matrix(65536, 13107, 0, 65536)
+
+// A font in a file, and whether its letters have to be made to lean or thicker
+export type Found { export file: String, export index: i32, export slant: bool, export thicker: bool }
+
+const Slanted: i32 = 1
+const Bold: i32 = 2
+
+// For each style: usual, slanted, bold, and both
+const Sans: [str; 4] = ["segoeui.ttf", "segoeuii.ttf", "segoeuib.ttf", "segoeuiz.ttf"]
+const Serif: [str; 4] = ["georgia.ttf", "georgiai.ttf", "georgiab.ttf", "georgiaz.ttf"]
+const Mono: [str; 4] = ["consola.ttf", "consolai.ttf", "consolab.ttf", "consolaz.ttf"]
+
+// Those with the characters of other scripts, and signs. A bold one stands
+// before the usual one.
+const Others: [str; 38] = [
+    "segoeuib.ttf", "segoeui.ttf", "seguisym.ttf", "seguiemj.ttf", "NirmalaB.ttf", "Nirmala.ttf", "Nirmala.ttc", "msyhbd.ttc", "msyh.ttc",
+    "YuGothB.ttc", "YuGothM.ttc", "msgothic.ttc", "malgunbd.ttf", "malgun.ttf", "LeelaUIb.ttf", "LeelawUI.ttf", "msjhbd.ttc", "msjh.ttc",
+    "simsun.ttc", "simsunb.ttf", "ebrimabd.ttf", "ebrima.ttf", "gadugib.ttf", "gadugi.ttf", "mmrtextb.ttf", "mmrtext.ttf",
+    "himalaya.ttf", "monbaiti.ttf", "taileb.ttf", "taile.ttf", "ntailub.ttf", "ntailu.ttf", "phagspab.ttf", "phagspa.ttf", "msyi.ttf",
+    "javatext.ttf", "SegoeIcons.ttf", "segmdl2.ttf"
+]
+
+// Fonts that were opened to look into them. They stay open; a file that can't
+// be read has no face.
+type Known { file: String, name: String, face: *var FaceRecord }
+type Fonts { library: *var Library, known: Vec[Known], all: bool }
+static var Now: Fonts = Fonts(null, Vec[Known].new(), false)
+
+folder(): String = "{env.get("SystemRoot") else "C:/Windows"}/Fonts"
+
+// Opens a font, or finds it among the open ones. Returns its number.
+opened(folder: str, name: str): usize? {
+    trust "used by one task; the fonts stay open until the program ends" {
+        for (i, k) in Now.known.enumerate() { if k.name.as_str().eq_ignore_case(name) { return if k.face.is_null() { None } else { Some(i) } } }
+        if Now.library.is_null() { init_library(edit Now.library) }
+        var face: *var FaceRecord = null
+        let file: String = "{folder}/{name}"
+        let good = new_face(Now.library, file, 0, edit face) == 0
+        Now.known.push(Known(move file, String.from(name), if good { face } else { null }))
+        if good { Some(Now.known.len - 1) } else { None }
+    }
+}
+
+has(font: usize, char: u32): bool = char == 0 or trust "the font is open" { char_index(Now.known[font].face, char) != 0 }
+
+// A font that doesn't have the wanted style itself gets it from FreeType.
+found(font: usize, bold: bool, italic: bool): Found {
+    trust "the font is open" {
+        let style = Now.known[font].face.style
+        // Pictures stay as they are.
+        let letters = Now.known[font].name != "seguiemj.ttf"
+        Found(copy Now.known[font].file, 0, letters and italic and style & Slanted == 0, letters and bold and style & Bold == 0)
+    }
+}
+
+open_all() {
+    trust "an entry is copied before the next one is read" {
+        if Now.all { return }
+        Now.all = true
+        for place in [folder(), "{env.get("LOCALAPPDATA") else ""}/Microsoft/Windows/Fonts"] {
+            let open = open_folder(place)
+            if open.is_null() { continue }
+            repeat {
+                let entry = next_entry(open)
+                if entry.is_null() { break }
+                let name = ptr.text(entry)
+                let low = name.to_lowercase()
+                if low.ends_with(".ttf") or low.ends_with(".otf") or low.ends_with(".ttc") { opened(place, name) }
+            }
+            close_folder(open)
+        }
+    }
+}
+
+// A font by the name that it has for people, such as "Cascadia Mono". The one
+// whose style is nearest is taken.
+named(name: str, bold: bool, italic: bool, char: u32): usize? {
+    open_all()
+    trust "all of them are open" {
+        var (best, far) = (None, 100)
+        for (i, k) in Now.known.enumerate() {
+            if k.face.is_null() or k.face.family.is_null() or not has(i, char) { continue }
+            if not ptr.text(k.face.family).as_str().eq_ignore_case(name) { continue }
+            let away = (if (k.face.style & Bold != 0) == bold { 0 } else { 2 }) + (if (k.face.style & Slanted != 0) == italic { 0 } else { 1 })
+            if away < far { best = Some(i); far = away }
+        }
+        best
+    }
+}
+
+// Asks the system for a font. `family` is "sans-serif", "serif", "monospace"
+// or "emoji", and `own` a name that is tried first. With a character, the font
+// has to contain that one.
+export find(family: str, own: str, weight: i32, italic: bool, char: u32): Found? {
+    let bold = weight >= 600
+    if not own.is_empty() and named(own, bold, italic, char) is Some(i) { return Some(found(i, bold, italic)) }
+    let place = folder()
+    var names = Vec[str].new()
+    if family == "emoji" { names.push("seguiemj.ttf") } else {
+        let n = (if bold { 2usize } else { 0 }) + (if italic { 1 } else { 0 })
+        if family == "sans-serif" {
+            // Between and beyond the usual weights
+            if weight >= 600 and weight < 700 { names.push(if italic { "seguisbi.ttf" } else { "seguisb.ttf" }) }
+            if weight >= 800 { names.push(if italic { "seguibli.ttf" } else { "seguibl.ttf" }) }
+            if weight < 400 { names.push(if italic { "seguili.ttf" } else { "segoeuil.ttf" }) }
+        }
+        names.push(if family == "monospace" { Mono[n] } else if family == "serif" { Serif[n] } else { Sans[n] })
+    }
+    for name in names { if opened(place, name) is Some(i) and has(i, char) { return Some(found(i, bold and weight >= 700, italic)) } }
+    for name in Others {
+        let Some(i) = opened(place, name) else { continue }
+        let is_bold = trust "the font is open" { Now.known[i].face.style & Bold != 0 }
+        if has(i, char) and (bold or not is_bold) { return Some(found(i, bold, italic)) }
+    }
+    open_all()
+    let count = trust "used by one task" { Now.known.len }
+    for i in 0..<count {
+        let good = trust "used by one task" { not Now.known[i].face.is_null() }
+        if good and has(i, char) { return Some(found(i, bold, italic)) }
+    }
+    None
+}
