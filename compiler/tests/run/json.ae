@@ -1,0 +1,99 @@
+//// json is read and written
+import std.ser.json
+main() {
+    for t in ["null", " true ", "false", "[]", "{{}}", "[1, 2.50, -3e2]", "{{\"a\": [1, {{\"b\": null}}], \"c\": \"x\"}}", "-0.125"] {
+        print(json.stringify(json.parse(t) catch { e -> { print("{e}"); continue } }))
+    }
+}
+//> null
+//> true
+//> false
+//> []
+//> {}
+//> [1,2.5,-300]
+//> {"a":[1,{"b":null}],"c":"x"}
+//> -0.125
+//// json refuses what isn't json
+import std.ser.json
+main() {
+    for t in ["", "nul", "null x", "[1,]", "[1", "{{\"a\":1,}}", "{{\"a\" 1}}", "{{a:1}}", "01", "-", "1.", "1e", "+1", "\"a", "\"\\x\"", "\"\\u12g4\"", "\"\\ud83d\"", "\"\\udc00\"", "\"\n\""] {
+        let v = json.parse(t) catch { Bad(at) -> { print(at); continue } }
+        print("{t} was read as {json.stringify(v)}")
+    }
+}
+//> 0
+//> 3
+//> 5
+//> 3
+//> 2
+//> 7
+//> 5
+//> 1
+//> 1
+//> 1
+//> 2
+//> 2
+//> 0
+//> 2
+//> 2
+//> 5
+//> 7
+//> 7
+//> 1
+//// json escapes
+import std.ser.json
+main() {
+    let v = json.parse("\"\\u00e9 \\ud83d\\ude00 \\n\\t\\\"\\\\\\/ \\u0001\"") catch { e -> { print("{e}"); return } }
+    print(json.stringify(v))
+    print("{v.text() is Some(t) and t.starts_with("é 😀 \n\t\"\\/ ")}")
+}
+//> "é 😀 \n\t\"\\/ \u0001"
+//> true
+//// json values
+import std.ser.json
+import std.ser.json.{Member, Value}
+main() {
+    var members = Vec[Member].new()
+    members.push(json.field("n", json.number(1.5)))
+    members.push(json.field("n", json.number(2.0)))
+    members.push(json.field("on", json.boolean(true)))
+    members.push(json.field("list", json.array(Vec[Value].from([json.text("a"), json.null_value()]))))
+    let v = json.object(move members)
+    print("{v.count()} {(v.get("n") else json.null_value()).number():?} {v.get("none").is_none()}")
+    print("{(v.get("on") else json.null_value()).boolean():?} {(v.get("list") else json.null_value()).at(0).is_some()} {v.at(0).is_none()}")
+    print(json.pretty(v).trim_end())
+    for t in ["  ", "1", "1 2"] {
+        let read = json.parse_optional(t) catch { e -> { print("{e}"); continue } }
+        print(read.is_some())
+    }
+}
+//> 4 Some(2.0) true
+//> Some(true) true true
+//> {
+//>   "n": 1.5,
+//>   "n": 2,
+//>   "on": true,
+//>   "list": [
+//>     "a",
+//>     null
+//>   ]
+//> }
+//> false
+//> true
+//> invalid JSON at byte 2
+//// json that is nested too deeply
+import std.ser.json
+main() {
+    for depth in [512usize, 513, 1_000_000] {
+        var text = String.new()
+        for _ in 0..<depth { text.push('[') }
+        for _ in 0..<depth { text.push(']') }
+        scope { spawn {
+            let v = json.parse(text) catch { e -> { print("{e}"); return } }
+            print(json.stringify(v) == text)
+        } }
+    }
+}
+//> true
+//> invalid JSON at byte 512
+//> invalid JSON at byte 512

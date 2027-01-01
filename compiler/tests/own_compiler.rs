@@ -344,7 +344,7 @@ fn reads_like_the_other_one() {
     compare(&own, "ast", &changed);
 
     let rejected = parts(&place, &["programs/rejected", "programs/ownership_rejected"]);
-    let right = parts(&place, &["run/language", "run/tasks", "run/jobs", "run/traps", "run/programs", "run/files"]);
+    let right = parts(&place, &["run/language", "run/tasks", "run/jobs", "run/traps", "run/programs", "run/files", "run/json"]);
     let renamed = renamed(&place, &files);
     let whole = say(rust, "names", &renamed).0.lines().filter(|l| l.ends_with(" blocks")).count();
     assert!(whole * 3 > renamed.len(), "only {whole} of {} programs can be read", renamed.len());

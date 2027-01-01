@@ -85,8 +85,11 @@ export load_with(path: str, unsaved: str, move shown: String, system: System): A
         a.program.add_module(module, src, move tree, true)
     }
     for i in a.sources.indices() { a.add(i) }
-    if a.modules.any(m => imports_ui(a.program, m)) {
+    // `std.ui` and all below it come together, and so do those of `std.ser`.
+    for part in library.Parts {
+        if not a.modules.any(m => imports_part(a.program, m, part)) { continue }
         for module in library.Written {
+            if module.split('.').nth(1) != Some(part) { continue }
             let parsed = try read_library(folder, module, system)
             a.sources.push(Source(File(String.from(module), library.file_for(folder, module, system)), move parsed))
             a.add(a.sources.len - 1)
@@ -148,15 +151,16 @@ Analysis has {
     }
 }
 
-// Whether a module needs the part of the library for apps
-imports_ui(p: Program, m: ModId): bool {
+// Whether a module needs a part of the library that is written in AETHER: `ui`
+// for `import std.ui`, `import std.ui.Image` and `import std.{ui.layout}`
+imports_part(p: Program, m: ModId, part: str): bool {
     let a = p.ast(m)
     for i in a.imports {
         let path = a.names[i.path.indices()]
         if path.is_empty() or p.text(path[0].text) != "std" { continue }
-        if path.len > 1 and p.text(path[1].text) == "ui" { return true }
+        if path.len > 1 and p.text(path[1].text) == part { return true }
         if path.len == 1 and i.chosen is Some(l) {
-            for c in a.paths[l.indices()] { if c.count > 0 and p.text(a.names[usize(c.from)].text) == "ui" { return true } }
+            for c in a.paths[l.indices()] { if c.count > 0 and p.text(a.names[usize(c.from)].text) == part { return true } }
         }
     }
     false
