@@ -40,10 +40,16 @@ fn compile(cc: &str, native: &aetherc::native::Compiled, to: &Path) -> Result<()
     if done.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&done.stderr).into_owned()) }
 }
 
-fn native_code(src: &str) -> Result<aetherc::native::Compiled, String> {
+/// A program and what it needs of the library
+fn with_library(src: &str) -> Vec<(String, &str)> {
     let mut sources = vec![("test".to_string(), src)];
     let more = aetherc::library_for(&sources);
     sources.extend(more.iter().map(|(module, _, code)| (module.to_string(), *code)));
+    sources
+}
+
+fn native_code(src: &str) -> Result<aetherc::native::Compiled, String> {
+    let sources = with_library(src);
     let files: Vec<String> = sources.iter().map(|(module, _)| module.clone()).collect();
     let (analysis, code) = aetherc::native(&sources, &files);
     let messages: Vec<&str> = analysis.errors.iter().map(|(_, e)| e.message.as_str()).collect();
@@ -62,7 +68,7 @@ fn compare(cc: &str, src: &str, dir: &Path, steps: Option<u64>) -> Option<String
     fs::create_dir_all(dir).unwrap();
     let file = dir.join("file.txt").display().to_string();
     let options = Options { output: Output::Captured, steps };
-    let (_, outcome) = aetherc::run(&[("test".into(), src)], vec!["test".into(), file.clone()], options);
+    let (_, outcome) = aetherc::run(&with_library(src), vec!["test".into(), file.clone()], options);
     let Some(wanted) = outcome else { return steps.is_none().then(|| "doesn't compile".into()) };
     if steps.is_some() && wanted.trap.as_ref().is_some_and(|t| t.internal || UNFINISHED.iter().any(|m| t.message.contains(m))) {
         return None;
@@ -212,6 +218,11 @@ fn programs_that_stop() {
 #[test]
 fn tasks_and_files() {
     compare_all("tasks", [cases("tasks"), cases("files")].concat());
+}
+
+#[test]
+fn json() {
+    compare_all("json", cases("json"));
 }
 
 #[test]

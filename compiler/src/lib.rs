@@ -124,7 +124,8 @@ pub fn native(sources: &[(String, &str)], files: &[String]) -> (Analysis, Option
 
 /// Modules of the library that are written in AETHER: path, file, code. They
 /// are compiled together with the programs that import them.
-const WRITTEN: [(&str, &str, &str); 9] = [
+const WRITTEN: [(&str, &str, &str); 10] = [
+    ("std.ser.json", "std/ser/json.ae", include_str!("../std/std/ser/json.ae")),
     ("std.ui", "std/ui.ae", include_str!("../std/std/ui.ae")),
     ("std.ui.editing", "std/ui/editing.ae", include_str!("../std/std/ui/editing.ae")),
     ("std.ui.fonts", "std/ui/fonts.ae", include_str!("../std/std/ui/fonts.ae")),
@@ -135,6 +136,10 @@ const WRITTEN: [(&str, &str, &str); 9] = [
     ("std.ui.shaders", "std/ui/shaders.ae", include_str!("../std/std/ui/shaders.ae")),
     ("std.ui.widths", "std/ui/widths.ae", include_str!("../std/std/ui/widths.ae")),
 ];
+
+/// What they belong to: a program that imports something of `std.ui` gets all
+/// of it.
+const PARTS: [&str; 2] = ["ser", "ui"];
 
 /// Those that are others on Windows
 const FOR_WINDOWS: [(&str, &str, &str); 3] = [
@@ -188,7 +193,7 @@ pub fn library_for(sources: &[(String, &str)]) -> Vec<(&'static str, &'static st
 
 /// The same for a program that is for a certain system
 pub fn library_on(system: System, sources: &[(String, &str)]) -> Vec<(&'static str, &'static str, &'static str)> {
-    let used = |src: &str| {
+    let used = |src: &str, part: &str| {
         let parsed = parse(src);
         // Only a tree without errors has all its parts. With errors, nothing
         // else is looked at anyway.
@@ -196,18 +201,17 @@ pub fn library_on(system: System, sources: &[(String, &str)]) -> Vec<(&'static s
             return false;
         }
         let imports = lower::lower(src, &parsed.tree).imports;
-        imports.iter().any(|i| i.path.len() >= 2 && &*i.path[0].text == "std" && &*i.path[1].text == "ui")
+        imports.iter().any(|i| i.path.len() >= 2 && &*i.path[0].text == "std" && &*i.path[1].text == part)
             || imports.iter().any(|i| {
                 let path = i.path.len() == 1 && &*i.path[0].text == "std";
-                path && i.list.iter().flatten().any(|l| l.first().is_some_and(|n| &*n.text == "ui"))
+                path && i.list.iter().flatten().any(|l| l.first().is_some_and(|n| &*n.text == part))
             })
     };
-    let found = with_stack(|| sources.iter().any(|(_, src)| src.contains("ui") && used(src)));
-    if !found {
-        return Vec::new();
-    }
+    let needs = |part: &str| sources.iter().any(|(_, src)| src.contains(part) && used(src, part));
+    let found: Vec<&str> = with_stack(|| PARTS.into_iter().filter(|part| needs(part)).collect());
     let own = |m: &(&'static str, &'static str, &'static str)| FOR_WINDOWS.into_iter().find(|w| system == System::Windows && w.0 == m.0);
-    WRITTEN.iter().map(|m| own(m).unwrap_or(*m)).collect()
+    let wanted = WRITTEN.iter().filter(|m| m.0.split('.').nth(1).is_some_and(|part| found.contains(&part)));
+    wanted.map(|m| own(m).unwrap_or(*m)).collect()
 }
 
 /// Whether a program calls C functions, which only native code can

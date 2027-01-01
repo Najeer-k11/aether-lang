@@ -1,0 +1,434 @@
+// JSON as a tree of values, with a parser and a writer. This is the data
+// part of `std.ser`: typed derive (`json.decode[T]`) comes later, but the
+// tree covers what a server needs now.
+//
+//     let v = try json.parse(text)
+//     when v {
+//         json.Obj(members) -> ...
+//         _ -> ...
+//     }
+//     let text = json.stringify(v)
+//
+// Parsing is strict: one value, JSON number grammar, full string escapes
+// including \uXXXX and surrogate pairs. The writer emits compact JSON that
+// parses back to the same number (the float formatter keeps every digit).
+
+// How many values may be inside each other. Text from a stranger could fill the
+// stack otherwise, and a task has a small one.
+const MaxDepth: usize = 512
+
+// A JSON value. Objects keep their members in source order, including
+// repeated keys.
+export type Value =
+    | Null
+    | Bool(bool)
+    | Num(f64)
+    | Str(String)
+    | Arr(Vec[Value])
+    | Obj(Vec[Member]) can Debug, Copy
+
+// One key and value of an object.
+export type Member { export key: String, export value: Value } can Debug, Copy
+
+// Where parsing stopped. The number is a byte offset in the input.
+export type Error = | Bad(at: usize) can Debug, Eq
+Error can Display {
+    fmt(self, edit w: Formatter) {
+        when self {
+            Bad(at) -> w.write("invalid JSON at byte {at}")
+        }
+    }
+}
+Error can core.prelude.Error
+
+// ---- Reading ----
+
+// Parses one JSON value. Nothing but whitespace may follow it.
+export parse(text: str): Value ! Error {
+    var p = Parser(text, 0, 0)
+    p.spaces()
+    let value = try p.value()
+    p.spaces()
+    if p.at != text.len { fail Bad(p.at) }
+    value
+}
+
+// Parses a whole document that is only one JSON value, but allows an empty
+// input to mean `None`. Useful for a request body that may be absent.
+export parse_optional(text: str): Value? ! Error {
+    var p = Parser(text, 0, 0)
+    p.spaces()
+    if p.at == text.len { return None }
+    let value = try p.value()
+    p.spaces()
+    if p.at != text.len { fail Bad(p.at) }
+    Some(move value)
+}
+
+view type Parser { text: str, at: usize, depth: usize }
+
+Parser has {
+    peek(self): u8 = if self.at < self.text.len { self.text.bytes()[self.at] } else { 0 }
+
+    spaces(edit self) {
+        while self.at < self.text.len {
+            let b = self.peek()
+            if b == b' ' or b == b'\t' or b == b'\n' or b == b'\r' { self.at += 1 } else { break }
+        }
+    }
+
+    expect(edit self, wanted: u8) ! Error {
+        if self.peek() != wanted { fail Bad(self.at) }
+        self.at += 1
+    }
+
+    word(edit self, w: str) ! Error {
+        for wanted in w.bytes() {
+            if self.peek() != wanted { fail Bad(self.at) }
+            self.at += 1
+        }
+    }
+
+    value(edit self): Value ! Error {
+        self.spaces()
+        if self.depth == MaxDepth { fail Bad(self.at) }
+        self.depth += 1
+        let value = try self.any_value()
+        self.depth -= 1
+        value
+    }
+
+    any_value(edit self): Value ! Error {
+        when self.peek() {
+            b'{' -> {
+                self.at += 1
+                var members = Vec[Member].new()
+                self.spaces()
+                if self.peek() == b'}' {
+                    self.at += 1
+                    return Obj(move members)
+                }
+                repeat {
+                    self.spaces()
+                    let key = try self.string()
+                    self.spaces()
+                    try self.expect(b':')
+                    let value = try self.value()
+                    members.push(Member(move key, move value))
+                    self.spaces()
+                    if self.peek() != b',' { break }
+                    self.at += 1
+                }
+                self.spaces()
+                try self.expect(b'}')
+                Obj(move members)
+            }
+            b'[' -> {
+                self.at += 1
+                var items = Vec[Value].new()
+                self.spaces()
+                if self.peek() == b']' {
+                    self.at += 1
+                    return Arr(move items)
+                }
+                repeat {
+                    let value = try self.value()
+                    items.push(move value)
+                    self.spaces()
+                    if self.peek() != b',' { break }
+                    self.at += 1
+                }
+                self.spaces()
+                try self.expect(b']')
+                Arr(move items)
+            }
+            b'"' -> Str(try self.string())
+            b't' -> { try self.word("true"); Bool(true) }
+            b'f' -> { try self.word("false"); Bool(false) }
+            b'n' -> { try self.word("null"); Null }
+            _ -> Num(try self.number())
+        }
+    }
+
+    // A strict JSON number: an optional minus, an integer part without
+    // leading zeros, an optional fraction, and an optional exponent.
+    number(edit self): f64 ! Error {
+        let start = self.at
+        if self.peek() == b'-' { self.at += 1 }
+        if self.peek() == b'0' {
+            self.at += 1
+            if is_digit(self.peek()) { fail Bad(self.at) }
+        } else if is_digit(self.peek()) {
+            while is_digit(self.peek()) { self.at += 1 }
+        } else {
+            fail Bad(self.at)
+        }
+        if self.peek() == b'.' {
+            self.at += 1
+            if not is_digit(self.peek()) { fail Bad(self.at) }
+            while is_digit(self.peek()) { self.at += 1 }
+        }
+        let e = self.peek()
+        if e == b'e' or e == b'E' {
+            self.at += 1
+            let sign = self.peek()
+            if sign == b'+' or sign == b'-' { self.at += 1 }
+            if not is_digit(self.peek()) { fail Bad(self.at) }
+            while is_digit(self.peek()) { self.at += 1 }
+        }
+        core.prelude.parse[f64](self.text[start..<self.at]) catch { _ -> fail Bad(start) }
+    }
+
+    string(edit self): String ! Error {
+        try self.expect(b'"')
+        var to = String.new()
+        var chunk = self.at
+        repeat {
+            if self.at >= self.text.len { fail Bad(self.at) }
+            let b = self.peek()
+            if b == b'"' { break }
+            if b < 0x20 { fail Bad(self.at) }
+            if b != b'\\' {
+                self.at += 1
+                continue
+            }
+            // An escape: keep the plain run before the backslash.
+            to.push_str(self.text[chunk..<self.at])
+            self.at += 1
+            let e = self.peek()
+            when e {
+                b'"' -> { to.push('"'); self.at += 1 }
+                b'\\' -> { to.push('\\'); self.at += 1 }
+                b'/' -> { to.push('/'); self.at += 1 }
+                b'b' -> { to.push(char(8)); self.at += 1 }
+                b'f' -> { to.push(char(12)); self.at += 1 }
+                b'n' -> { to.push('\n'); self.at += 1 }
+                b'r' -> { to.push('\r'); self.at += 1 }
+                b't' -> { to.push('\t'); self.at += 1 }
+                b'u' -> {
+                    self.at += 1
+                    let code = try self.hex4()
+                    // A lone low surrogate is never valid JSON text.
+                    if code >= 0xDC00 and code <= 0xDFFF { fail Bad(self.at) }
+                    var point = code
+                    if code >= 0xD800 and code <= 0xDBFF {
+                        // The high surrogate must be followed by a \uXXXX low.
+                        if self.peek() != b'\\' { fail Bad(self.at) }
+                        self.at += 1
+                        if self.peek() != b'u' { fail Bad(self.at) }
+                        self.at += 1
+                        let low = try self.hex4()
+                        if low < 0xDC00 or low > 0xDFFF { fail Bad(self.at) }
+                        point = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+                    }
+                    to.push(char(point))
+                }
+                _ -> { fail Bad(self.at) }
+            }
+            chunk = self.at
+        }
+        to.push_str(self.text[chunk..<self.at])
+        try self.expect(b'"')
+        to
+    }
+
+    // The four hexadecimal digits after \u, with the cursor after them.
+    hex4(edit self): u32 ! Error {
+        var value: u32 = 0
+        for _ in 0..<4 {
+            let digit = hex_value(self.peek()) else { fail Bad(self.at) }
+            value = value * 16 + digit
+            self.at += 1
+        }
+        value
+    }
+}
+
+is_digit(b: u8): bool = b >= b'0' and b <= b'9'
+
+hex_value(b: u8): u32? {
+    if b >= b'0' and b <= b'9' { return Some(u32(b - b'0')) }
+    if b >= b'a' and b <= b'f' { return Some(u32(b - b'a' + 10)) }
+    if b >= b'A' and b <= b'F' { return Some(u32(b - b'A' + 10)) }
+    None
+}
+
+// ---- Writing ----
+
+// The compact JSON text of a value.
+export stringify(value: Value): String {
+    var to = String.new()
+    write(edit to, value)
+    to
+}
+
+// Writes compact JSON onto a string that is being built.
+export write(edit to: String, value: Value) {
+    when value {
+        Null -> to.push_str("null")
+        Bool(on) -> to.push_str(if on { "true" } else { "false" })
+        Num(n) -> write_number(edit to, n)
+        Str(s) -> write_string(edit to, s)
+        Arr(items) -> {
+            to.push('[')
+            for (i, item) in items.enumerate() {
+                if i > 0 { to.push(',') }
+                write(edit to, item)
+            }
+            to.push(']')
+        }
+        Obj(members) -> {
+            to.push('{')
+            for (i, member) in members.enumerate() {
+                if i > 0 { to.push(',') }
+                write_string(edit to, member.key)
+                to.push(':')
+                write(edit to, member.value)
+            }
+            to.push('}')
+        }
+    }
+}
+
+// Indented JSON, two spaces per level.
+export pretty(value: Value): String {
+    var to = String.new()
+    write_pretty(edit to, value, 0)
+    to.push('\n')
+    to
+}
+
+write_pretty(edit to: String, value: Value, depth: usize) {
+    when value {
+        Arr(items) -> {
+            if items.is_empty() { to.push('['); to.push(']'); return }
+            to.push('[')
+            to.push('\n')
+            for (i, item) in items.enumerate() {
+                indent(edit to, depth + 1)
+                write_pretty(edit to, item, depth + 1)
+                if i + 1 < items.len { to.push(',') }
+                to.push('\n')
+            }
+            indent(edit to, depth)
+            to.push(']')
+        }
+        Obj(members) -> {
+            if members.is_empty() { to.push('{'); to.push('}'); return }
+            to.push('{')
+            to.push('\n')
+            for (i, member) in members.enumerate() {
+                indent(edit to, depth + 1)
+                write_string(edit to, member.key)
+                to.push_str(": ")
+                write_pretty(edit to, member.value, depth + 1)
+                if i + 1 < members.len { to.push(',') }
+                to.push('\n')
+            }
+            indent(edit to, depth)
+            to.push('}')
+        }
+        _ -> write(edit to, value)
+    }
+}
+
+indent(edit to: String, depth: usize) {
+    for _ in 0..<depth * 2 { to.push(' ') }
+}
+
+write_number(edit to: String, n: f64) {
+    // NaN and infinities have no JSON spelling; null keeps the document valid.
+    if n.is_nan() { to.push_str("null"); return }
+    if (n * 0.0).is_nan() { to.push_str("null"); return }
+    to.write_fmt("{n}")
+}
+
+write_string(edit to: String, text: str) {
+    to.push('"')
+    for c in text.chars() {
+        when c {
+            '"' -> to.push_str("\\\"")
+            '\\' -> to.push_str("\\\\")
+            '\n' -> to.push_str("\\n")
+            '\r' -> to.push_str("\\r")
+            '\t' -> to.push_str("\\t")
+            _ -> {
+                let code = u32(c)
+                if code < 0x20 {
+                    to.push_str("\\u00")
+                    to.push(hex_digit(code / 16))
+                    to.push(hex_digit(code % 16))
+                } else {
+                    to.push(c)
+                }
+            }
+        }
+    }
+    to.push('"')
+}
+
+hex_digit(value: u32): char {
+    if value < 10 { char(48 + value) } else { char(87 + value) }
+}
+
+// ---- Working with a tree ----
+
+Value has {
+    // The field of an object, or nothing. Repeated keys give the last value.
+    export get(self, key: str): Value? {
+        when self {
+            Obj(members) -> {
+                var found: Value? = None
+                for member in members {
+                    if member.key.as_str() == key { found = Some(copy member.value) }
+                }
+                found
+            }
+            _ -> None
+        }
+    }
+
+    // The element of an array, or nothing.
+    export at(self, index: usize): Value? {
+        when self {
+            Arr(items) -> if index < items.len { Some(copy items[index]) } else { None }
+            _ -> None
+        }
+    }
+
+    export text(self): String? {
+        when self { Str(s) -> Some(copy s), _ -> None }
+    }
+
+    export number(self): f64? {
+        when self { Num(n) -> Some(n), _ -> None }
+    }
+
+    export boolean(self): bool? {
+        when self { Bool(on) -> Some(on), _ -> None }
+    }
+
+    // The length of an array or object, and 0 for every other value.
+    export count(self): usize {
+        when self {
+            Arr(items) -> items.len
+            Obj(members) -> members.len
+            _ -> 0
+        }
+    }
+}
+
+// Builds an object from its members.
+export object(move members: Vec[Member]): Value = Obj(move members)
+
+// Builds an array from its items.
+export array(move items: Vec[Value]): Value = Arr(move items)
+
+// One object member. Takes the value over.
+export field(key: str, move value: Value): Member = Member(String.from(key), move value)
+
+// Scalar values, for building a document without importing the variants.
+export null_value(): Value = Null
+export boolean(value: bool): Value = Bool(value)
+export number(value: f64): Value = Num(value)
+export text(value: str): Value = Str(String.from(value))

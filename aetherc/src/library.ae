@@ -51,10 +51,14 @@ export const Interfaces: [str; 20] = [
 
 // The parts that are written in AETHER. They are compiled together with the
 // programs that import them.
-export const Written: [str; 9] = [
+export const Written: [str; 10] = [
+    "std.ser.json",
     "std.ui", "std.ui.editing", "std.ui.fonts", "std.ui.glyphs", "std.ui.gpu", "std.ui.layout", "std.ui.platform", "std.ui.shaders",
     "std.ui.widths"
 ]
+
+// What they belong to: a program that imports something of `std.ui` gets all of it.
+export const Parts: [str; 2] = ["ser", "ui"]
 
 // Where a part of the library is, for a system: `std.ui.gpu` is in
 // `std/ui/gpu.ae`, unless there is one for this system alone.

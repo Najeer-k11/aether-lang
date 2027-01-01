@@ -31,7 +31,10 @@ fn run(name: &str, src: &str) -> Option<String> {
         }
     }
     let options = Options { output: Output::Captured, steps: None };
-    let (analysis, outcome) = aetherc::run(&[(name.to_string(), src)], vec![name.to_string(), scratch()], options);
+    let mut sources = vec![(name.to_string(), src)];
+    let more = aetherc::library_for(&sources);
+    sources.extend(more.iter().map(|(module, _, code)| (module.to_string(), *code)));
+    let (analysis, outcome) = aetherc::run(&sources, vec![name.to_string(), scratch()], options);
     let Some(outcome) = outcome else {
         let at = |start: u32| src[..start as usize].matches('\n').count() + 1;
         let errors: Vec<String> =
@@ -105,6 +108,11 @@ fn programs() {
 #[test]
 fn files() {
     run_all("files.ae");
+}
+
+#[test]
+fn json() {
+    run_all("json.ae");
 }
 
 #[test]

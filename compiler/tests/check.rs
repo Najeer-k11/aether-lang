@@ -53,6 +53,20 @@ fn valid_programs_are_accepted() {
     accept("ownership2", &read("tests/programs/ownership2.ae"));
 }
 
+/// All ways to import something of a library module that is written in AETHER
+#[test]
+fn library_imports() {
+    for import in ["std.ui.Image", "std.{ui.Image}", "std.ui.{Image}"] {
+        accept(import, &format!("import {import}\nwide(i: Image): i32 = i32(i.width)\nmain() {{}}\n"));
+    }
+    for import in ["std.ser.json.Value", "std.ser.{json.Value}", "std.{ser.json.Value}", "std.ser.json.{Value}"] {
+        accept(import, &format!("import {import}\nlong(v: Value): usize = v.count()\nmain() {{}}\n"));
+    }
+    for import in ["std.ser.json", "std.ser.{json}", "std.{ser.json}"] {
+        accept(import, &format!("import {import}\nlong(v: json.Value): usize = v.count()\nmain() {{}}\n"));
+    }
+}
+
 #[test]
 fn invalid_programs_are_rejected() {
     reject_all("tests/programs/rejected.ae");

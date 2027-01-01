@@ -1,0 +1,261 @@
+// A small HTTP/1.1 toolkit on `std.net`: request reading, responses, a
+// client, path/query helpers and JSON answers. It is the seed of the blessed
+// `aether-ext/http` package; chunked bodies, multipart and TLS are not here yet
+// (TLS terminates at a reverse proxy for now).
+import std.{net}
+import std.ser.json
+
+const MaxHead: usize = 64 * 1024
+const MaxBody: usize = 8 * 1024 * 1024
+const HeadEnd: str = "\r\n\r\n"
+
+// ---- Messages ----
+
+export type Header { export name: String, export value: String } can Copy
+
+export type Request {
+    export method: String
+    export target: String
+    export path: String
+    export query: String
+    export headers: Vec[Header]
+    export body: String
+} can Copy
+
+export type Response {
+    export status: u32
+    export reason: String
+    export content_type: String
+    export headers: Vec[Header]
+    export body: String
+} can Copy
+
+// What one read from a connection gave: a whole request, a clean close, or
+// bytes that are not HTTP.
+export type Read = | Got(Request) | Closed | Bad can Copy
+
+export header(req: Request, name: str): String? {
+    var found: String? = None
+    for h in req.headers {
+        if h.name.as_str().eq_ignore_case(name) { found = Some(copy h.value) }
+    }
+    found
+}
+
+// The size of the body, 0 if the head doesn't say. `None` if it isn't a number,
+// or if there are two different ones: then nobody knows where the body ends.
+content_length(head: str): usize? {
+    var length: usize? = None
+    for line in head.split("\r\n") {
+        if line.split_once(':') is Some((name, value)) and name.trim().eq_ignore_case("content-length") {
+            let digits = value.trim()
+            if not digits.bytes().all(b => b >= b'0' and b <= b'9') { return None }
+            let size = parse[usize](digits) catch { _ -> return None }
+            if length is Some(other) and other != size { return None }
+            length = Some(size)
+        }
+    }
+    Some(length else 0)
+}
+
+split_target(target: str): (String, String) {
+    if target.split_once('?') is Some((path, query)) { (String.from(path), String.from(query)) } else { (String.from(target), String.new()) }
+}
+
+parse_head(head: String, move body: String): Request {
+    var lines = head.split("\r\n")
+    let first = lines.next() else ""
+    var words = first.split(' ')
+    let method = String.from(words.next() else "")
+    let target = String.from(words.next() else "/")
+    let (path, query) = split_target(target.as_str())
+    var headers = Vec[Header].new()
+    for line in lines {
+        if line.split_once(':') is Some((name, value)) {
+            headers.push(Header(String.from(name.trim()), String.from(value.trim())))
+        }
+    }
+    Request(move method, move target, move path, move query, move headers, move body)
+}
+
+// Reads one whole request (head plus its Content-Length body). The connection
+// is one request per connection here; the server answers with Connection: close.
+export read_request(edit stream: net.TcpStream): Read ! net.Error {
+    var buf = Vec[u8].new()
+    var chunk = [0u8; 4096]
+    repeat {
+        if buf.find(HeadEnd.bytes()) is Some(end) {
+            let head = String.from_utf8_lossy(buf[0..<end])
+            let length = content_length(head.as_str()) else { return Bad }
+            if length > MaxBody { return Bad }
+            let total = end + HeadEnd.len + length
+            if buf.len >= total {
+                let body = String.from_utf8_lossy(buf[end + HeadEnd.len..<total])
+                return Got(parse_head(head, move body))
+            }
+        } else if buf.len > MaxHead {
+            return Bad
+        }
+        let n = try stream.read(edit chunk)
+        if n == 0 {
+            if buf.is_empty() { return Closed }
+            return Bad
+        }
+        buf.extend_from(chunk[0..<n])
+    }
+}
+
+// ---- Responses ----
+
+export respond(edit stream: net.TcpStream, res: Response) ! net.Error {
+    var head = String.new()
+    head.write_fmt("HTTP/1.1 {res.status} {res.reason}\r\n")
+    head.write_fmt("Content-Type: {res.content_type}; charset=utf-8\r\n")
+    head.write_fmt("Content-Length: {res.body.len}\r\n")
+    head.push_str("Connection: close\r\n")
+    for h in res.headers { head.write_fmt("{h.name}: {h.value}\r\n") }
+    head.push_str("\r\n")
+    try stream.write_vectored([head.bytes(), res.body.bytes()])
+}
+
+export text_response(status: u32, reason: str, move body: String): Response {
+    Response(status, String.from(reason), String.from("text/plain"), Vec[Header].new(), move body)
+}
+
+export json_response(status: u32, reason: str, move value: json.Value): Response {
+    Response(status, String.from(reason), String.from("application/json"), Vec[Header].new(), json.stringify(value))
+}
+
+export ok_json(move value: json.Value): Response = json_response(200, "OK", move value)
+
+export created_json(move value: json.Value): Response = json_response(201, "Created", move value)
+
+export error_json(status: u32, reason: str, message: str): Response {
+    var member = Vec[json.Member].new()
+    member.push(json.field("error", json.text(message)))
+    json_response(status, reason, json.object(move member))
+}
+
+// ---- Client ----
+
+// Sends one request and reads the whole answer (the server closes after it).
+export request(method: str, addr: net.SocketAddr, target: str, move body: String?, content_type: str): Response ! net.Error {
+    var stream = try net.TcpStream.connect(addr)
+    var head = String.new()
+    head.write_fmt("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n")
+    if body is Some(data) {
+        head.write_fmt("Content-Type: {content_type}\r\nContent-Length: {data.len}\r\n\r\n")
+        try stream.write_vectored([head.bytes(), data.bytes()])
+    } else {
+        head.push_str("\r\n")
+        try stream.write_all(head.bytes())
+    }
+    var all = Vec[u8].new()
+    var chunk = [0u8; 4096]
+    repeat {
+        let n = try stream.read(edit chunk)
+        if n == 0 { break }
+        all.extend_from(chunk[0..<n])
+    }
+    parse_response(all)
+}
+
+parse_response(data: [u8]): Response {
+    var split = data.len
+    var has_head = false
+    if data.find(HeadEnd.bytes()) is Some(end) { split = end; has_head = true }
+    let head = String.from_utf8_lossy(data[0..<split])
+    let body_start = if has_head { split + HeadEnd.len } else { data.len }
+    let body = String.from_utf8_lossy(data[body_start..<data.len])
+    var lines = head.split("\r\n")
+    let first = lines.next() else ""
+    var words = first.split(' ')
+    let _version = words.next()
+    let status = parse[u32](words.next() else "0") else 0
+    var headers = Vec[Header].new()
+    for line in lines {
+        if line.split_once(':') is Some((name, value)) {
+            headers.push(Header(String.from(name.trim()), String.from(value.trim())))
+        }
+    }
+    Response(status, String.new(), String.new(), move headers, move body)
+}
+
+// ---- Paths, query and encoding ----
+
+segments(text: str): Vec[String] {
+    var made = Vec[String].new()
+    for part in text.split('/') {
+        if not part.is_empty() { made.push(String.from(part)) }
+    }
+    made
+}
+
+export type Param { export key: String, export value: String } can Copy
+
+// Matches `/notes/{id}` against `/notes/42`; braces name the parameter.
+// The query string of `path` is ignored. Returns None when the shape differs.
+export match_path(pattern: str, path: str): Vec[Param]? {
+    let only_path = if path.split_once('?') is Some((p, _)) { p } else { path }
+    let wanted = segments(pattern)
+    let actual = segments(only_path)
+    if wanted.len != actual.len { return None }
+    var params = Vec[Param].new()
+    for i in 0..<wanted.len {
+        let pat = wanted[i].as_str()
+        let got = actual[i].as_str()
+        if pat.starts_with('{') and pat.ends_with('}') and pat.len > 2 {
+            params.push(Param(String.from(pat[1..<pat.len - 1]), String.from(got)))
+        } else if pat != got {
+            return None
+        }
+    }
+    Some(move params)
+}
+
+export param(params: [Param], key: str): String? {
+    var found: String? = None
+    for p in params { if p.key.as_str() == key { found = Some(copy p.value) } }
+    found
+}
+
+hex_value(b: u8): u32? {
+    if b >= b'0' and b <= b'9' { return Some(u32(b - b'0')) }
+    if b >= b'a' and b <= b'f' { return Some(u32(b - b'a' + 10)) }
+    if b >= b'A' and b <= b'F' { return Some(u32(b - b'A' + 10)) }
+    None
+}
+
+// Decodes %XX and turns '+' into a space, as query strings use.
+export query_value(target: str, key: str): String? {
+    let query = if target.split_once('?') is Some((_, q)) { q } else { "" }
+    var found: String? = None
+    for pair in query.split('&') {
+        if pair.split_once('=') is Some((name, value)) and name == key {
+            found = Some(percent_decode(value))
+        }
+    }
+    found
+}
+
+export percent_decode(text: str): String {
+    var raw = Vec[u8].new()
+    var bytes = text.bytes()
+    var i = 0usize
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == b'+' { raw.push(b' '); i += 1; continue }
+        if b == b'%' and i + 2 < bytes.len {
+            let hi = hex_value(bytes[i + 1])
+            let lo = hex_value(bytes[i + 2])
+            if hi is Some(h) and lo is Some(l) {
+                raw.push(u8(h * 16 + l))
+                i += 3
+                continue
+            }
+        }
+        raw.push(b)
+        i += 1
+    }
+    String.from_utf8_lossy(raw.as_slice())
+}
