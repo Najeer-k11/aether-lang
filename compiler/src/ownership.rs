@@ -371,6 +371,10 @@ struct Checker<'a, 'c> {
     drops: Vec<bool>,
     can_view: Vec<bool>,
     can_allocate: Vec<bool>,
+    /// Whether nothing in it can be a view
+    owns: Vec<bool>,
+    /// Parameters and captured variables that only look at data without memory of its own
+    looks: Vec<u32>,
     /// Loans by the local they borrow from
     loans: HashMap<Local, Vec<LoanId>>,
     /// Locals of parameters and captured variables
@@ -385,11 +389,19 @@ struct Checker<'a, 'c> {
 pub fn analyze(cx: &mut Cx<'_>, body: &Body) -> Summary {
     let n = body.locals.len();
     let (mut drops, mut can_view, mut can_allocate) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut owns, mut looks) = (Vec::new(), Vec::new());
     for l in &body.locals {
         let special = l.view.is_some() || l.kind == LocalKind::Tasks;
         drops.push(!special && cx.drops(l.ty));
         can_view.push(special || cx.can_view(l.ty));
         can_allocate.push(special || cx.can_allocate(l.ty));
+        // A function in it could still look at what it captured.
+        owns.push(!special && !cx.can_view(l.ty) && !cx.mentions_view(l.ty) && !cx.can_store_function(l.ty, &mut Vec::new()));
+        if let LocalKind::Borrowed(i) | LocalKind::Moved(i) = l.kind
+            && cx.only_looks(l.ty)
+        {
+            looks.push(i);
+        }
     }
     let mut loans: HashMap<Local, Vec<LoanId>> = HashMap::new();
     for (i, l) in body.loans.iter().enumerate() {
@@ -409,6 +421,8 @@ pub fn analyze(cx: &mut Cx<'_>, body: &Body) -> Summary {
         drops,
         can_view,
         can_allocate,
+        owns,
+        looks,
         loans,
         borrowed,
         summary: Summary { view, params: body.params, ..Summary::default() },
@@ -578,6 +592,8 @@ impl Checker<'_, '_> {
         from.into_iter()
             .filter(|o| match o {
                 o if self.is_region(*o) => allocate,
+                // A copy of text, for example, has nothing to do with it any more.
+                Origin::Content(i) if self.owns[l as usize] && self.looks.contains(i) => false,
                 // A parameter's contents can be both.
                 Origin::Content(_) => view || allocate,
                 _ => view,

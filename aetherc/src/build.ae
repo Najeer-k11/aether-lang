@@ -834,6 +834,14 @@ Builder has {
         self.remember(t, CanAllocate, yes)
     }
 
+    // Whether it only looks at data that owns no memory, such as text. Then a
+    // value that can't hold views keeps nothing of it.
+    export only_looks(edit self, t: Ty): bool = when self.p.kind(t) {
+        Str -> true
+        Slice(e) -> not self.can_allocate(e)
+        _ -> false
+    }
+
     // Whether a function can be stored somewhere in the value, or in what it
     // leads to
     export can_store_function(edit self, t: Ty, edit seen: Vec[Ty]): bool {
