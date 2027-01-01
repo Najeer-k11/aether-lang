@@ -1,0 +1,283 @@
+// A JSON notes API over HTTP, and a self-test that starts the server and uses
+// its own client.
+//
+//     web_api serve [address] [file]
+//     web_api selftest
+import std.{env, fs, io, net, time}
+import std.sync.Mutex
+import web_api.{http, store}
+import web_api.http.Read
+import web_api.store.{Db, Note}
+import std.ser.json
+
+const AddrText: str = "127.0.0.1:47847"
+const DbFile: str = "web-api-demo.jsonl"
+const Connections: usize = 15
+
+// ---- Routes ----
+
+not_saved(e: io.Error): http.Response {
+    eprint("can't save the notes: {e}")
+    http.error_json(500, "Internal Server Error", "the change could not be saved")
+}
+
+route(req: http.Request, edit db: Db): http.Response {
+    let method = req.method.as_str()
+    let path = req.path.as_str()
+
+    if method == "GET" and path == "/health" {
+        var member = Vec[json.Member].new()
+        member.push(json.field("status", json.text("ok")))
+        return http.ok_json(json.object(move member))
+    }
+
+    if method == "GET" and path == "/notes" {
+        return http.ok_json(db.list_json())
+    }
+
+    if method == "POST" and path == "/notes" {
+        let value = json.parse(req.body.as_str()) catch {
+            _ -> { return http.error_json(400, "Bad Request", "the body must be JSON") }
+        }
+        let text_value = value.get("text") else {
+            return http.error_json(400, "Bad Request", "missing a text field")
+        }
+        let text = text_value.text() else {
+            return http.error_json(400, "Bad Request", "text must be a string")
+        }
+        if text.trim().is_empty() {
+            return http.error_json(400, "Bad Request", "text must not be empty")
+        }
+        let note = db.add(text) catch { e -> return not_saved(e) }
+        return http.created_json(store.note_json(note))
+    }
+
+    if method == "GET" and http.match_path("/notes/{{id}}", path) is Some(params) {
+        let id_text = http.param(params, "id") else {
+            return http.error_json(400, "Bad Request", "bad id")
+        }
+        let id = parse[u32](id_text.as_str()) else 0
+        if id == 0 { return http.error_json(400, "Bad Request", "bad id") }
+        let note = db.get(id) else {
+            return http.error_json(404, "Not Found", "no note with that id")
+        }
+        return http.ok_json(store.note_json(note))
+    }
+
+    if method == "DELETE" and http.match_path("/notes/{{id}}", path) is Some(params) {
+        let id_text = http.param(params, "id") else {
+            return http.error_json(400, "Bad Request", "bad id")
+        }
+        let id = parse[u32](id_text.as_str()) else 0
+        if id == 0 { return http.error_json(400, "Bad Request", "bad id") }
+        let removed = db.remove(id) catch { e -> return not_saved(e) }
+        var member = Vec[json.Member].new()
+        member.push(json.field("deleted", json.boolean(removed)))
+        if removed { return http.ok_json(json.object(move member)) }
+        return http.error_json(404, "Not Found", "no note with that id")
+    }
+
+    http.error_json(404, "Not Found", "no such route")
+}
+
+answer(edit stream: net.TcpStream, db: Mutex[Db]) ! net.Error {
+    let read = try http.read_request(edit stream)
+    when read {
+        Got(req) -> {
+            let response = db.with(edit d => route(req, edit d))
+            try http.respond(edit stream, response)
+        }
+        Bad -> {
+            let response = http.error_json(400, "Bad Request", "malformed HTTP request")
+            try http.respond(edit stream, response)
+        }
+        Closed -> {}
+    }
+}
+
+// Each connection is a task of its own, so a slow client keeps nobody waiting.
+serve(edit listener: net.TcpListener, db: Mutex[Db], most: usize?) {
+    var served = 0usize
+    scope {
+        while most.is_none() or served < (most else 0) {
+            let accepted = listener.accept() catch {
+                e -> { eprint("accept failed: {e}"); time.sleep(10.ms); continue }
+            }
+            served += 1
+            spawn {
+                var stream = move accepted
+                time.with_timeout(5.s) { answer(edit stream, db) } catch {
+                    e -> print("connection ended: {e}")
+                }
+            }
+        }
+    }
+}
+
+// ---- Self-test ----
+
+check(label: str, ok: bool): bool {
+    print("{if ok { "ok  " } else { "BAD " }} {label}")
+    ok
+}
+
+as_json(res: http.Response): json.Value? {
+    let value = json.parse(res.body.as_str()) catch { _ -> return None }
+    Some(move value)
+}
+
+send(addr: net.SocketAddr, method: str, target: str, move body: String?): http.Response {
+    http.request(method, addr, target, move body, "application/json") catch {
+        _ -> http.Response(0, String.new(), String.new(), Vec[http.Header].new(), String.new())
+    }
+}
+
+post_note(addr: net.SocketAddr, text: str): http.Response {
+    var member = Vec[json.Member].new()
+    member.push(json.field("text", json.text(text)))
+    let body = json.stringify(json.object(move member))
+    send(addr, "POST", "/notes", Some(move body))
+}
+
+// The first bytes of the answer to something that `http.request` wouldn't send
+send_raw(addr: net.SocketAddr, text: str): String ! net.Error {
+    var stream = try net.TcpStream.connect(addr)
+    try stream.write_all(text.bytes())
+    var buf = [0u8; 256]
+    let n = try stream.read(edit buf)
+    String.from_utf8_lossy(buf[0..<n])
+}
+
+// What happens with a file that has strange lines, or can't be written
+check_store(): usize ! io.Error {
+    var bad = 0usize
+    let strange = "{{\"id\":-5,\"text\":\"x\"}}\n{{\"id\":1.5,\"text\":\"x\"}}\n{{\"id\":1e99,\"text\":\"x\"}}\nnot JSON\n"
+    let whole: String = "{strange}{{\"id\":7,\"text\":\"kept\"}}\n"
+    try fs.write(DbFile, whole.bytes())
+    var db = try Db.open(DbFile)
+    if not check("lines that aren't notes are passed over", db.notes.len == 1) { bad += 1 }
+    let note = try db.add("new")
+    if not check("ids go on after the largest", note.id == 8) { bad += 1 }
+    if not check("saving keeps lines that aren't notes", (try fs.read_text(DbFile)).starts_with(strange)) { bad += 1 }
+
+    // This folder isn't there, so nothing can be saved.
+    let nowhere = Mutex.new(try Db.open("no-such-folder/notes.jsonl"))
+    let post = http.Request(String.from("POST"), String.from("/notes"), String.from("/notes"), String.new(), Vec[http.Header].new(),
+        String.from("{{\"text\":\"lost\"}}"))
+    let status = nowhere.with(edit d => route(post, edit d).status)
+    if not check("a note that can't be saved is 500", status == 500) { bad += 1 }
+    if not check("and isn't kept", nowhere.with(d => d.notes.is_empty())) { bad += 1 }
+
+    db.path = String.from("no-such-folder/notes.jsonl")
+    let refused = db.remove(7) catch { _ -> true }
+    if not check("a note stays if its removal can't be saved", refused and db.get(7).is_some()) { bad += 1 }
+    bad
+}
+
+selftest() {
+    let addr = net.SocketAddr.parse(AddrText) else { print("BAD ADDRESS"); return }
+    fs.remove(DbFile) catch { _ -> {} }
+    var bad = check_store() catch { e -> { print("STORE FAILED: {e}"); return } }
+    fs.remove(DbFile) catch { _ -> {} }
+    let db = Mutex.new(store.Db.open(DbFile) catch { _ -> { print("DB OPEN FAILED"); return } })
+    var listener = net.TcpListener.bind(addr) catch { _ -> { print("BIND FAILED"); return } }
+
+    scope {
+        spawn { serve(edit listener, db, Some(Connections)) }
+
+        // It connects first and says nothing, until the next answer is there.
+        let idle = net.TcpStream.connect(addr) catch { e -> { print("NO CONNECTION: {e}"); return } }
+        let start = time.Instant.now()
+        let health = send(addr, "GET", "/health", None)
+        if not check("a silent client keeps nobody waiting", health.status == 200 and start.elapsed() < 2.s) { bad += 1 }
+        drop(move idle)
+        if not check("health answers 200", health.status == 200 and health.body.contains("ok")) { bad += 1 }
+
+        let created = post_note(addr, "Ada Lovelace")
+        var first_id = 0u32
+        if as_json(created) is Some(v) {
+            if v.get("id") is Some(idv) { if idv.number() is Some(n) { first_id = u32(n) } }
+        }
+        if not check("create returns 201", created.status == 201) { bad += 1 }
+        if not check("create assigns id 1", first_id == 1) { bad += 1 }
+
+        let second = post_note(addr, "Grace Hopper")
+        if not check("second note returns 201", second.status == 201) { bad += 1 }
+
+        let empty = post_note(addr, "   ")
+        if not check("empty text is 400", empty.status == 400) { bad += 1 }
+
+        var broken = Vec[json.Member].new()
+        broken.push(json.field("nope", json.number(1.0)))
+        let bad_body = json.stringify(json.object(move broken))
+        let bad_json = send(addr, "POST", "/notes", Some(move bad_body))
+        if not check("missing text is 400", bad_json.status == 400) { bad += 1 }
+
+        for length in ["abc", "5\r\nContent-Length: 6"] {
+            let answer = send_raw(addr, "GET /health HTTP/1.1\r\nContent-Length: {length}\r\n\r\n") catch { _ -> String.new() }
+            if not check("a wrong Content-Length is 400", answer.starts_with("HTTP/1.1 400")) { bad += 1 }
+        }
+
+        let list = send(addr, "GET", "/notes", None)
+        var count = 0usize
+        if as_json(list) is Some(v) { count = v.count() }
+        if not check("list has two notes", list.status == 200 and count == 2) { bad += 1 }
+
+        let one = send(addr, "GET", "/notes/1", None)
+        if not check("get one is 200", one.status == 200 and one.body.contains("Ada")) { bad += 1 }
+
+        let missing = send(addr, "GET", "/notes/999", None)
+        if not check("missing note is 404", missing.status == 404) { bad += 1 }
+
+        let no_route = send(addr, "GET", "/nope", None)
+        if not check("unknown route is 404", no_route.status == 404) { bad += 1 }
+
+        let deleted = send(addr, "DELETE", "/notes/1", None)
+        if not check("delete is 200", deleted.status == 200) { bad += 1 }
+
+        let after = send(addr, "GET", "/notes", None)
+        var left = 99usize
+        if as_json(after) is Some(v) { left = v.count() }
+        if not check("one note remains", after.status == 200 and left == 1) { bad += 1 }
+
+        let gone = send(addr, "GET", "/notes/1", None)
+        if not check("deleted note is 404", gone.status == 404) { bad += 1 }
+
+        let params = http.match_path("/notes/{{id}}", "/notes/42")
+        var matched = false
+        var id_text = String.new()
+        if params is Some(p) {
+            matched = p.len == 1
+            if http.param(p, "id") is Some(id) { id_text = copy id }
+        }
+        if not check("router matches a parameter", matched and id_text.as_str() == "42") { bad += 1 }
+        if not check("router rejects a different shape", http.match_path("/notes/{{id}}", "/notes/42/edit").is_none()) { bad += 1 }
+
+        let q = http.query_value("/search?q=hello+world&page=2", "q")
+        if not check("query decodes plus", q is Some(text) and text == "hello world") { bad += 1 }
+        if not check("percent decoding", http.percent_decode("a%20b%2Fc") == "a b/c") { bad += 1 }
+    }
+
+    fs.remove(DbFile) catch { _ -> {} }
+    if bad == 0 { print("all web api checks passed") } else { print("{bad} web api checks failed") }
+}
+
+main() ! (io.Error | net.Error) {
+    let words: Vec[str] = env.args().skip(1).collect()
+    let command = words.get(0) else "serve"
+    if command == "selftest" { selftest(); return }
+
+    let address = words.get(1) else AddrText
+    let file = words.get(2) else DbFile
+    let addr = net.SocketAddr.parse(address) catch {
+        _ -> { eprint("bad address: {address}"); return }
+    }
+    let db = Mutex.new(store.Db.open(file) catch {
+        e -> { eprint("can't open {file}: {e}"); return }
+    })
+    var listener = net.TcpListener.bind(addr) catch {
+        e -> { eprint("can't listen on {addr}: {e}"); return }
+    }
+    print("web_api notes on http://{addr}")
+    serve(edit listener, db, None)
+}

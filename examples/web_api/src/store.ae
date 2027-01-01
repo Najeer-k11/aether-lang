@@ -1,0 +1,99 @@
+// The notes, kept as one JSON object per line. Each change writes the whole
+// file again, and only counts once that has worked.
+import std.{fs, io}
+import std.ser.json
+
+export type Note { export id: u32, export text: String } can Copy
+// Lines that aren't notes stay in `unknown`, so that saving doesn't lose them.
+export type Db { export path: String, export notes: Vec[Note], unknown: Vec[String], next: u32 } can Copy
+
+// Leaves room for new ids after the largest one in a file
+const MostId: f64 = 4_000_000_000.0
+
+export note_json(n: Note): json.Value {
+    var member = Vec[json.Member].new()
+    member.push(json.field("id", json.number(f64(n.id))))
+    member.push(json.field("text", json.text(n.text)))
+    json.object(move member)
+}
+
+read_note(line: str): Note? {
+    let value = json.parse(line) catch { _ -> return None }
+    let id_value = value.get("id") else { return None }
+    let id_number = id_value.number() else { return None }
+    if id_number < 1.0 or id_number > MostId or f64(u32(id_number)) != id_number { return None }
+    let text_value = value.get("text") else { return None }
+    let text = text_value.text() else { return None }
+    Some(Note(u32(id_number), move text))
+}
+
+Db has {
+    // Reads the file; a missing file starts empty, and a line that isn't a note is no error.
+    export open(path: str): Db ! io.Error {
+        var notes = Vec[Note].new()
+        var unknown = Vec[String].new()
+        var next = 1u32
+        if fs.exists(path) {
+            let text = try fs.read_text(path)
+            for line in text.lines() {
+                if line.is_empty() { continue }
+                if read_note(line) is Some(n) {
+                    if n.id >= next { next = n.id + 1 }
+                    notes.push(copy n)
+                } else { unknown.push(String.from(line)) }
+            }
+        }
+        Db(String.from(path), move notes, move unknown, next)
+    }
+
+    save(self) ! io.Error {
+        var text = String.new()
+        for line in self.unknown {
+            text.push_str(line)
+            text.push('\n')
+        }
+        for n in self.notes {
+            text.push_str(json.stringify(note_json(n)))
+            text.push('\n')
+        }
+        try fs.write_atomic(self.path, text.bytes())
+    }
+
+    // Adds a note and returns it with its id. If it can't be saved, there is no
+    // new note.
+    export add(edit self, text: str): Note ! io.Error {
+        let note = Note(self.next, String.from(text))
+        self.notes.push(copy note)
+        self.save() catch { e -> {
+            self.notes.pop()
+            fail e
+        } }
+        self.next += 1
+        note
+    }
+
+    export get(self, id: u32): Note? {
+        var found: Note? = None
+        for n in self.notes { if n.id == id { found = Some(copy n) } }
+        found
+    }
+
+    // Whether there was such a note. If the change can't be saved, it stays.
+    export remove(edit self, id: u32): bool ! io.Error {
+        var at: usize? = None
+        for (i, n) in self.notes.enumerate() { if n.id == id { at = Some(i) } }
+        let Some(index) = at else { return false }
+        let note = self.notes.remove(index)
+        self.save() catch { e -> {
+            self.notes.insert(index, move note)
+            fail e
+        } }
+        true
+    }
+
+    export list_json(self): json.Value {
+        var items = Vec[json.Value].new()
+        for n in self.notes { items.push(note_json(n)) }
+        json.array(move items)
+    }
+}

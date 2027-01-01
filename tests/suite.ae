@@ -8,8 +8,8 @@
 // It builds and runs the cases of `compiler/tests/run`, and compares what they
 // print with their `//>` lines; it checks that the programs of
 // `compiler/tests/programs/*rejected.ae` are refused with the messages that
-// stand below them; it checks and builds the examples, and runs the project
-// in `examples/notes`; and it lets the compiler build itself, to see that the
+// stand below them; it checks and builds the examples, and runs the projects
+// in `examples/notes` and `examples/web_api`; and it lets the compiler build itself, to see that the
 // result writes the same C code, and that this is what `bootstrap/aetherc.c`
 // has. For that, the compiler has to be one that was built from that file.
 import core.ptr
@@ -219,6 +219,18 @@ Suite has {
         }
     }
 
+    // A server with a database that uses JSON, and its own tests
+    web_api(edit self) {
+        let program: String = "{self.place}/web_api{self.suffix}"
+        let built = self.start(self.compiler, ["build", "examples/web_api", "-o", program.as_str()])
+        if built.status != 0 { return self.fail("web_api", "it wasn't built: status {built.status}\n{built.errors}") }
+        let ran = self.start(program, ["selftest"])
+        fs.remove(program) catch { _ -> {} }
+        if ran.status == 0 and ran.output.ends_with("all web api checks passed\n") { self.pass() } else {
+            self.fail("web_api", "status {ran.status}\n{ran.output}{ran.errors}")
+        }
+    }
+
     // The project with several files: a server and its client in one program.
     project(edit self) {
         let program: String = "{self.place}/notes{self.suffix}"
@@ -292,6 +304,7 @@ main() {
         "09_files", "10_threads", "11_async_net", "12_simd", "13_systems", "14_http_server", "15_allocator", "16_window",
         "17_shapes", "18_counter", "19_chat"] { if s.wanted(name) { s.example(name) } }
     if s.wanted("notes") { s.project() }
+    if s.wanted("web_api") { s.web_api() }
     if s.wanted("imports") { s.imports() }
     if s.wanted("systems") { s.systems() }
     if s.wanted("itself") { s.itself() }

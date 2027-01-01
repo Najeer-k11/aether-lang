@@ -353,7 +353,7 @@ fn reads_like_the_other_one() {
     compare(&own, "names", &rejected);
     compare(&own, "names", &renamed);
     // Whole packages, with all of the library
-    let packages = ["../aetherc", "../apps/editor", "../apps/terminal"].map(|dir| Path::new(HERE).join(dir));
+    let packages = ["../aetherc", "../apps/editor", "../apps/terminal", "../examples/web_api"].map(|dir| Path::new(HERE).join(dir));
     compare(&own, "names", &[&["--all".into()], &packages[..]].concat());
 
     for some in [&files, &hard(&place), &rejected, &renamed, &changed, &packages.to_vec()] {
