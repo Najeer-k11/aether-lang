@@ -6,7 +6,7 @@
 
 A window at 144 Hz has 6.9 ms for each frame. Anything slower than that, in the block that draws the window, can be seen. Today all tasks take turns on one thread, and a task only lets others go on when it waits. So `spawn` doesn't help with work that keeps the processor busy, nor with a slow disk.
 
-The file explorer solves this with other processes. That works, but `helper.ae` needs about 200 lines for it, with pipes and `trust`, and every result has to be turned into bytes and back.
+The file explorer, now [Folio](https://github.com/Najeer-k11/folio), solves this with other processes. That works, but `helper.ae` needs about 200 lines for it, with pipes and `trust`, and every result has to be turned into bytes and back.
 
 **The goal:** a few lines without `trust` that move work off the window's thread, in every app.
 

@@ -17,7 +17,7 @@ curl -L https://github.com/Najeer-k11/aether-lang/releases/latest/download/aethe
 ~/.local/bin/aetherc            # shows what it can do
 ```
 
-It is in `~/.local/bin`, which many systems have in the `PATH` already, and its library in `~/.local/lib/aether`. The terminal, the code editor and the file explorer are in `aether-apps-linux-x86_64.tar.gz`, which is unpacked the same way. They need [the libraries for windows](#4-the-first-app-with-a-window), and libpng, libdeflate, libturbojpeg and libwebp for pictures.
+It is in `~/.local/bin`, which many systems have in the `PATH` already, and its library in `~/.local/lib/aether`. The terminal and the code editor are in `aether-apps-linux-x86_64.tar.gz`, which is unpacked the same way. They need [the libraries for windows](#4-the-first-app-with-a-window), and libpng, libdeflate, libturbojpeg and libwebp for pictures.
 
 ### From source
 
@@ -233,7 +233,7 @@ aetherc build shop -o shop/shop
 
 prints `2 things for 7.70`.
 
-[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines, [`apps/editor`](../apps/editor/) a code editor in about 3,000, and [`apps/files`](../apps/files/) a file explorer in about 3,300.
+[`apps/terminal`](../apps/terminal/) is a real package, a whole terminal in about 5,000 lines, and [`apps/editor`](../apps/editor/) a code editor in about 3,000. [Folio](https://github.com/Najeer-k11/folio), a file explorer, shows how an app looks in a repository of its own.
 
 ## 6. Colors in the editor
 

@@ -1,5 +1,9 @@
 # Changes
 
+## Not released yet
+
+- The file explorer is an app of its own now, [Folio](https://github.com/Najeer-k11/folio). It isn't in `aether-apps-linux-x86_64.tar.gz` any more.
+
 ## 0.2.0 (2026-12-29)
 
 Apps with a window for Windows, and work on other threads.
