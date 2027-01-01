@@ -113,7 +113,7 @@ impl<'p> Cx<'p> {
 
     /// Whether a function can be stored somewhere in the value, or in what
     /// it leads to.
-    fn can_store_function(&mut self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+    pub fn can_store_function(&mut self, t: Ty, seen: &mut Vec<Ty>) -> bool {
         if seen.contains(&t) {
             return false;
         }
@@ -169,6 +169,16 @@ impl<'p> Cx<'p> {
             }
             _ => false,
         })
+    }
+
+    /// Whether it only looks at data that owns no memory, such as text. Then a
+    /// value that can't hold views keeps nothing of it.
+    pub fn only_looks(&mut self, t: Ty) -> bool {
+        match self.i.kind(t) {
+            TyKind::Str => true,
+            TyKind::Slice(e) => !self.can_allocate(e),
+            _ => false,
+        }
     }
 
     /// Whether dropping the value can touch the memory it refers to.

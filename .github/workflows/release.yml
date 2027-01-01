@@ -74,8 +74,8 @@ jobs:
           path: aether-windows-x86_64.zip
           if-no-files-found: error
 
-  # The terminal, the editor and the file explorer, for Linux only. They need
-  # SDL 3.4, which Debian 13 and Ubuntu 25.04 don't have yet.
+  # The terminal and the editor, for Linux only. They need SDL 3.4, which
+  # Debian 13 and Ubuntu 25.04 don't have yet.
   apps:
     needs: linux
     runs-on: ubuntu-latest
@@ -95,7 +95,7 @@ jobs:
             libfribidi-dev libwayland-dev libpng-dev libdeflate-dev libturbojpeg0-dev libwebp-dev
           tar xzf aether-linux-x86_64.tar.gz
           mkdir -p aether-apps/bin aether-apps/share/applications aether-apps/share/icons/hicolor/scalable/apps aether-apps/share/doc/aether-apps
-          for app in terminal editor files; do
+          for app in terminal editor; do
             aether/bin/aetherc build apps/$app -o aether-apps/bin/aether-$app
             sed "s|HOME/.local/bin/||" apps/$app/aether-$app.desktop > aether-apps/share/applications/aether-$app.desktop
             cp apps/$app/icon.svg aether-apps/share/icons/hicolor/scalable/apps/aether-$app.svg

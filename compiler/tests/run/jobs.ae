@@ -263,3 +263,23 @@ main() {
 }
 //> 1
 //! every task is waiting for another one, so none can go on
+//// owned values made from borrowed parameters
+import std.thread
+// What the library makes here belongs to the function, so a job can have it.
+text(s: str): usize {
+    let mine = String.from(s)
+    let job = thread.run { mine.len }
+    job.join()
+}
+low(s: str): String {
+    let mine = s.to_lowercase()
+    let job = thread.run { copy mine }
+    job.join()
+}
+numbers(n: [i32]): i32 {
+    let mine = Vec[i32].from(n)
+    let job = thread.run { mine[0] + mine[1] }
+    job.join()
+}
+main() { print("{text("four")} {low("ABC")} {numbers([1, 2])}") }
+//> 4 abc 3

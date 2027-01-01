@@ -674,6 +674,22 @@ main() { let s = String.from("abc")
  print("{j.join()} {s}") }
 // error 4: this job may outlive the data it uses
 
+//// job_copy_and_view
+import std.thread
+f(s: str): usize { let (mine, part) = (String.from(s), s.trim())
+ let j = thread.run { mine.len + part.len }
+ j.join() }
+main() { print("{f(" a ")}") }
+// error 3: this job may outlive the data it uses
+
+//// job_owned_view
+import std.thread
+f(s: str): usize { let p = (String.from(s), Some(s))
+ let j = thread.run { p.0.len }
+ j.join() }
+main() { print("{f("a")}") }
+// error 3: this job may outlive the data it uses
+
 //// job_moved
 import std.{task, thread}
 main() { let s = String.from("abc")

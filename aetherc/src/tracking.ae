@@ -8,7 +8,7 @@ import aetherc.build.Builder
 import aetherc.mir.{BlockId, Flow, Graph, Graphs, Kept, Local, LoanId, Origin, Spot, Stmt, StmtKind, Summary, whole}
 import aetherc.program.say
 import aetherc.syntax.Note
-import aetherc.types.ModId
+import aetherc.types.{ModId, Ty}
 
 // A place without a value: it was moved, or never had one
 type Gone { spot: Spot, span: Span, unset: bool } can Trivial
@@ -54,6 +54,8 @@ export type Tracking {
     drops: Vec[bool]             // of each local, whether its end can touch what it refers to
     can_view: Vec[bool]
     can_allocate: Vec[bool]
+    owns: Vec[bool]              // nothing in it can be a view
+    looks: Vec[u32]              // parameters and captured variables that only look at data without memory of its own
     loans: Vec[Vec[LoanId]]      // for each local, those that borrow from it; empty if there are none at all
     outside: Vec[Local]          // parameters and captured variables
     from: Vec[Origin]
@@ -66,7 +68,7 @@ export type Tracking {
 
 Tracking has {
     export new(): Tracking = Tracking(
-        mir.new_graph(ModId(0), 0), Vec[bool].new(), Vec[bool].new(), Vec[bool].new(), Vec[Vec[LoanId]].new(), Vec[Local].new(),
+        mir.new_graph(ModId(0), 0), Vec[bool].new(), Vec[bool].new(), Vec[bool].new(), Vec[bool].new(), Vec[u32].new(), Vec[Vec[LoanId]].new(), Vec[Local].new(),
         Vec[Origin].new(), Vec[Flow].new(), false, BitRows.new(0, 0), 0, 0
     )
 }
@@ -231,12 +233,17 @@ Builder has {
 
     start_tracking(edit self, move graph: Graph) {
         var (drops, can_view, can_allocate) = (Vec[bool].new(), Vec[bool].new(), Vec[bool].new())
+        var (owns, looks) = (Vec[bool].new(), Vec[u32].new())
         self.t.outside.clear()
         for (i, l) in graph.locals.enumerate() {
             let special = l.seen.is_some() or l.kind == Tasks
             drops.push(not special and self.drops(l.ty))
             can_view.push(special or self.can_view(l.ty))
             can_allocate.push(special or self.can_allocate(l.ty))
+            // A function in it could still look at what it captured.
+            var seen = Vec[Ty].new()
+            owns.push(not special and not self.can_view(l.ty) and not self.mentions_view(l.ty) and not self.can_store_function(l.ty, edit seen))
+            if l.kind is Borrowed(k) | Moved(k) and self.only_looks(l.ty) { looks.push(k) }
             if l.kind is Borrowed(_) { self.t.outside.push(u32(i)) }
         }
         var loans = Vec[Vec[LoanId]].new()
@@ -247,6 +254,8 @@ Builder has {
         self.t.drops = move drops
         self.t.can_view = move can_view
         self.t.can_allocate = move can_allocate
+        self.t.owns = move owns
+        self.t.looks = move looks
         self.t.loans = move loans
         self.t.from.clear()
         self.t.flows.clear()
@@ -408,8 +417,13 @@ Builder has {
         var kept = Vec[Origin].new()
         for o in self.g.origins.items(all) {
             let ok = if self.names_region(o) { allocates } else {
-                // The contents of a parameter can be both.
-                when o { Content(_) -> view_ok or allocates, _ -> view_ok }
+                when o {
+                    // A copy of text, for example, has nothing to do with it any more.
+                    Content(i) if self.t.owns[usize(l)] and self.t.looks.contains(i) -> false
+                    // The contents of a parameter can be both.
+                    Content(_) -> view_ok or allocates
+                    _ -> view_ok
+                }
             }
             if ok { kept.push(o) }
         }

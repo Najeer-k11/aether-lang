@@ -43,7 +43,7 @@ AETHER is one answer.
 - **Fast and safe, but easier to read.** It has no garbage collector, like Rust, but also no lifetimes to write. Words such as `edit`, `move` and `when` say what happens, instead of symbols that have to be learned first.
 - **Its own look.** The first drafts looked too much like Rust, and a version with indentation instead of braces didn't feel right. Both were thrown away.
 - **For apps, not only for programs.** Some apps, like Telegram, feel so smooth that one wonders how they do it. AETHER should make that normal, so windows, text and smooth scrolling belong to the language's own library.
-- **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/), [the code editor](apps/editor/) and [the file explorer](apps/files/).
+- **Used for real.** The goal is to replace the tools that one works with every day: [the terminal](apps/terminal/), [the code editor](apps/editor/) and [the file explorer](https://github.com/Najeer-k11/folio).
 
 It doesn't claim to beat every language at everything. Where it is slower, [the benchmarks](docs/performance.md) say so.
 
@@ -89,14 +89,13 @@ error: `names` was moved and can't be used any more
   = help: write `copy` where it is moved to keep it
 ```
 
-## Real apps: a terminal, a code editor and a file explorer
+## Real apps: a terminal and a code editor
 
 To try them, first install [the libraries for windows](docs/getting-started.md#4-the-first-app-with-a-window) and a graphics driver with Vulkan. Then:
 
 ```sh
 sh apps/terminal/install.sh      # builds the terminal and adds it to the apps of your desktop
 sh apps/editor/install.sh        # the same for the editor
-sh apps/files/install.sh         # and for the file explorer
 ```
 
 ![The terminal, showing a picture made of letters](docs/terminal.png)
@@ -107,9 +106,7 @@ sh apps/files/install.sh         # and for the file explorer
 
 [`apps/editor`](apps/editor/) is a code editor, about 3,000 lines. It has tabs, colors for 24 languages, a list of files, find and replace, and saves by itself. A file with a million lines doesn't slow it down. It shows the errors in AETHER code while you type. It is new, and doesn't have several cursors or wrapping of long lines yet.
 
-![The file explorer](docs/files.png)
-
-[`apps/files`](apps/files/) is a file explorer, about 3,300 lines, made to be smooth: files glide to their places, and pictures grow out of their small ones. On a display with 144 Hz, it missed none of 1,862 frames in a folder with 100,000 files. [How it does that](apps/files/README.md#why-it-is-smooth).
+Two more apps have repositories of their own: [Folio](https://github.com/Najeer-k11/folio), a file explorer that is made to be smooth, and [Grads](https://github.com/Najeer-k11/grads), a studio for gradients and backgrounds, which also runs on Windows.
 
 ## How fast is it?
 
@@ -145,7 +142,7 @@ This is young software. Expect changes and missing parts.
 - **Works:** the checks for types and ownership, an interpreter, native programs through C, a standard library for text, collections, files and network, a UI library, and a compiler that can build itself.
 - **Not yet:** macOS, tasks on several processor cores, `select`, a package manager, a tool that formats code, and some of the specification, such as checked effects.
 - **Only with the interpreter:** a few rare things can't be built into a native program yet, such as calling a method that takes over an `any` value. `build` says so when it finds one. The compiler in Rust has the interpreter, and its `run` uses it.
-- **On Windows:** `check`, `run` and `build` work with the gcc or clang of MinGW-w64. Apps with a window are easiest to build [on Linux, for Windows](docs/getting-started.md#a-window-on-windows). The terminal, the code editor and the file explorer still need Linux.
+- **On Windows:** `check`, `run` and `build` work with the gcc or clang of MinGW-w64. Apps with a window are easiest to build [on Linux, for Windows](docs/getting-started.md#a-window-on-windows). The terminal and the code editor still need Linux.
 - **Tested on:** Linux and Windows 11, with x86-64 only.
 
 [What is checked today](spec/04-types.md#11-what-the-compiler-checks-today) and [the roadmap](spec/10-roadmap.md) have the details.
